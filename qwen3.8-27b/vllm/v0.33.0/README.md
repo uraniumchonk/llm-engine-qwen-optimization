@@ -690,14 +690,17 @@ desync of the DFlash2 drafter; see its card.
     (6,464 steps, per-rank records): own drafts differed on 2 steps; inputs, lengths and
     sampler results after the broadcast differed on 0.
   - Cost: one request, greedy, 300 tokens: 15.85 → 15.93 ms per step (+0.08, two pairs);
-    4 requests: no visible change. Greedy outputs identical to the build without E058.
+    4 requests: no visible change. The greedy single-request runs (6 per build) took the same
+    number of steps and accepted the same number of drafts as the build without E058.
   - Production, 2026-11-29 (cache with two drafter RMSNorm kernels at 2048 on rank 0 and
     8192 on rank 1): 2 differing drafts overridden in 2,001 steps at 4 requests, 0 sampler
     differences.
 - Tool: [`tools/aot_rank_diff.py`](tools/aot_rank_diff.py) lists, per AOT cache entry, the
   Triton reduction kernels whose reduction block differs between rank 0 and rank 1.
 - Written by: Claude (host); measured by Claude (host).
-- Upstream status: not reported yet.
+- Upstream status: reported as [vllm-project/vllm#70528](https://github.com/vllm-project/vllm/issues/70528)
+  (2026-11-29); the per-rank reduction choice itself is
+  [vllm-project/vllm#61053](https://github.com/vllm-project/vllm/issues/61053).
 
 ### Upstream switch `VLLM_GDN_DECODE_KERNEL=triton` (no patch file)
 
