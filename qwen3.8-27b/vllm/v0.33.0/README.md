@@ -628,10 +628,9 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
     shapes the rule covers, M=1 and M=8 differ by at most one bf16 ulp, and M ≥ 16 is
     identical. Engine: KL 4.16e-4, top-1 0.9925 over 797 tokens, about the 4.5e-4 reference
     level for a tree or compile-cache change.
-  - Public build flow (trial 2026-11-28): `fetch_sources.sh` + `make_wc.py` reproduce the three
-    written source files byte for byte (sha256 equal to the files our production library was
-    built from). The rebuilt `.so` loads in torch and exposes `torch.ops.meow_wc.gemm`; its
-    sha256 differs from our production library, and the rebuilt copy was not run on a GPU.
+  - Public build flow (trial 2026-11-28): the three source files the public flow generates
+    have the same sha256 as the sources the production library was built from. The rebuilt
+    `.so` loads. Its sha256 differs from the production library, and it was not run on a GPU.
 - Written by: Claude (subagent); measured by Claude (host).
 - Upstream status: not checked.
 
