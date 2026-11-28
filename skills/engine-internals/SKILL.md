@@ -54,7 +54,8 @@ are about to touch, then the layers directly above and below it.
    No fp8 tensor cores (E003 decodes fp8 KV in software for Triton), poor cuBLAS choices
    at small M (E006), Marlin W4A16 near memory bandwidth at M=8. The clocks in
    [05](references/05-ampere-sm86.md) were read under a 250 W cap; since 2026-11-17
-   the cap is 300 W, and there is no A/B of the limit alone. Read before writing or
+   the cap is 300 W; power-limit and unlock A/B in
+   `qwen3.8-27b/results/README.md` (Dead ends, last paragraph). Read before writing or
    swapping a kernel.
 
 6. **torch.compile and CUDA graphs** ->

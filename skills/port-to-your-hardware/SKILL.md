@@ -31,8 +31,8 @@ Write each item down with the command output before the first experiment.
 2026-11-28 correction: the 250 W cell and the 6 cores / 12 threads cell are the
 Ryzen 5 5600 rig, through 2026-11-16. Since 2026-11-17 the CPU is a Ryzen 9 5900X
 and the GPU power limit is 300 W. This note does not record that CPU's core count.
-The clock row was read under the 250 W cap (E022). There is no A/B of 250 W against
-300 W. KV pool that day: 393,229 unpatched, no LMCache; 486,666 for patch set v1 and
+The clock row was read under the 250 W cap (E022). Power-limit and unlock A/B:
+`qwen3.8-27b/results/README.md` (Dead ends, last paragraph). KV pool that day: 393,229 unpatched, no LMCache; 486,666 for patch set v1 and
 466,666 for patch set v2 (the v0.33.0 card's LMCache-off table; the live server with
 LMCache prints the same v1 and v2 figures). 394,971 is the pre-E005 reading (E004).
 
@@ -106,7 +106,7 @@ What does not transfer: our step times, KV pools, KL values (measure your own no
 floor), LMCache L2 directories (layout-specific), compile caches.
 
 Not tried on our rig: locked memory clocks. 2026-11-28 correction: "power limits above
-250 W" and "unlocking the half-rate tensor mode" are superseded. Since 2026-11-17 GPU0/1
-run at 300 W with that mode unlocked (gpu-unlock kernel module); every 2026-11-28 number
+250 W" and "unlocking the half-rate tensor mode" are superseded. GPU0/1 run at 300 W since
+2026-11-17 and with that mode unlocked since 2026-11-21 (gpu-unlock kernel module); every 2026-11-28 number
 was measured that way, so a locked card at 250 W prefills slower (A/B numbers in
 `qwen3.8-27b/results/README.md`).

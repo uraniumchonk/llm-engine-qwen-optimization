@@ -160,8 +160,8 @@ Each was measured on the default setup unless noted; the numbers are in the tabl
 Not tried: locked memory clocks.
 
 2026-11-28 correction: the GeForce half-rate tensor mode (FP16/BF16 inputs with FP32
-accumulate) has been unlocked on GPU0/1 since 2026-11-17 with the open-source gpu-unlock
-kernel module ([Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)); every row
+accumulate) was first unlocked on GPU0/1 on 2026-11-17 and has stayed unlocked since
+2026-11-21, with the open-source gpu-unlock kernel module ([Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)); every row
 dated 2026-11-28 was measured unlocked at a 300 W limit. Our A/B (vLLM 0.33 with the
 2026-11-14 tree, Ryzen 9 5900X, test instance, LMCache off): cold 72K prefill +32.8 /
 +38.8 / +40.2% at 250 / 300 / 350 W; 4-request decode step −8.9% to −13.7%; 1-request

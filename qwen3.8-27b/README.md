@@ -123,7 +123,7 @@ each card. The cards give ranges, not means.
   are compared on one kind of instance. Six unit groups (E042, E043, E044, E047, E052, E053)
   passed on the v2 tree. kv_probe was not run on v2.
 
-## Upstream after our base (pages read 2026-11-28)
+## Upstream changes related to our patches (pages read 2026-11-28)
 
 Our series target vLLM v0.33.0 and LMCache v0.5.6. Newer upstream code exists; none of it
 was applied or measured here, and our patches were not checked against it.
@@ -139,9 +139,9 @@ was applied or measured here, and our patches were not checked against it.
   MTP"). E044 does this for the DFlash2 drafter; whether v0.34.0 covers DFlash2 was not
   checked.
 - LMCache: the latest release on the releases page is v0.5.9rc2 (28 Nov).
-  [LMCache#5383](https://github.com/LMCache/LMCache/pull/5383) (merged to `dev` 2026-10-17)
-  skips lookup and prefetch of the prefix the engine already holds, which overlaps E033's
-  local skip. [LMCache#6428](https://github.com/LMCache/LMCache/pull/6428) (merged to `dev`
+  [LMCache#5383](https://github.com/LMCache/LMCache/pull/5383) (merged to `dev` 2026-10-17,
+  before the v0.5.6 release; whether v0.5.6 contains it was not checked) skips lookup and
+  prefetch of the APC-covered prefix, which is related to E033's local skip. [LMCache#6428](https://github.com/LMCache/LMCache/pull/6428) (merged to `dev`
   2026-11-11) keeps prefetched keys in L1 under the default policy, which overlaps the
   retention half of E034. Which release each PR is in was not read.
 

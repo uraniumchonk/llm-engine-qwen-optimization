@@ -3,8 +3,8 @@
 Scope: 2× RTX 3090 (compute capability 8.6), torch 2.14.0+cu132,
 Triton 3.8.0 on 0.33 (3.7.1 on 0.28), FlashInfer 0.7.2.post1, AWQ-INT4 target run by
 Marlin W4A16. The clocks and kernel times below were read at a 250 W power limit,
-before 2026-11-17. Since 2026-11-17 the limit is 300 W; there is no A/B of the limit
-alone.
+before 2026-11-17. Since 2026-11-17 the limit is 300 W; power-limit and unlock A/B in
+`qwen3.8-27b/results/README.md` (Dead ends, last paragraph).
 
 ## fp8 on sm86
 
@@ -89,7 +89,8 @@ request.
 - Power limit sweep on 0.28 (one request): 250 / 225 / 200 W gave SM 1,823 / 1,686 /
   1,530 MHz and code steps 29.0 / 27.8 / 29.5 ms, prose 27.9 / 27.9 / 29.8 ms.
 - Not tried: locked memory clocks. 2026-11-28 correction: "power limits above 250 W" and
-  "unlocking the half-rate tensor mode" are superseded. Since 2026-11-17 GPU0/1 run at
-  300 W with the FP16/BF16-with-FP32-accumulate mode unlocked (gpu-unlock kernel module);
+  "unlocking the half-rate tensor mode" are superseded. GPU0/1 run at 300 W since 2026-11-17
+  and with the FP16/BF16-with-FP32-accumulate mode unlocked since 2026-11-21 (gpu-unlock
+  kernel module);
   the unlock and power-limit A/B numbers are in `qwen3.8-27b/results/README.md` (section
   Dead ends, last paragraph). The clocks in the table above were read at 250 W, locked.
