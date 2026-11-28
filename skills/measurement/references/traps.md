@@ -35,6 +35,9 @@ Each entry: what happened, how large it was, what to do. Experiment ids point to
   memory (about 20 GB per GPU here). Check `nvidia-smi` after every stop.
 - After a spec instance stopped, the LMCache server held 8.9 GB on each GPU and the next
   instance did not start. Restart the KV-cache server between instances.
+  2026-11-28 correction: leave the live KV-cache server running. A restart drops its
+  in-memory tier. That day it used 594 MiB on each of the two GPUs, and the test window
+  below does not restart it. The 8.9 GB figure is from the 0.28 setup.
 - Issue stop and start of services as separate commands. One combined stop and start
   command of ours ended with exit 144 (cause not found) although the services came up.
   2026-11-13 (E031): exit 144 came back on a background command whose own text held
@@ -61,3 +64,37 @@ Each entry: what happened, how large it was, what to do. Experiment ids point to
   `step_ms_wall` is per request-step (8.13 ms for 4 prose requests while the engine step
   was 30.5 ms, E026).
 - A test instance without speculation has no drafts counter; use `server_itl_ms`.
+
+## 2026-11-28: window, prompts, and which number you quote
+
+Hardware that day: Ryzen 9 5900X, GPU power limit 300 W. The window, the corpus, and
+the cold-prefix reading below are methods the A/B procedure in
+[../SKILL.md](../SKILL.md) did not have. Comparing two builds only on the same kind of
+instance, and an old KV store read by a new build, are in [validation](validation.md).
+
+- **Window on a separate port, live server restored.** Check that the live server is
+  idle before stopping it: no request running and none waiting. No listener means the
+  model is already unloaded; treat that as idle. Stop only the live server. Leave the
+  KV-cache server running, because a restart drops the in-memory tier and chunks stored
+  there are gone. Start the test instance on its own port, in its own process group,
+  with its own `VLLM_CACHE_ROOT` per variant. Restore the live server on every exit,
+  including a failed run, then confirm its health. Kill GPU processes that this window
+  started. Skip processes whose command line is the KV-cache server.
+- **Frozen prompt corpus.** Probes that read project files which change between windows
+  make the same build emit different token counts and different text. Read a frozen
+  corpus, and check its checksum before the window starts.
+- **A fixed prompt's "cold" time can be an external-KV hit.** A prefix benchmark whose
+  prompt does not change reports a cold sample when the external store already holds
+  that prompt. On the live server after v2 was deployed that sample was 0.359 s; the v1
+  sample of the same item was 1.434 s. The two "cold" numbers are not a pair. Cold
+  prefill is a context-length cell, or the workload probe's cold cell, on an instance
+  whose store does not already hold the prompt.
+- **Quote the 2026-11-28 pair you mean.** One-request greedy decode step, unpatched
+  0.33.0: 25.42 ms is steps-weighted over 6 runs; 25.1 ms on that day's chart is the
+  fastest run (25.11 ms, drawn to 0.1 ms). v2 is 15.83 ms steps-weighted and 15.81 ms
+  on the chart. typev2 at 4 streams, test instance, external KV off: +29–44% is decode
+  tok/s per stream; +18–41% is the batch's aggregate tok/s. At 1 stream, decode tok/s
+  is +57–65% (numeric 312 → 507, code 269 → 434). The live server's 4-stream per-stream
+  change that day was +5.0% to +14.5%, a different pair.
+- **Same kind of instance, and an old store read by a new build:**
+  [validation](validation.md).
