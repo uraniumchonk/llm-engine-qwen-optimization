@@ -55,7 +55,7 @@ enough detail to port it yourself.
 | E031 | Prefix-cache hits on a 64-token grid inside the 1600-token block: the drafter's sliding-window group supports fine-grained lookup, and the copy-on-write block copy no longer skips the attention/drafter KV view that shares its start address with the GDN view | `VLLM_E031_SWA_FINE_HITS=1` plus `--prefix-match-unit 64` | agent turns with a fixed system prompt and tools (29.5K tokens): TTFT p50 796 → 230 ms, p90 1,247 → 538 ms; 64-grid hits vs recompute KL 6.7e-4 (concurrency noise floor 9.4e-4) |
 | E042 | The DFlash2 drafter's sliding-window Triton attention (non-causal, 8 queries per request) takes the 3D split-KV path; the fp8 scale is loaded once outside the tile loop | `VLLM_TRITON_SWA_3D=1` | per drafter attention layer 128.0 → 21.4 µs (1 request, 4K context); decode step together with E043 18.09–18.24 → 17.88–18.00 ms |
 | E043 | E006's small-M GEMM as one wave of 80 thread blocks, with the fp32 reduce and the bf16 store in one Triton kernel | `VLLM_E006_FAST=1` | per call 6.34 → 3.09 µs at M=8 |
-| E044 | The drafter gets an NVFP4 copy of the target's lm_head (W4A16 on Marlin on SM86); the target keeps its bf16 lm_head | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` | decode step 17.88–18.00 → 16.85–16.98 ms; KV pool −18,667 tokens |
+| E044 | The drafter gets an NVFP4 copy of the target's lm_head (W4A16 on Marlin on SM86); the target keeps its bf16 lm_head | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` | decode step 17.88–18.00 → 16.85–16.98 ms; that A/B's KV pool 489,333 → 470,666 tokens (−18,667). Production v2 reads 466,666, which is 20,000 below v1's 486,666; the other switches were not split out |
 | E045 | Draft tokens by local argmax on each TP rank instead of an all-gather of the full logits | `VLLM_DFLASH_LOCAL_ARGMAX=1` | step within run-to-run spread; output bitwise identical |
 | E046 | Text-only steps skip the multimodal embedding merge | `VLLM_FAST_TEXT_EMBEDS=1` | no measurable step change; output bitwise identical on text |
 | E047 | Prefill steps of at most 256 tokens run GDN through one in-place recurrent Triton kernel | `VLLM_GDN_SHORT_PREFILL_MAX=256` | TTFT for 39 new tokens 54.9 → 30.8 ms; 131 new tokens on a 9,856-token cached prefix 154.4 → 106.2 ms |
@@ -67,14 +67,28 @@ enough detail to port it yourself.
 
 With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052 and E053 leave
 upstream behaviour unchanged. Patch set v2 also sets upstream's own `VLLM_GDN_DECODE_KERNEL=triton`.
-Decode step of the whole set against the unpatched wheel, same day and hardware
-(2026-11-28): 25.11–26.03 → 15.81–15.84 ms; v1 alone 18.25–18.29 ms.
+The v2 switch lines in the table plus that one are the ten v2 switches (E053 contributes two variables).
+
+Decode step of the whole set, greedy, 1 request, short prompt, LMCache off, 2026-11-28,
+Ryzen 9 5900X, GPU0/1 at a 300 W limit. The chart labels 25.1 ms and 15.8 ms are the fastest
+run (minimum wall step time, to 0.1 ms). Six-run ranges: 25.11–26.03 ms unpatched,
+18.25–18.29 ms with v1 (repeat arm the same window 18.25–18.31 ms), 15.81–15.84 ms with v2.
+Steps-weighted means of those six runs: 25.42 ms, 18.27 ms, and 15.83 ms.
+At 16K / 64K / 128K the same day: 26.01 / 27.92 / 29.11 ms unpatched, 19.47 / 20.98 / 22.95 ms
+with v1, 16.56 / 18.09 / 20.10 ms with v2.
+Decode tok/s per stream (typev2, mean of 2 repeats): +57–65% at 1 stream and +29–44% at 4 streams.
+Aggregate tok/s of the 4-stream batch, time to first token included: +18–41%.
+KV pool, start-log tokens: 393,229 unpatched, 486,666 with v1, 466,666 with v2 (+18.7% vs unpatched).
+v2 output is not bitwise identical to v1: KL 4.71e-4 over 1,125 tokens (top-1 99.56%, test instance)
+and 4.42e-4 over 915 tokens (99.45%, live instance).
+E041 is not in v2. kv_probe was not run on v2. More than 4 concurrent requests and preemption
+were not measured. The same comparison is in the repo landing page and in vllm-hybrid-mamba-notes.
 
 ## Test rig
 
 | | |
 |---|---|
-| GPUs | 2× RTX 3090 (sm86), tensor parallel 2 over PCIe, 300 W limit (250 W for every measurement dated before 2026-11-17) |
+| GPUs | 2× RTX 3090 (sm86), tensor parallel 2 over PCIe, GPU0/1 at a 300 W limit (250 W for every measurement dated before 2026-11-17) |
 | CPU | Ryzen 9 5900X (Ryzen 5 5600 for every measurement dated before 2026-11-17) |
 | Target | Qwen3.8-27B-AWQ-INT4: 48 GDN layers + 16 attention layers, `--attention-backend FLASHINFER` |
 | Drafter | DFlash2-W4A16-GPTQ (5 sliding-window layers), `method=dflash`, 7 speculative tokens, `attention_backend=TRITON_ATTN` |
@@ -103,6 +117,11 @@ each card. The cards give ranges, not means.
   production library was built from (sha256 in `SHA256SUMS`). A library rebuilt with
   `build.sh` loads in torch; its sha256 differs from the production one and it was not run
   on a GPU.
+- Comparison method that day: unpatched 0.33.0, v1, and v2 on one test instance, LMCache off,
+  frozen prompts. The same v1 build on the live instance differed from the test instance
+  (KL 4.52e-4 over 973 tokens, top-1 agreement 99.38%, step 18.08 ms vs 18.27 ms). Versions
+  are compared on one kind of instance. Six unit groups (E042, E043, E044, E047, E052, E053)
+  passed on the v2 tree. kv_probe was not run on v2.
 
 Field notes on the same model and rig (version matrix, failure modes):
 [vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
