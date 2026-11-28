@@ -28,6 +28,14 @@ Write each item down with the command output before the first experiment.
 | Engine and kernels | `pip show vllm lmcache torch triton flashinfer-python`; start log lines for attention backend, all-reduce backends, linear kernel, CUDA graph mode | vLLM 0.33.0, LMCache 0.5.6, torch 2.14.0+cu132, Triton 3.8.0, FlashInfer 0.7.2.post1; Marlin |
 | KV layout | start log: `GPU KV cache size`, `Add N padding layers`, the KV cache group count | 394,971 tokens and 15 groups before E005 |
 
+2026-11-28 correction: the 250 W cell and the 6 cores / 12 threads cell are the
+Ryzen 5 5600 rig, through 2026-11-16. Since 2026-11-17 the CPU is a Ryzen 9 5900X
+and the GPU power limit is 300 W. This note does not record that CPU's core count.
+The clock row was read under the 250 W cap (E022). There is no A/B of 250 W against
+300 W. KV pool that day: 393,229 unpatched, no LMCache; 486,666 for patch set v1 and
+466,666 for patch set v2 (the v0.33.0 card's LMCache-off table; the live server with
+LMCache prints the same v1 and v2 figures). 394,971 is the pre-E005 reading (E004).
+
 Also measure, before any patch: the spec and no-spec step time, tokens per step per
 prompt type, the KV pool ([measurement](../measurement/SKILL.md)).
 
@@ -52,6 +60,25 @@ prompt type, the KV pool ([measurement](../measurement/SKILL.md)).
 | | tensor parallel above 2 | we have not checked whether it runs; the kernel we saw is TP2-specific |
 | Drafter on `TRITON_ATTN` (flag, needs E003 on sm86 with fp8) | the drafter's attention backend syncs or runs eager (start log) | try it; it was our largest single gain (about 5 ms per step) |
 
+2026-11-28: the vLLM 0.33.0 series is 14 lines. The table above is the 2026-11-04
+set. Later patches, one condition each; the cards have the rest.
+
+| Patch | Condition on your setup | Verdict |
+|---|---|---|
+| E031 | `--prefix-match-unit 64`, and copy-on-write of a shared page | transfers when the switch and the flag are both set; unset stays on the block grid |
+| E042 | non-causal sliding window, Triton, `max_seqlen_q` ≤ 8, on top of E003 | any failed condition stays on upstream's 2D/3D choice |
+| E043 | the E006 small-M GEMM, M ≤ 16; default split-K 80 was chosen for 82 SMs | `VLLM_E006_SMALL_M=0` still wins |
+| E044 | the drafter shares an unquantized bf16 lm_head; on SM86 the value is `nvfp4` (`fp8` needs SM89 or newer) | the copy costs memory (357.6 MB per GPU; one test instance 489,333 → 470,666 tokens) |
+| E045 | DFlash, greedy drafting, tensor parallel above 1 | probabilistic sampling does not take the path |
+| E046 | text-only steps on a model that also accepts images | no step change measured (2026-11-28); an image request must still match the switch off |
+| E047 | short GDN prefill; the threshold is that step's total prefill tokens (we use 256) | two short prefills that sum past it stay on the upstream path |
+| E052 | FlashInfer 0.7.2.post1, page size 64, slack of at most 7 tokens | not measured above 4 requests or with preemption |
+| E053 | Marlin W4A16, M ≤ 8, N 3584–17408, K 1024–17408, group 32, sm_80 SASS | a failed load falls back to upstream; sources in `qwen3.8-27b/vllm/v0.33.0/ext/meow_wc/`; `apply.sh` does not build the library |
+| GDN `triton` | upstream switch, no patch file | v1 left it off after E023 (no gain with PCIe IPC, 2026-11-04); v2 sets it again |
+| E030 | nixl flat L2 | flat layout only |
+| E033 | skip chunks the engine already holds | the connector must send `meow.local_hit_tokens` |
+| E034 | keep stored chunks in the in-memory tier | fetching policy `prefix`; unset is upstream |
+
 Card details for every patch, including the "Keep when porting" lines:
 [vllm/v0.33.0](../../qwen3.8-27b/vllm/v0.33.0/README.md),
 [vllm/v0.28.0](../../qwen3.8-27b/vllm/v0.28.0/README.md),
@@ -61,7 +88,8 @@ Card details for every patch, including the "Keep when porting" lines:
 
 1. Baseline on your rig: spec step, no-spec step, tokens per step per prompt type, KV
    pool, GPU utilization during decode. The spec minus no-spec gap is what speculation
-   costs you; ours was 13.4 ms on 0.28 and 5.0–5.7 ms on 0.33 with patches.
+   costs you; ours was 13.4 ms on 0.28 and 5.0–5.7 ms on 0.33 with E003, E005 and
+   E006 (2026-11-04). The 14-line series was not split the same way.
 2. Read the start log for the cheap wins first: drafter attention backend and CUDA graph
    mode (`running the draft eagerly`), KV padding warnings, all-reduce backends.
 3. nsys census of one spec step against one no-spec step at the same request count;
@@ -77,5 +105,6 @@ Card details for every patch, including the "Keep when porting" lines:
 What does not transfer: our step times, KV pools, KL values (measure your own noise
 floor), LMCache L2 directories (layout-specific), compile caches.
 
-Not tried on our rig: unlocking the GeForce half-rate tensor mode, power limits above
-250 W, locked memory clocks.
+Not tried on our rig: unlocking the GeForce half-rate tensor mode, and locked memory
+clocks. 2026-11-28 correction: "power limits above 250 W" is superseded. Since
+2026-11-17 the limit is 300 W. There is no A/B of 250 W against 300 W.
