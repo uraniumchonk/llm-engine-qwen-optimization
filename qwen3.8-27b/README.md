@@ -73,7 +73,7 @@ Decode step of the whole set, greedy, 1 request, short prompt, LMCache off, 2026
 Ryzen 9 5900X, GPU0/1 at a 300 W limit. The chart labels 25.1 ms and 15.8 ms are the fastest
 run (minimum wall step time, to 0.1 ms). Six-run ranges: 25.11–26.03 ms unpatched,
 18.25–18.29 ms with v1 (repeat arm the same window 18.25–18.31 ms), 15.81–15.84 ms with v2.
-Steps-weighted means of those six runs: 25.42 ms, 18.27 ms, and 15.83 ms.
+Medians of those six runs: 25.42 ms, 18.27 ms, and 15.83 ms.
 At 16K / 64K / 128K the same day: 26.01 / 27.92 / 29.11 ms unpatched, 19.47 / 20.98 / 22.95 ms
 with v1, 16.56 / 18.09 / 20.10 ms with v2.
 Decode tok/s per stream (typev2, mean of 2 repeats): +57–65% at 1 stream and +29–44% at 4 streams.
