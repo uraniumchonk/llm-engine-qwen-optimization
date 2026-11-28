@@ -1,12 +1,12 @@
-From 4766c5603f4d429725be856761868fe8254bcf05 Mon Sep 17 00:00:00 2001
+From 3cea5ec674b71929d73db5b4adcbe7a1b7ce4ece Mon Sep 17 00:00:00 2001
 From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 15:57:08 +0800
 Subject: [PATCH] E052: target-attention plan for all candidate page counts
  before the sequence-length sync, GPU-side slot select, behind
  VLLM_E052_PLAN_NO_WAIT=1
 
-Patch file: llm-engine-optimization probes/e052/e052.patch (run record knowledge/runs/20261128-E052-a.yaml).
 Step timing marks in vllm/v1/worker/gpu/meow_step_timing.py are off unless their own env switch is set.
+Card: qwen3.8-27b/vllm/v0.33.0/README.md, E052.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
@@ -303,11 +303,11 @@ index 1a8c6c3..0ca8249 100644
  
 diff --git a/vllm/v1/attention/backends/meow_e052.py b/vllm/v1/attention/backends/meow_e052.py
 new file mode 100644
-index 0000000..209b0f0
+index 0000000..cf9c937
 --- /dev/null
 +++ b/vllm/v1/attention/backends/meow_e052.py
 @@ -0,0 +1,225 @@
-+# E052 (llm-engine-optimization): target FlashInfer decode plan without waiting for the GPU.
++# E052: target FlashInfer decode plan without waiting for the GPU.
 +# Off unless VLLM_E052_PLAN_NO_WAIT=1 (read at import, in untraced worker code).
 +#
 +# With speculative decoding the CPU only knows an upper bound U of each request's KV length:
@@ -534,11 +534,11 @@ index 0000000..209b0f0
 +        logger.info("E052 plan-without-wait: page_size=%d stats=%s", page_size, dict(STATS))
 diff --git a/vllm/v1/worker/gpu/meow_step_timing.py b/vllm/v1/worker/gpu/meow_step_timing.py
 new file mode 100644
-index 0000000..d5034bb
+index 0000000..e32ef39
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/meow_step_timing.py
 @@ -0,0 +1,105 @@
-+# E026 (llm-engine-optimization): per-step CPU timestamps without a profiler.
++# E026: per-step CPU timestamps without a profiler.
 +# Off unless VLLM_MEOW_STEP_TIMING names an output directory. Records only full-CUDA-graph
 +# decode steps; writes one JSON line per step to <dir>/rank<r>_<pid>.jsonl.
 +# Times are microseconds from execute_model entry (em0). gpu_draft_end_to_fwd_us is the GPU-clock

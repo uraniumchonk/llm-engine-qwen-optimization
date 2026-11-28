@@ -26,7 +26,7 @@
          ):
              return linear_batch_invariant(x, layer.weight, bias)
 +        # in_proj_ba sets this. M<=16, N narrow, K long: F.linear picks a
-+        # 16x16 WMMA tile (E002-a, 34.7 us at M=8, N=48, K=5120).
++        # 16x16 WMMA tile (E002, 34.7 us at M=8, N=48, K=5120).
 +        if (
 +            getattr(layer, "small_m_bf16_gemm", False)
 +            and x.dtype == torch.bfloat16
@@ -50,7 +50,7 @@
 +"""BF16 GEMM for a short M and a narrow N.
 +
 +``F.linear`` on in_proj_ba at M=8, N=48, K=5120 dispatches a 4-CTA
-+16x16 WMMA kernel (E002-a: 34.7 us/call). This kernel splits K and
++16x16 WMMA kernel (E002: 34.7 us/call). This kernel splits K and
 +accumulates in fp32:
 +
 +    Y[m, n] = sum_k X[m, k] * W[n, k]

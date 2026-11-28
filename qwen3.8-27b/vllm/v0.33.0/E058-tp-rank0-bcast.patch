@@ -1,15 +1,14 @@
-From b6ac03a6d887f3c61ce2e23b0b10655d444b1487 Mon Sep 17 00:00:00 2001
+From 6fe273131a72bfd83de78a76dede872eb0423f6d Mon Sep 17 00:00:00 2001
 From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 01:04:11 +0800
 Subject: [PATCH] E058: TP ranks use rank 0's draft tokens and sampler results
  behind VLLM_MEOW_TP_SAMPLE_BCAST=1
 
-One NCCL broadcast from TP rank 0 after propose() and one after sample(); ranks other than 0 count how often
-their own values differed and log the counts every 2,000 steps. Fixes the E052-b seq_len desync: per-rank
-Inductor RMSNorm kernels made the DFlash2 drafter pick different drafts on near-ties, the ranks accepted
-different counts and their KV lengths split.
-Patch file: llm-engine-optimization probes/e058/e058.patch; CPU test probes/e058/test_e058_cpu.py;
-run record knowledge/runs/20261128-E052-b.yaml (window6, window4_e058).
+One NCCL broadcast from TP rank 0 after propose() and one after sample(); ranks other than 0 count how
+often their own values differed and log the counts every 2,000 steps. Without it, a per-rank difference
+in the DFlash2 drafter's compiled RMSNorm kernels can make the ranks pick different drafts on near-ties,
+accept different counts and split their KV lengths (https://github.com/vllm-project/vllm/issues/70528).
+Card: qwen3.8-27b/vllm/v0.33.0/README.md, E058.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -20,17 +19,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/vllm/v1/worker/gpu/meow_tp_bcast.py b/vllm/v1/worker/gpu/meow_tp_bcast.py
 new file mode 100644
-index 0000000..34b4add
+index 0000000..7b6a741
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/meow_tp_bcast.py
 @@ -0,0 +1,72 @@
-+# E058 (llm-engine-optimization, test only): TP ranks use TP rank 0's draft tokens and sampler results.
++# E058: TP ranks use TP rank 0's draft tokens and sampler results.
 +#
 +# With TP > 1 every rank keeps its own drafts on the GPU and runs the sampler on its own; the scheduler
 +# follows rank 0. A rank whose drafts or sampled result differ from rank 0's feeds other input ids and,
-+# when the accepted count differs, another KV length into the following steps (E052-b,
-+# knowledge/runs/20261128-E052-b.yaml). One broadcast from rank 0 after propose() and one after sample()
-+# make the ranks agree. Ranks other than 0 count how often their own values differed.
++# when the accepted count differs, another KV length into the following steps
++# (https://github.com/vllm-project/vllm/issues/70528). One broadcast from rank 0 after propose() and one
++# after sample() make the ranks agree. Ranks other than 0 count how often their own values differed.
 +# Switch: VLLM_MEOW_TP_SAMPLE_BCAST=1 (read once at import).
 +import os
 +
@@ -97,14 +96,14 @@ index 0000000..34b4add
 +    ns.copy_(buf[n:n + r].view_as(ns).to(ns.dtype))
 +    nr.copy_(buf[n + r:].view_as(nr).to(nr.dtype))
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 4b37d98..57edcd5 100644
+index 4b37d98..26da941 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -197,6 +197,10 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
  
  logger = init_logger(__name__)
  
-+# E058 (llm-engine-optimization): TP ranks use rank 0's drafts and sampler results (off unless =1).
++# E058: TP ranks use rank 0's drafts and sampler results (off unless VLLM_MEOW_TP_SAMPLE_BCAST=1).
 +from vllm.v1.worker.gpu import meow_tp_bcast as _meow_tpb
 +_MEOW_TP_SAMPLE_BCAST = _meow_tpb.ON
 +

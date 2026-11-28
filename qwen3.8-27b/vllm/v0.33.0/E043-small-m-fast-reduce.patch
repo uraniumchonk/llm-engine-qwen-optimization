@@ -226,7 +226,7 @@ index 3a9dd51..69e89ea 100644
  # E006c: torch.compile traces UnquantizedLinearMethod.apply with a symbolic M
  # (the general graph is traced at max_num_batched_tokens), so a Python
  # `x.shape[0] <= 16` test there is resolved once at trace time and the
- # compiled graph always calls F.linear (E008-a: no _small_m_splitk_kernel in
+ # compiled graph always calls F.linear (E008: no _small_m_splitk_kernel in
  # the 0.33 trace). Registering the call as an opaque custom op moves the
  # M <= MAX_M dispatch to run time, including CUDA-graph capture per size.
 -_E006_ON = __import__("os").environ.get("VLLM_E006_SMALL_M", "1") != "0"

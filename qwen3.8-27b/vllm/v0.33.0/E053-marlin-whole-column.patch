@@ -1,11 +1,11 @@
-From cc0130db6dbd380e15cd00ebcec15d6ddcd586f1 Mon Sep 17 00:00:00 2001
+From 55dc67925b5d49c1ffbeb9d267ad923e4e1599e7 Mon Sep 17 00:00:00 2001
 From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 15:57:08 +0800
 Subject: [PATCH] E053: route small-M bf16 W4A16 (uint4 + zero point, group 32)
  Marlin calls to the whole-column extension behind VLLM_MEOW_MARLIN_WC=1 +
  VLLM_MEOW_MARLIN_LIB
 
-Patch file: llm-engine-optimization probes/e053/e053.patch; extension source probes/data/E053/src, generator probes/e053/make_wc.py.
+Extension sources and build script: qwen3.8-27b/vllm/v0.33.0/ext/meow_wc/.
 Load failure logs one warning and falls back to the wheel kernel.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
