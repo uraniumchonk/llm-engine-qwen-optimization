@@ -51,7 +51,7 @@ is 1 + accepted ÷ drafts.
   quote. At 4 streams, +29–44% is decode tok/s per stream and +18–41% is the batch's
   aggregate tok/s. At 1 stream, decode tok/s is +57–65% (numeric 312 → 507, code
   269 → 434). The one-request greedy step on the same day is a different tool:
-  25.42 ms unpatched is steps-weighted over 6 runs, and 25.1 ms on the chart is the
+  25.42 ms unpatched is the median of 6 runs, and 25.1 ms on the chart is the
   fastest run; v2 is 15.83 ms and 15.81 ms on those two readings
   ([traps](traps.md)).
 - **code** is one short function. The 374.5 tok/s in our table is one request, 88 generated
