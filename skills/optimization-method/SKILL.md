@@ -15,7 +15,7 @@ LMCache, for 488,000). Since 2026-11-17 the CPU is a Ryzen 9 5900X and the power
 is 300 W; the two periods are not a software comparison. On 2026-11-28, one request,
 greedy, no LMCache, min–max of `step_ms_wall`: unpatched 0.33.0 25.11–26.03 ms, patch
 set v1 18.25–18.29 ms, patch set v2 (the vLLM series is 14 lines) 15.81–15.84 ms.
-Steps-weighted: unpatched 25.42 ms over 6 runs, v2 15.83 ms. Start-log KV pool that
+Median of 6 runs: unpatched 25.42 ms, v2 15.83 ms. Start-log KV pool that
 day: 393,229 unpatched, no LMCache; 486,666 for v1 and 466,666 for v2 (the v0.33.0
 card's LMCache-off table, and the live server with LMCache, both print the v1 and v2
 figures).
