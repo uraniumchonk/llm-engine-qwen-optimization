@@ -66,14 +66,14 @@ adopt).
 | E042 | 2026-11-28 | Can the non-causal DFlash2 drafter's sliding-window Triton attention use 3D split-KV? | adopted (v2, E056) | Kernel test 12/12 cases; per drafter layer c1 ctx 4K 128.0 → 21.4 µs. Engine only with E043: c1 18.09–18.24 → 17.88–18.00 ms, c4 0.2–0.3 ms slower; KL 3.17e-4 over 582 positions (E042 + E043). |
 | E043 | 2026-11-28 | One-wave split-K with a fused Triton reduce for the `in_proj_ba` small-M GEMM? | adopted (v2, E056) | CUDA graph per call M=8 6.34 → 3.09 µs, M=16 6.58 → 3.18 µs. Engine only with E042 (see E042). |
 | E044 | 2026-11-28 | An NVFP4 (W4A16 Marlin) copy of the target lm_head for the drafter? | adopted (v2, E056) | c1 17.88–18.00 → 16.85–16.98 ms; KV pool 489,333 → 470,666 tokens; 37 real requests: greedy acceptance 3.283 → 3.218, aggregate greedy 171.3 → 177.7 tok/s. |
-| E045 | 2026-11-28 | Local argmax across TP ranks for DFlash draft tokens? | adopted (v2, E056) | c1 16.53–16.65 → 16.48–16.59 ms, within run-to-run spread; KL 0 over 768 positions (bitwise identical). |
+| E045 | 2026-11-28 | Local argmax across TP ranks for DFlash draft tokens? | adopted (v2, E056) | c1 16.53–16.65 → 16.48–16.59 ms; c4 prose/mixed 22.01–22.35 → 21.98–22.19 ms, within the run-to-run spread; KL 0 over 768 positions (bitwise identical). |
 | E046 | 2026-11-28 | Skip the multimodal merge on text-only steps? | adopted (v2, E056) | No measurable step change (c1 16.48–16.59 → 16.50–16.75 ms); KL 0 over 768 positions; image requests 5/5 greedy identical with the switch off vs on. |
 | E047 | 2026-11-28 | Run short GDN prefills (≤ 256 tokens) through the in-place recurrent kernel? | adopted (v2, E056) | TTFT 39 new tokens 54.9 → 30.8 ms, +131 on a 9,856-token cache 154.4 → 106.2 ms; decode step unchanged; KL 4.08e-4 over 464 positions. |
 | E048 | 2026-11-28 | E042-E047 on 16K / 64K / 128K cached contexts with +50 to +8K new tokens | measured | Decode step 19.54 / 20.84 / 22.81 → 17.41 / 18.86 / 20.66 ms (1 run per context). The increment cells hit only up to the last 1,600-token boundary, so their TTFT does not measure the stated increments (correction in the record). |
 | E049 | 2026-11-28 | Where is lossless headroom below the kernels (Marlin, all-reduce, clocks)? | measured, led to E053 | Marlin at M ≤ 8: 4.6–5.2 µs fixed per call plus bytes at 824–844 GB/s, 256 calls per step. A whole-column launch rule: 9.678 → 9.164 ms per step for the int4 GEMMs (−0.514 ms, kernel level). All-reduce: about 0.5 of 1.0 ms per step is the push, the rest is waiting between cards. |
 | E052 | 2026-11-28 | Plan the target decode attention before the `seq_lens.cpu()` sync? | adopted (v2, E056) | c1 step median 18.20 → 17.625 ms; GPU gap from drafter end to target forward 675.8 → 104.4 µs; KL 0 over 1,967 tokens (bitwise identical); 248 + 4,096 plan cases equal. |
 | E053 | 2026-11-28 | E049's whole-column Marlin launch rule as an engine extension? | adopted (v2, E056) | Decode step at 16K / 64K / 128K −0.29 / −0.46 / −0.40 ms (E054); KL 4.16e-4 over 797 tokens; not bitwise identical for small M (op level max difference 0.0078). |
-| E054 | 2026-11-28 | E052, E053 and E042-E047 alone and together on 16K / 64K / 128K contexts | measured | Decode step 19.53 / 21.09 / 23.03 → 16.56 / 18.09 / 20.08 ms with everything on; repeat of the base arm within −0.09 to +0.12 ms. E052 + E053 add −0.93 to −1.01 ms on top of E042-E047. |
+| E054 | 2026-11-28 | E052, E053 and E042-E047 alone and together on 16K / 64K / 128K contexts | measured | Decode step 19.53 / 21.09 / 23.03 → 16.56 / 18.09 / 20.08 ms with everything on; repeat of the base arm within −0.09 to +0.12 ms. E052 + E053 add −0.93 to −1.01 ms on top of E042-E047. Under nsys the short-prompt step is 74% weight reads ([step-anatomy.md](step-anatomy.md), 2026-11-28). |
 | E055 | 2026-11-28 | Whole-column Marlin that prefetches the next call's weights into L2? | dead | Kernel level −0.063 ms per step at M=8 and −0.131 ms at M=1, bit-equal output; below our 0.25 ms decision line; not wired into the engine. |
 | E056 | 2026-11-28 | Deploy patch set v2 (E042-E047, E052, E053, `VLLM_GDN_DECODE_KERNEL=triton`) | adopted (in production since 2026-11-28) | Decode step at 16K / 64K / 128K 19.47 / 20.98 / 22.95 → 16.56 / 18.09 / 20.10 ms; c1 short prompt 18.27 → 15.83 ms; KL 4.71e-4 over 1,125 tokens. With LMCache: KV reuse checks 4/4 identical, KL 0; KV pool 486,666 → 466,666 tokens. |
 
@@ -101,6 +101,13 @@ Ryzen 9 5900X, GPUs at a 300 W limit):
 | + patch set v1 (the rows above, plus E031) | 18.25–18.29 | 486,666 | E056 |
 | + E042–E047 and `VLLM_GDN_DECODE_KERNEL=triton` | 16.78–16.89 | not read | E054 |
 | + E052, E053 = patch set v2 | 15.81–15.84 | 466,666 | E056 |
+
+The 2026-11-28 ranges in that table, other than the E042–E047 row, are the minimum and
+maximum of `step_ms_wall` over 6 readings (code, prose, mixed × 2) in one arm. The
+E042–E047 row is 3 readings in an earlier window the same day (v1 there 18.33–18.36 ms,
+v2 there 15.80–15.82 ms). A steps-weighted mean of the six unpatched readings is 25.42 ms.
+The 25.1 ms mark on the 2026-11-28 chart is the fastest of those six, printed to 0.1 ms.
+The repeat v1 arm, after the v2 arm, reached 18.31 ms on one of 6 readings.
 
 Decisions and the measured reason for each:
 
@@ -173,3 +180,9 @@ runs at a 300 W limit for the rows dated 2026-11-28; this page has no A/B of the
   while the last request's first-token time is equal. Cause not examined (E056).
 - Four GPUs: vLLM 0.33 disables its custom all-reduce on more than two PCIe-only GPUs and
   falls back to NCCL; we have not measured tensor parallel 4 on 0.33.
+- More than 4 concurrent requests, and preemption, were not measured on patch set v2
+  (E054, E056).
+- `kv_probe` was not run on patch set v2 (E056). The check needs a branch the production
+  tree does not carry. The 2026-11-04 digest counts above (E012, E014) are from those runs.
+- E041 is not part of patch set v2 (E056). It is one of the experiments this page does not
+  list.
