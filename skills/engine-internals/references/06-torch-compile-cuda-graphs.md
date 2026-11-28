@@ -53,7 +53,10 @@ compile cache of 0.33. The E006c card in
 
 - So a cross-build comparison carries about 4.5e-4 KL before any patch changes the math;
   E006c, PCIe IPC and the Triton GDN kernel all landed at 4.1e-4 to 4.7e-4. Tree and
-  cache root were not separated in E018.
+  cache root were not separated in E018. 2026-11-28: the same tree on the live server
+  and on a test instance is also in that band (v1, 973 tokens, KL 4.52e-4). Compare two
+  builds only on the same kind of instance
+  ([validation](../../measurement/references/validation.md)).
 
 ## Graphs, launch time and profilers
 
