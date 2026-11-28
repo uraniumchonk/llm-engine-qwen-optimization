@@ -119,7 +119,13 @@ From the start log line `GPU KV cache size: N tokens`; fp8 KV, `--max-model-len`
 | + PCIe IPC all-reduce | 486,666 | E007 |
 | 0.33.0 without speculative decoding | 633,831 | E006 |
 | 0.28.0, both attention backends Triton, bf16 KV, 128k context | 163,469 | EXP-1 |
+| 2026-11-28 unpatched 0.33.0, no LMCache | 393,229 | v0.33.0 card |
+| 2026-11-28 patch set v1 | 486,666 | v0.33.0 card, LMCache off; live server with LMCache prints the same |
+| 2026-11-28 patch set v2 | 466,666 | v0.33.0 card, LMCache off; live server with LMCache prints the same |
 
+- 394,971 (E004, before 2026-11-17) and 393,229 (2026-11-28) are two unpatched
+  readings. 488,000 is E005 alone, no LMCache, 2026-11-03. E044's NVFP4 lm_head copy
+  moved one test instance from 489,333 to 470,666 tokens (−18,667).
 - E005 adds 23.1% tokens while available KV memory grows 3.1%; tokens per GiB grow 19.4%.
 - The no-speculation instance loads no drafter weights, has no drafter group and holds no
   speculative GDN slots; its pool is 633,831 tokens.
