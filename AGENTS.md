@@ -24,7 +24,7 @@ What the Qwen3.8-27B set did on our rig (one request, greedy; details in
 ranges are the min–max of `step_ms_wall` on 2026-11-28 (Ryzen 9 5900X, GPU power limit
 300 W, the hardware since 2026-11-17). The median of the same six unpatched
 runs is 25.42 ms; v2's is 15.83 ms. Before 2026-11-17 (Ryzen 5 5600, 250 W) the
-unpatched engine read 27.10–27.47 ms and the v1 patches 19.74–19.91 ms. KV pool
+unpatched engine read 27.10–27.47 ms and E003, E005 and E006a/b/c 19.74–19.91 ms. KV pool
 393,229 → 466,666 tokens (start-log readings; 486,666 with v1), LMCache L2 bytes −43%
 with E014; prefix hits on a 64-token grid with E031 (agent turns with a fixed system
 prompt and tools, 29.5K tokens: TTFT p50 796 → 230 ms). Whole-stack benchmark tables live in
