@@ -197,9 +197,9 @@ prompt the next class is target attention, 2,383.6 / 18,036.4 = 13.2%.
   is the figure the run record calls measured. The record's arithmetic floor, not measured
   in the engine: a 67 MB read per layer is 75 µs; 8 positions × 12 query heads against 2 KV
   heads is 6.45 GFLOP per layer, 99 µs at 65 TFLOPS.
-- The `in_proj_ba` class does not hold the same kernels on the two arms (E043's two kernels
-  versus E006a's one): 47.67 calls per step against 95.30 on the short prompt, and 47.49
-  against 94.50 on the long prompt. It is not a before/after for E043.
+- The `in_proj_ba` class does not hold the same kernels on the two arms (E006a's one kernel
+  on the v1 arm, E043's two on the v2 arm): 47.67 calls per step against 95.30 on the
+  short prompt, and 47.49 against 94.50 on the long prompt. It is not a before/after for E043.
 
 ## Earlier: vLLM 0.28.0 production (EXP-0, E002)
 
