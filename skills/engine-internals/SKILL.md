@@ -17,23 +17,28 @@ are about to touch, then the layers directly above and below it.
    [references/01-stack-top-down.md](references/01-stack-top-down.md).
    An HTTP request passes the API server, the engine core (scheduler, KV cache manager,
    KV connector) and one worker process per GPU, which replays CUDA graphs and samples.
-   On our rig a speculative decode step is 19.3–19.9 ms of which the target model's 64
-   layers take 14.2 ms of GPU time; the CPU critical path after the last host sync is
-   816 µs (E022, E026). The scheduler and API server are not on the critical path at one
-   request.
+   On our rig a speculative decode step was 19.3–19.9 ms on 2026-11-04 (E022, E026;
+   Ryzen 5 5600, 250 W), of which the target model's 64 layers take 14.2 ms of GPU
+   time; the CPU critical path after the last host sync is 816 µs. 2026-11-28, one
+   request, greedy, no LMCache: patch set v2 is 15.81–15.84 ms (min–max of
+   `step_ms_wall`; Ryzen 9 5900X, 300 W). That layer split was not recomputed for v2.
+   The scheduler and API server are not on the critical path at one request.
 
 2. **Hybrid GDN KV cache** ->
    [references/02-hybrid-gdn-kv-cache.md](references/02-hybrid-gdn-kv-cache.md).
    48 Gated DeltaNet layers keep a fixed-size recurrent state per request; 16 attention
    layers keep KV per token; the drafter adds 5 sliding-window layers. vLLM groups layers
    of equal spec into KV cache groups and picks the group size from the smallest bucket,
-   which E005 overrides (KV pool 396,364 → 488,000 tokens). Read before touching group
+   which E005 overrides (KV pool 396,364 → 488,000 tokens, E005 alone, no LMCache,
+   2026-11-03). 2026-11-28 pools are in
+   [02](references/02-hybrid-gdn-kv-cache.md). Read before touching group
    size, block size, align mode or anything that changes the KV layout.
 
 3. **Speculative decoding with DFlash2** ->
    [references/03-spec-decode-dflash.md](references/03-spec-decode-dflash.md).
    The target verifies 8 tokens per request per step; the drafter proposes 7 in one
-   non-causal forward and reads the full lm_head again. Step time does not follow the
+   non-causal forward and reads the full lm_head again (2026-11-28 v2: an NVFP4 copy,
+   E044). Step time does not follow the
    acceptance rate, so prose (acceptance about 6%) gains little. Read before touching the
    drafter, its attention backend, the verify width or the rejection sampler.
 
@@ -47,8 +52,10 @@ are about to touch, then the layers directly above and below it.
 5. **Kernels on Ampere sm86** ->
    [references/05-ampere-sm86.md](references/05-ampere-sm86.md).
    No fp8 tensor cores (E003 decodes fp8 KV in software for Triton), poor cuBLAS choices
-   at small M (E006), Marlin W4A16 near memory bandwidth at M=8, a 250 W power cap that
-   sets the clocks. Read before writing or swapping a kernel.
+   at small M (E006), Marlin W4A16 near memory bandwidth at M=8. The clocks in
+   [05](references/05-ampere-sm86.md) were read under a 250 W cap; since 2026-11-17
+   the cap is 300 W, and there is no A/B of the limit alone. Read before writing or
+   swapping a kernel.
 
 6. **torch.compile and CUDA graphs** ->
    [references/06-torch-compile-cuda-graphs.md](references/06-torch-compile-cuda-graphs.md).
