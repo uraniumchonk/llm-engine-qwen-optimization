@@ -74,6 +74,32 @@ the [model README](../../qwen3.8-27b/README.md#test-rig).
 | kv_probe (test only) | LMCache server env | `LMCACHE_MEOW_KV_PROBE=1` | — |
 | upstream switch, not a patch | vLLM env | `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1` | custom all-reduce |
 
+The rows above are the 2026-11-07 set. These are also set in production (E031 and E030
+since 2026-11-13, E033 and E034 since 2026-11-14, patch set v2 since 2026-11-28). The
+vLLM 0.33.0 series is 14 lines. Unset means the upstream path, except E006a/b/c as in
+the table above.
+
+| Patch | Where | Value we run | Unset |
+|---|---|---|---|
+| E030 | LMCache server env | `LMCACHE_MEOW_L2_SYNC=1` | upstream index |
+| E031 | vLLM env and flag | `VLLM_E031_SWA_FINE_HITS=1` and `--prefix-match-unit 64` | block-grid hits |
+| E033 | server and vLLM env | `LMCACHE_MEOW_LOCAL_SKIP=1` on both; `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` on vLLM | upstream lookup |
+| E034 | LMCache server env | `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1`, with `--l2-store-policy default` | upstream reservation |
+| E042 | vLLM env | `VLLM_TRITON_SWA_3D=1` | upstream 2D/3D choice |
+| E043 | vLLM env | `VLLM_E006_FAST=1` | E006c's earlier kernel |
+| E044 | vLLM env | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` (`fp8` needs SM89 or newer) | drafter shares the bf16 lm_head |
+| E045 | vLLM env | `VLLM_DFLASH_LOCAL_ARGMAX=1` | all-gather of draft logits |
+| E046 | vLLM env | `VLLM_FAST_TEXT_EMBEDS=1` | multimodal merge on text steps |
+| E047 | vLLM env | `VLLM_GDN_SHORT_PREFILL_MAX=256` | chunked GDN prefill |
+| E052 | vLLM env | `VLLM_E052_PLAN_NO_WAIT=1` | per-step `seq_lens.cpu()` sync |
+| E053 | vLLM env | `VLLM_MEOW_MARLIN_WC=1` and `VLLM_MEOW_MARLIN_LIB=<path to meow_wc.so>` | upstream `marlin_gemm` |
+| upstream, not a patch | vLLM env | `VLLM_GDN_DECODE_KERNEL=triton` | default `cuda` when that path is supported |
+
+`meow_wc.so` is built from `qwen3.8-27b/vllm/v0.33.0/ext/meow_wc/`. `apply.sh` does not
+build it and does not copy it. A library rebuilt there loads; its sha256 differs from
+the one our production process loads, and the rebuilt file was not run on a GPU
+(checked 2026-11-28).
+
 - The target keeps `--attention-backend FLASHINFER`; only the drafter moves to Triton.
 - E014 without `--separate-object-groups` on the server reads the null block id as
   block 0, which is wrong data. Start the server with the flag before setting K.
@@ -87,11 +113,24 @@ whatever the step time says.
 |---|---|---|
 | E003 | `Triton attention: fp8 e4m3 KV via software dequant (E003)`; drafter `Capturing dflash2 CUDA graphs (FULL)` | `FP8 KV cache is not supported by the Triton attention backend` = switch unset; `type fp8e4nv not supported in this architecture` = an fp8 tensor (often the query) reached Triton |
 | E005 | `E005: VLLM_KV_GROUP_SIZE overrides 5 -> 16 for layer counts [48, 16, 5]`; `GPU KV cache size` about 488,000 tokens on our rig without LMCache | `VLLM_KV_GROUP_SIZE must be a positive integer`; a divisibility ValueError; no line = another grouping path returned first |
-| E006a/c | no log line: in an nsys trace `in_proj_ba` runs `_small_m_splitk_kernel` | `cutlass_80_wmma_tensorop_bf16_s161616gemm` still present; step back near 21.2 ms on our rig |
+| E006a/c | no log line: in an nsys trace `in_proj_ba` runs `_small_m_splitk_kernel` | `cutlass_80_wmma_tensorop_bf16_s161616gemm` still present. On 2026-11-04 that put the step back near 21.2 ms (Ryzen 5 5600, 250 W) |
 | E006b | no log line | — |
 | E014 | `LMCACHE_MEOW_CKPT_K=4 roles=['gdn', 'gdn', 'gdn', 'attention', 'drafter']` | roles all `attention`: detection failed, every chunk stored; one warning line: an exception, every chunk stored |
+| E030 | `LMCACHE_MEOW_L2_SYNC: indexed N files` | no such line, or the index count disagrees with the file count |
+| E031 | no `Disabling fine-grained prefix-cache hits ... SlidingWindowManager` | that line means the switch did not reach the engine |
+| E042, E043, E046, E047 | no line of their own. The API server prints `Unknown vLLM environment variable detected: <name>`, which means the variable is set, not that the path ran | E043 off: nsys still shows `_small_m_splitk_kernel` rather than `_small_m_splitk_fast_kernel` |
+| E044 | one line per rank: `Quantized a nvfp4 copy of the lm_head` | no such line |
+| E045 | one line per rank: `Using local argmax reduction for draft token generation` | no such line |
+| E052 | per rank: `E052 plan-without-wait: new wrapper` | no such line, or `true page count was outside` |
+| E053 | one line per rank: `E053 whole-column Marlin on:` | `E053 whole-column Marlin off, load failed` |
+| GDN kernel | `GDN spec decode kernel: triton` | the line says `cuda`, or it is absent |
 | LMCache build | server start log lists kernel groups GDN `hs=560` ×3, attention `kv=2 hs=512`, drafter `nh=4 hs=256` | an `undefined symbol` import error of `lmcache.cuda_ops`: rebuild from the sdist |
 | PCIe IPC | `Using ['FLASHINFER_PCIE_IPC', 'CUSTOM', 'PYNCCL'] all-reduce backends` | only `CUSTOM, PYNCCL`: the variable is not in the engine's environment |
+
+The `about 488,000 tokens` cell for E005 is E005 alone, without LMCache, on 2026-11-03.
+On 2026-11-28 the start log read 393,229 unpatched (no LMCache), 486,666 with patch set
+v1 and LMCache, and 466,666 with patch set v2 and LMCache. E044's drafter lm_head copy
+is one reason the v2 pool is smaller (489,333 → 470,666 on the E044 test instance).
 
 Per-patch failure signs in full: the "Signs it is off or broken" line of each card.
 
@@ -102,7 +141,12 @@ Tools and rules: [measurement](../measurement/SKILL.md).
 
 1. Step time: `step_probe.py --types code,prose,mixed --max-tokens 300 --conc 1 --reps 2`.
    Ours, one request, greedy, without LMCache: 27.10–27.47 ms unpatched 0.33.0, 19.74–19.91
-   ms with the full series ([results](../../qwen3.8-27b/results/README.md#adopted-path)).
+   ms with E003, E005 and E006a/b/c (2026-11-03 to 2026-11-04, Ryzen 5 5600, 250 W;
+   [results](../../qwen3.8-27b/results/README.md#adopted-path)). 2026-11-28, Ryzen 9 5900X,
+   300 W, same probe shape: 25.11–26.03 ms unpatched, 18.25–18.29 ms with patch set v1,
+   15.81–15.84 ms with the 14-line series (v2). Those three are min–max of `step_ms_wall`.
+   The steps-weighted figures for the unpatched runs and for v2 are 25.42 ms (6 runs) and
+   15.83 ms.
 2. Greedy identity for E003 and E005 (drafter backend and KV layout): the texts that
    `step_probe.py --out` saves should match the unpatched run; ours were 6/6 for each.
 3. Decode logits for E006 (target math): `logit_diff.py gen` on both builds and on the
@@ -120,13 +164,21 @@ A patch that shows its log line but fails its numeric check stays off.
 - Switch level, no reinstall: unset `VLLM_TRITON_FP8_SW_DEQUANT` (and move the drafter
   back to its old backend), unset `VLLM_KV_GROUP_SIZE`, unset `LMCACHE_MEOW_CKPT_K` or set
   0, set `VLLM_E006_SMALL_M=0`. E003, E005 and E014 then run upstream code paths; E006a/c
-  route to `F.linear`. E006b has no switch.
+  route to `F.linear`. E006b has no switch. 2026-11-28: also unset each variable in the
+  second table of section 3, including `VLLM_MEOW_MARLIN_LIB`. E042–E047, E052 and E053
+  then run the upstream path. `VLLM_GDN_DECODE_KERNEL` goes back to `cuda` where that
+  path is supported.
 - File level: restore the backup and delete the files the series created
-  (`small_m_bf16_gemm.py` for vLLM 0.33.0, `meow_checkpoint.py` for LMCache 0.5.6):
+  (`small_m_bf16_gemm.py` for vLLM 0.33.0, `meow_checkpoint.py` for LMCache 0.5.6,
+  and, since 2026-11-28, `vllm/v1/attention/backends/meow_e052.py` and
+  `vllm/v1/worker/gpu/meow_step_timing.py`). E042–E047 and E053 edit files that already
+  exist; the backup puts those bytes back. `ext/meow_wc/` is not part of the series:
 
 ```bash
 tar -C "$ROOT" -xzf pre-patch-backup.tgz
-rm -f "$ROOT/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py"
+rm -f "$ROOT/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py" \
+      "$ROOT/vllm/v1/attention/backends/meow_e052.py" \
+      "$ROOT/vllm/v1/worker/gpu/meow_step_timing.py"
 scripts/apply.sh "$V" "$ROOT" --check   # must now report CLEAN
 ```
 
