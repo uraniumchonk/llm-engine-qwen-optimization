@@ -56,8 +56,13 @@ Ryzen 5 5600 at 250 W). Same method, rows cumulative:
 | + E052, E053 = patch set v2 | 15.81–15.84 | 466,666 |
 
 The third row comes from an earlier window of the same day (3 runs; v1 read 18.33–18.36 and
-v2 15.80–15.82 ms there). Output of v2 against v1: top-20 decode logit KL 4.71e-4, top-1
-agreement 99.56% over 1,125 greedy tokens; not bitwise identical.
+v2 15.80–15.82 ms there). The other three 2026-11-28 ranges are the minimum and maximum of
+`step_ms_wall` over 6 readings (code, prose, mixed × 2) in one arm: unpatched 25.11–26.03,
+v1 before the v2 arm 18.25–18.29, v2 15.81–15.84. The repeat v1 arm after v2 reached 18.31 ms
+on one of 6 readings. A steps-weighted mean of the same six unpatched readings is 25.42 ms.
+The 25.1 ms mark on the 2026-11-28 chart is the fastest of those six, printed to 0.1 ms.
+Output of v2 against v1: top-20 decode logit KL 4.71e-4, top-1 agreement 99.56% over 1,125
+greedy tokens; not bitwise identical.
 
 Switches of patch set v2, added to v1's:
 
@@ -249,7 +254,10 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   import, so a new value needs a process restart.
 - Signs it is off or broken: E042 has no log line of its own; the API server prints
   `Unknown vLLM environment variable detected: VLLM_TRITON_SWA_3D`. Broken: drafter acceptance
-  drops, or the c1 step returns to its switch-off value on the same workload.
+  drops, or the c1 step returns to its switch-off value on the same workload. A Triton
+  compile error at CUDA graph capture is the sign inferred for a constexpr mismatch; that
+  error was not seen in a run. The kernel test fails when 3D versus 2D or versus the fp32
+  reference exceeds 2e-2, or the output is not finite.
 - Measured (2026-11-28, 2× RTX 3090 at 300 W, Ryzen 9 5900X, TP2, no LMCache):
   - Kernel test, 12 cases (window 2048, seq_lens 16 to 65,536, q 1 and 8, causal and
     non-causal; 3D vs 2D vs fp32 reference, limit 2e-2): all pass. Per drafter attention
@@ -375,8 +383,12 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   also requires `enable_adaptive_verification` off.
 - Keep when porting: greedy drafting only. The two sites differ (V1 has no
   `enable_adaptive_verification` condition); our server runs the V2 model runner, so the
-  `speculator.py` site is the one in effect. The offset form of `draft_id_to_target_id`
-  follows other upstream drafters; recheck its meaning in a new version.
+  `speculator.py` site is the one in effect. With `draft_sample_method` set to
+  `probabilistic` the switch does not enable the path. Upstream raises when
+  `use_local_argmax_reduction` and probabilistic sampling are both on. Upstream
+  `get_top_tokens` rejects a non-positive logits scale and applies tanh when the drafter
+  sets a soft cap. The offset form of `draft_id_to_target_id` follows other upstream
+  drafters; recheck its meaning in a new version.
 - Signs it is off or broken: on: one line per rank, `Using local argmax reduction for draft
   token generation (communication: O(2*tp_size) vs O(vocab_size)).` Off: no such line.
   Broken: `use_local_argmax_reduction is enabled but draft model ... does not implement
@@ -464,7 +476,10 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   and is replaced whole when upstream syncs FLA.
 - Signs it is off or broken: no log line of its own; the API server prints `Unknown vLLM
   environment variable detected: VLLM_GDN_SHORT_PREFILL_MAX`. Off: short-increment TTFT does
-  not drop as below.
+  not drop as below. Broken: continuing one prompt differs from a cold compute of the same
+  prompt (the record infers a state written into the wrong slot; that mismatch was not seen
+  in these runs). A Triton compile error at a very small `num_prefill_tokens` means the new
+  constexpr did not compile.
 - Measured (2026-11-28, 2× RTX 3090 at 300 W, Ryzen 9 5900X, TP2, no LMCache):
   - Kernel test, 7 cases against the chunked path: max |o| difference ≤ 3.7e-4, |h| ≤ 3.9e-3.
     48-layer GDN prefill time: T=16 26.8 → 3.5 ms, T=128 27.9 → 6.8 ms, T=256 26.5 → 13.5 ms.
@@ -527,8 +542,9 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   span=<B> B plan_info=(...)` once per CUDA-graph decode wrapper, and `E052 plan-without-wait:
   page_size=64 stats={...}` at the 1st fast step and every 2,000 after. Broken: `E052: a
   request's true page count was outside its candidates; the step(s) since the last check used
-  a wrong plan. Plan-without-wait is now off.`; `bad` > 0 or few `fast` against many
-  `fallback_*` in the stats; decode logits differ from switch off.
+  a wrong plan. Plan-without-wait is now off.`; in the stats, `bad` > 0, `pin_waits` large
+  (the design expects 0), or few `fast` against many `fallback_*`; decode logits differ
+  from switch off.
 - Measured (2026-11-28, 2× RTX 3090 at 300 W, Ryzen 9 5900X, TP2, no LMCache):
   - Without the engine (run record E052): 248 cases with 1–3 requests and all 4,096
     acceptance combinations with 4 requests: plan fields equal, captured attention graph
@@ -559,8 +575,12 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   writes `marlin_wc_host.cu`, `kernels_wc.cu` and `kernel_selector.h` from upstream
   `marlin.cu`; `build.sh` compiles them (needs `CUDA_HOME` and `TORCH`; about 20 to 40 s);
   `SHA256SUMS` lists the hashes.
-- Problem: the int4 GEMMs are the largest share of a decode step (run record E054: about
-  10.3 ms of a 15.9 to 19.2 ms step under nsys). For decode sizes (M ≤ 8) run record E049
+- Problem: the int4 GEMMs are the largest class in a decode step. Run record E054, nsys,
+  one short request: 10,322.4 µs of int4 GEMM inside a 15,858.5 µs step with every v2
+  switch on, and 10,302.4 µs inside a 19,212.6 µs step with them off (65.1% and 53.6% of
+  those class walls; arithmetic on the class times in
+  [step-anatomy.md](../../results/step-anatomy.md)).
+  For decode sizes (M ≤ 8) run record E049
   measured a launch rule in which each block owns whole output
   columns over all of K (grid = N / thread_n, one slice, no barrier, no global reduction),
   with the kernel templates unchanged; its kernel-level estimate was −0.51 ms per step.
@@ -622,7 +642,8 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   16.85–16.98 → 16.51–16.68 ms; 8.8K-token prompt c1 17.40 / 17.48 → 17.10 / 17.06 ms; KV pool
   470,666 → 466,666 tokens; KL against the series without v2 3.66e-4, top-1 0.9937 over 475
   positions. Run record E047 (2026-11-28, cuda / triton / cuda, 3 cold runs each, E042–E044
-  on): 8.8K-token c1 step 17.39–17.58 (cuda) vs 17.01–17.06 ms (triton); 4-request cold
-  decode wall 10.50–10.79 s vs 10.44–10.53 s. The first E044 run's 9.965 s for 4 requests did
+  on): 8.8K-token c1 step, cuda rounds 17.39–17.54 and 17.37–17.58 ms versus triton
+  17.01–17.06 ms; 4-request cold decode wall, cuda 10.50–10.79 s versus triton 10.44–10.53 s.
+  The first E044 run's 9.965 s for 4 requests did
   not reproduce. The later v2 runs (E048, E053, E054) include it in their switch set.
 - Not measured: its own contribution with E045–E047, E052 and E053 also on.
