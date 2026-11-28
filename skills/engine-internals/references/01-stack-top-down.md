@@ -17,7 +17,9 @@ references are to the vLLM 0.33.0 release unless marked 0.28.
 
 - During decode the two TP workers and the engine core each keep about one CPU thread
   busy on our 6-core / 12-thread CPU. Other CPU jobs on the machine lengthen the step
-  (19.9 → 22.5 ms in one run, E021).
+  (19.9 → 22.5 ms in one run, E021). That core count is the Ryzen 5 5600 used through
+  2026-11-16. Since 2026-11-17 the CPU is a Ryzen 9 5900X; this note does not record
+  that CPU's core count. The 19.9 → 22.5 ms reading is E021, before the CPU change.
 - 0.33 enables async scheduling for this setup (no disable warning in the start log): the
   worker starts preparing step n+1 while the GPU still runs step n (E026).
 - The output path runs backwards: worker → engine core (sampled token ids) → API server
@@ -34,14 +36,19 @@ medians at one request):
 2. Attention metadata per KV cache group. The target's FlashInfer builder calls
    `seq_lens.cpu()` (`v1/attention/backends/flashinfer.py:1678`), a device-to-host copy that
    waits for the GPU to finish the previous target verify and drafter: 16.4 ms at one
-   request, 27.1 ms at four. Most of that is waiting, not work.
+   request, 27.1 ms at four (E026, 2026-11-04). Most of that is waiting, not work.
+   2026-11-28: with `VLLM_E052_PLAN_NO_WAIT=1` a qualifying decode step plans before that
+   sync. The measured step change at one request is −0.47 ms at 16K, −0.52 ms at 64K and
+   −0.52 ms at 128K (run record E054), not −16.4 ms. Steps that miss the guard still sync.
 3. After the wait, on the critical path: FlashInfer metadata (445 µs), embedding inputs
    (248 µs), model inputs (60 µs), CUDA graph launch call (58 µs); 816 µs in total.
 4. GPU: the captured graph runs the 64 target layers and the target lm_head, then the
    rejection sampler compares the 7 draft tokens with the target's choices.
 5. Sampling on the CPU side (849 µs), then the DFlash2 propose call (205 µs): the drafter
    graph runs 5 sliding-window layers over 7 masked positions in one forward and picks
-   candidates through the full lm_head.
+   candidates through the full lm_head. 2026-11-28, patch set v2: that drafter read uses
+   an NVFP4 copy of the head (E044); the target stays bf16. See
+   [03-spec-decode-dflash.md](03-spec-decode-dflash.md).
 6. Sampled ids go back to the engine core; the next `execute_model` starts.
 
 The drafter's own metadata no longer syncs once it runs on `TRITON_ATTN` (E003): Triton
@@ -52,8 +59,12 @@ On FlashInfer the non-causal drafter runs eager and its build reaches the same
 
 ## Where the time goes on our rig
 
-Decode, one request, production code (E022 nsys cycle, E026 timestamps; full tables in
-[step-anatomy.md](../../../qwen3.8-27b/results/step-anatomy.md)):
+The table is E022 and E026 (2026-11-04, Ryzen 5 5600, 250 W). It was not recomputed
+for patch set v2. 2026-11-28, one request, greedy, no LMCache, min–max of
+`step_ms_wall` for v2 is 15.81–15.84 ms (Ryzen 9 5900X, 300 W).
+
+Decode, one request, production code of that day (E022 nsys cycle, E026 timestamps;
+full tables in [step-anatomy.md](../../../qwen3.8-27b/results/step-anatomy.md)):
 
 | Part | ms per step | Lever we used or tried |
 |---|---|---|
