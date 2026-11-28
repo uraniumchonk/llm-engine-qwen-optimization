@@ -105,7 +105,7 @@ Ryzen 9 5900X, GPUs at a 300 W limit):
 The 2026-11-28 ranges in that table, other than the E042–E047 row, are the minimum and
 maximum of `step_ms_wall` over 6 readings (code, prose, mixed × 2) in one arm. The
 E042–E047 row is 3 readings in an earlier window the same day (v1 there 18.33–18.36 ms,
-v2 there 15.80–15.82 ms). A steps-weighted mean of the six unpatched readings is 25.42 ms.
+v2 there 15.80–15.82 ms). The median of the six unpatched readings is 25.42 ms.
 The 25.1 ms mark on the 2026-11-28 chart is the fastest of those six, printed to 0.1 ms.
 The repeat v1 arm, after the v2 arm, reached 18.31 ms on one of 6 readings.
 
