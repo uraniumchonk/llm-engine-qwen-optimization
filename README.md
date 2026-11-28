@@ -10,7 +10,7 @@ Built and measured on one rig (Qwen3.8-27B + DFlash2 on 2× RTX 3090), structure
 
 Every number below is measured on our rig with correctness validation (greedy identity, top-20 decode logit KL against a measured noise floor, or bitwise GPU KV checksums). Ranges over means; full setup in [`qwen3.8-27b/README.md`](qwen3.8-27b/README.md) and [`results`](qwen3.8-27b/results/README.md). The decode rows compare patch set v2 with the unpatched vLLM 0.33.0 wheel on the same day and hardware (2026-11-28, Ryzen 9 5900X, GPU0/1 at a 300 W limit).
 
-The chart's 25.1 ms and 15.8 ms are the fastest run of each end stage (minimum wall step time, shown to 0.1 ms). A range such as 25.11–26.03 ms is the minimum and maximum of the runs named with it. The steps-weighted mean of the six short-prompt runs is 25.42 ms unpatched, 18.27 ms for v1, and 15.83 ms for v2. Decode tok/s per stream and aggregate tok/s of the batch are different metrics; both are named in the table.
+The chart's 25.1 ms and 15.8 ms are the fastest run of each end stage (minimum wall step time, shown to 0.1 ms). A range such as 25.11–26.03 ms is the minimum and maximum of the runs named with it. The median of the six short-prompt runs is 25.42 ms unpatched, 18.27 ms for v1, and 15.83 ms for v2. Decode tok/s per stream and aggregate tok/s of the batch are different metrics; both are named in the table.
 
 | Metric | Before | After | What drove it |
 |---|---|---|---|
