@@ -59,7 +59,7 @@ The third row comes from an earlier window of the same day (3 runs; v1 read 18.3
 v2 15.80–15.82 ms there). The other three 2026-11-28 ranges are the minimum and maximum of
 `step_ms_wall` over 6 readings (code, prose, mixed × 2) in one arm: unpatched 25.11–26.03,
 v1 before the v2 arm 18.25–18.29, v2 15.81–15.84. The repeat v1 arm after v2 reached 18.31 ms
-on one of 6 readings. A steps-weighted mean of the same six unpatched readings is 25.42 ms.
+on one of 6 readings. The median of the same six unpatched readings is 25.42 ms.
 The 25.1 ms mark on the 2026-11-28 chart is the fastest of those six, printed to 0.1 ms.
 Output of v2 against v1: top-20 decode logit KL 4.71e-4, top-1 agreement 99.56% over 1,125
 greedy tokens; not bitwise identical.
