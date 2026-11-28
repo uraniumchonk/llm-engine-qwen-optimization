@@ -625,8 +625,9 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
     0.0078125; M=16 and M=32 identical. out_o (K=3072, N=5120): M=1 differs in 1 element,
     max abs 0.000244140625; M=8 differs in 16 elements, max abs 0.00390625; M=16 and M=32
     identical. N=2048, outside the rule, is identical at M=1, 8, 16 and 32. On the two
-    shapes the rule covers, M=1 and M=8 differ by at most one bf16 ulp, and M ≥ 16 is
-    identical. Engine: KL 4.16e-4, top-1 0.9925 over 797 tokens, about the 4.5e-4 reference
+    shapes the rule covers, M ≥ 16 is identical. The check stores the count of differing
+    elements and the largest absolute difference, not the output values, so the M=1 and
+    M=8 differences are not stated in bf16 ulp here. Engine: KL 4.16e-4, top-1 0.9925 over 797 tokens, about the 4.5e-4 reference
     level for a tree or compile-cache change.
   - Public build flow (trial 2026-11-28): the three source files the public flow generates
     have the same sha256 as the sources the production library was built from. The rebuilt
