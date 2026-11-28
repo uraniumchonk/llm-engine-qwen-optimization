@@ -20,7 +20,10 @@ parallel 2. Re-derive them from your model and verify each with the check listed
 4. Set `VLLM_KV_GROUP_SIZE=G` and check: the start log prints `E005: VLLM_KV_GROUP_SIZE
    overrides <old> -> G for layer counts [...]`, the target padding warnings are gone,
    `GPU KV cache size` grows (ours 396,364 → 488,000 tokens), greedy output is identical
-   to the run without the switch.
+   to the run without the switch. 396,364 → 488,000 is E005 alone, no LMCache,
+   2026-11-03. The 14-line series does not print 488,000: on 2026-11-28, patch set v2
+   read 466,666 tokens, and E044's NVFP4 lm_head copy moved one test instance from
+   489,333 to 470,666.
 5. For an A/B baseline leave the variable unset. Setting it to the upstream value can
    fail (5 does not divide 48 or 16).
 
@@ -40,7 +43,10 @@ parallel 2. Re-derive them from your model and verify each with the check listed
 - The Triton path runs for M ≤ 16 only. Above that it calls `F.linear`; at our M=32
   cuBLAS already picked a faster kernel (0.44 ms per step).
 - After applying, confirm the kernel `_small_m_splitk_kernel` appears in the trace, and
-  that `VLLM_E006_SMALL_M=0` brings the old kernel back. Compare decode logits with
+  that `VLLM_E006_SMALL_M=0` brings the old kernel back. 2026-11-28: with
+  `VLLM_E006_FAST=1` (E043) the trace shows `_small_m_splitk_fast_kernel` and
+  `_small_m_splitk_reduce_kernel`. Seeing `_small_m_splitk_kernel` means E043 is off
+  and E006a is on. Compare decode logits with
   `logit_diff.py gen/gcmp` (ours: KL 4.11e-4 against a 1.72e-4 floor).
 - The same check applies to any other unquantized small linear in your model; we only
   found this one.
