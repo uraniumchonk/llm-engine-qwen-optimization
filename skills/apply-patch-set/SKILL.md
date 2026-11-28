@@ -145,7 +145,7 @@ Tools and rules: [measurement](../measurement/SKILL.md).
    [results](../../qwen3.8-27b/results/README.md#adopted-path)). 2026-11-28, Ryzen 9 5900X,
    300 W, same probe shape: 25.11–26.03 ms unpatched, 18.25–18.29 ms with patch set v1,
    15.81–15.84 ms with the 14-line series (v2). Those three are min–max of `step_ms_wall`.
-   The steps-weighted figures for the unpatched runs and for v2 are 25.42 ms (6 runs) and
+   The medians of the six unpatched runs and of the six v2 runs are 25.42 ms and
    15.83 ms.
 2. Greedy identity for E003 and E005 (drafter backend and KV layout): the texts that
    `step_probe.py --out` saves should match the unpatched run; ours were 6/6 for each.
