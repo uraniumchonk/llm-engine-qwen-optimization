@@ -2,6 +2,10 @@
 
 Upstream: `LMCache/LMCache` tag `v0.5.6`. Apply order: [`series`](series).
 In our production since 2026-11-04 with [vLLM 0.33.0](../../vllm/v0.33.0/README.md).
+Patch set v2 (2026-11-28) did not change LMCache: production still runs this 0.5.6 series
+(E014, E030, E033, E034). The "in production since" lines below are those deploys, and they
+still describe the running server.
+
 Rig and server flags: [model README](../../README.md#test-rig).
 Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 drafter on
 2× RTX 3090 only; no attempt at generality. See [Scope](../../README.md#scope-one-model-one-rig).
@@ -173,8 +177,9 @@ hs=512`, drafter `nh=4 hs=256`. 0.5.6 cannot combine blend mode with
   exceed the looked-up chunks; vLLM retrieves from the chunk boundary of its local hit, so a
   retrieve never touches a skipped chunk.
 - Signs: with the switch on and the prefix held by vLLM, the request after a store reads
-  nothing from disk and the server logs `Prefetch request completed ... (N L1, 0 L2)` in
-  about 1 ms; `GET /status` shows `read_locked_count` 0 at rest; no `Bypassing LMCache` or
+  nothing from disk and the server logs `Prefetch request completed ... (N L1, 0 L2)`.
+  A large L2 count in that line means the skip did not run. `GET /status` shows
+  `read_locked_count` 0 at rest; no `Bypassing LMCache` or
   load failures in the vLLM log.
 - Tested: an offline test that drives the real `PrefetchController` and
   `DefaultPrefetchPolicy` with counting fake L1/L2 tiers (7 cases: hit length equal to the
@@ -271,3 +276,5 @@ hs=512`, drafter `nh=4 hs=256`. 0.5.6 cannot combine blend mode with
 - Use: run a workload twice, then match each retrieve digest against the store digest of
   the same chunk and kernel group.
 - Written by: ported to 0.5.6 by Grok.
+- Not in production. Not run on patch set v2 (2026-11-28): the check needs a branch the
+  production tree does not carry. The digest counts on the E014 card are from 2026-11-04.
