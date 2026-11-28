@@ -89,6 +89,7 @@ were not measured. The same comparison is in the repo landing page and in vllm-h
 | | |
 |---|---|
 | GPUs | 2× RTX 3090 (sm86), tensor parallel 2 over PCIe, GPU0/1 at a 300 W limit (250 W for every measurement dated before 2026-11-17) |
+| GPU unlock | GPU0/1 run with the GeForce half-rate FP16/BF16-with-FP32-accumulate tensor mode unlocked by the [gpu-unlock](https://github.com/Zagitta/gpu-unlock) kernel module: first on 2026-11-17, continuously since 2026-11-21; every measurement dated before 2026-11-17 is locked. Its A/B: `results/README.md`, Dead ends, last paragraph |
 | CPU | Ryzen 9 5900X (Ryzen 5 5600 for every measurement dated before 2026-11-17) |
 | Target | Qwen3.8-27B-AWQ-INT4: 48 GDN layers + 16 attention layers, `--attention-backend FLASHINFER` |
 | Drafter | DFlash2-W4A16-GPTQ (5 sliding-window layers), `method=dflash`, 7 speculative tokens, `attention_backend=TRITON_ATTN` |
