@@ -74,8 +74,8 @@ the [model README](../../qwen3.8-27b/README.md#test-rig).
 | kv_probe (test only) | LMCache server env | `LMCACHE_MEOW_KV_PROBE=1` | — |
 | upstream switch, not a patch | vLLM env | `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1` | custom all-reduce |
 
-The rows above are the 2026-11-07 set. These are also set in production (E031 and E030
-since 2026-11-13, E033 and E034 since 2026-11-14, patch set v2 since 2026-11-28). The
+The rows above are the 2026-11-07 set. These are also set in production (E031, E030 and E033
+since 2026-11-13, E034 since 2026-11-14, patch set v2 since 2026-11-28). The
 vLLM 0.33.0 series is 14 lines. Unset means the upstream path, except E006a/b/c as in
 the table above.
 
