@@ -90,8 +90,8 @@ instance, and an old KV store read by a new build, are in [validation](validatio
   prefill is a context-length cell, or the workload probe's cold cell, on an instance
   whose store does not already hold the prompt.
 - **Quote the 2026-11-28 pair you mean.** One-request greedy decode step, unpatched
-  0.33.0: 25.42 ms is steps-weighted over 6 runs; 25.1 ms on that day's chart is the
-  fastest run (25.11 ms, drawn to 0.1 ms). v2 is 15.83 ms steps-weighted and 15.81 ms
+  0.33.0: 25.42 ms is the median of 6 runs; 25.1 ms on that day's chart is the
+  fastest run (25.11 ms, drawn to 0.1 ms). v2 is 15.83 ms as the median and 15.81 ms
   on the chart. typev2 at 4 streams, test instance, external KV off: +29–44% is decode
   tok/s per stream; +18–41% is the batch's aggregate tok/s. At 1 stream, decode tok/s
   is +57–65% (numeric 312 → 507, code 269 → 434). The live server's 4-stream per-stream
