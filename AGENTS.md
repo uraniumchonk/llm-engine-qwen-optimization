@@ -20,12 +20,14 @@ one Qwen model at a time, plus the method we used to make and measure them.
 
 What the Qwen3.8-27B set did on our rig (one request, greedy; details in
 [results](qwen3.8-27b/results/README.md)): decode step 25.11–26.03 ms on unpatched vLLM
-0.33.0 → 18.25–18.29 ms with patch set v1 → 15.81–15.84 ms with patch set v2 (all three on
-2026-11-28, same hardware; before a CPU and power-limit change the unpatched engine read
-27.10–27.47 ms and the v1 patches 19.74–19.91 ms), KV pool 393,229 → 466,666 tokens
-(start-log readings; 486,666 with v1), LMCache L2 bytes −43% with E014; prefix hits on a 64-token grid
-with E031 (agent turns with a fixed system prompt and tools, 29.5K tokens: TTFT p50 796 →
-230 ms). Whole-stack benchmark tables live in
+0.33.0 → 18.25–18.29 ms with patch set v1 → 15.81–15.84 ms with patch set v2. Those three
+ranges are the min–max of `step_ms_wall` on 2026-11-28 (Ryzen 9 5900X, GPU power limit
+300 W, the hardware since 2026-11-17). The steps-weighted figure for the same unpatched
+runs is 25.42 ms (6 runs); v2's is 15.83 ms. Before 2026-11-17 (Ryzen 5 5600, 250 W) the
+unpatched engine read 27.10–27.47 ms and the v1 patches 19.74–19.91 ms. KV pool
+393,229 → 466,666 tokens (start-log readings; 486,666 with v1), LMCache L2 bytes −43%
+with E014; prefix hits on a 64-token grid with E031 (agent turns with a fixed system
+prompt and tools, 29.5K tokens: TTFT p50 796 → 230 ms). Whole-stack benchmark tables live in
 [vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
 
 ## Guardrails
@@ -40,9 +42,11 @@ Follow these on every route.
    agree. Example:
 
    > This repo has vLLM and LMCache patches made for one setup: Qwen3.8-27B with a
-   > DFlash2 drafter on 2× RTX 3090. There they cut the decode step from 27.1–27.5 ms to
-   > 19.7–19.9 ms. You run Qwen3.8-27B on one RTX 4090, so the patches will not apply as
-   > is. I plan the port route: inventory your setup, decide per patch, and measure your
+   > DFlash2 drafter on 2× RTX 3090. On 2026-11-28 (Ryzen 9 5900X, 300 W) the one-request
+   > greedy decode step went from 25.11–26.03 ms unpatched to 15.81–15.84 ms with patch
+   > set v2. Before 2026-11-17 (Ryzen 5 5600, 250 W) the earlier patch set read
+   > 27.1–27.5 ms to 19.7–19.9 ms. You run Qwen3.8-27B on one RTX 4090, so the patches
+   > will not apply as is. I plan the port route: inventory your setup, decide per patch, and measure your
    > baseline. I will work in a separate venv and leave your running server alone. I need
    > about an hour of GPU time with the server stopped. Go ahead?
 
@@ -166,6 +170,7 @@ scripts/check-upstream.sh               apply one version folder to the upstream
 <model>/<engine>/v<X.Y.Z>/series        patch file names in apply order (# starts a comment)
 <model>/<engine>/v<X.Y.Z>/*.patch       git diffs against the untouched upstream files of that tag
 <model>/<engine>/v<X.Y.Z>/README.md     one card per patch
+<model>/<engine>/v<X.Y.Z>/ext/          sources built beside the series, not applied by apply.sh (v0.33.0: ext/meow_wc/ for E053, since 2026-11-28)
 <model>/<engine>/v<X.Y.Z>/test-only/    patches used only for testing, not in series
 <model>/results/README.md               every experiment: question, outcome, deciding numbers
 <model>/results/step-anatomy.md         where one decode step's time goes
@@ -201,12 +206,20 @@ scripts/check-upstream.sh qwen3.8-27b/vllm/v0.33.0                          # ev
 - With a switch unset, E003, E005 and E014 run upstream code, except that E014 still runs
   role detection at connector start ([card](qwen3.8-27b/lmcache/v0.5.6/README.md)).
   E006a/b/c are on when applied; `VLLM_E006_SMALL_M=0` turns E006a/c off.
+  2026-11-28: the same holds for E031, E033, E034, E042–E047, E052 and E053 (unset means
+  the upstream path). The vLLM 0.33.0 series is 14 lines. Patch set v2 also sets
+  upstream's `VLLM_GDN_DECODE_KERNEL=triton`. The switch list is the model README's
+  patch table.
 
 ## How patches are checked
 
 - Every series applies with zero fuzz to its upstream tag (`check-upstream.sh`). The
-  model README gives the date of the last check (2026-11-07 for Qwen3.8-27B) and whether
-  the patched files equal the ones our production engine runs.
+  model README gives the date of the last check and whether the patched files equal the
+  ones our production engine runs. Checked 2026-11-07: vLLM 0.33.0 wheel, 7 files;
+  LMCache 0.5.6, 2 files. Checked 2026-11-28: the vLLM 0.33.0 series is 14 patches and
+  matches production on 23 files. `ext/meow_wc/` reproduces the three sources the
+  production library was built from; a library rebuilt from those sources loads, its
+  sha256 differs from the production library, and it was not run on a GPU.
 - Drafter-only and KV-layout changes: greedy outputs compared with the unpatched engine,
   reported as k/N identical, with acceptance listed separately.
 - Changes to the target model's math (kernels, all-reduce): decode-logit KL over the
@@ -215,7 +228,10 @@ scripts/check-upstream.sh qwen3.8-27b/vllm/v0.33.0                          # ev
   tokens) and 4.48e-4 (same code path, other tree, fresh compile cache; one pair, 505
   tokens). The patches we adopted measured 4.11e-4 to 4.64e-4: 2.4–2.7× the first level
   and about equal to the second. We do not expect bit-identical tokens across builds or
-  kernels.
+  kernels. 2026-11-28: that band is the 2026-11-04 adopted set. Patch set v2 against v1
+  was KL 4.71e-4 over 1,125 tokens on the test instance (top-1 agreement 99.56%) and
+  KL 4.42e-4 over 915 tokens on the live server (99.45%). E045, E046 and E052 were
+  bitwise identical on their own checks (KL 0).
 - Engine upgrade from vLLM 0.28.0 to 0.33.0: no KL was recorded; greedy text was 2/6
   identical (E004). The 0.28.0 stack has typev2 speed runs and a corruption soak (360/360
   agent turns clean with LMCache retrieve on, 2026-08-28) in the notes repo. We found no
