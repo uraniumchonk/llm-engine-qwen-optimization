@@ -10,7 +10,7 @@ The model has 64 layers in 16 repeats of (3 GDN `linear_attention` layers + 1
 projection and after the MLP down projection); a step does 139 (target 128, drafter 11).
 
 The sections through "Earlier: vLLM 0.28.0" were measured 2026-11-03 and 2026-11-04
-(stable-1; this page's state on 2026-11-07). Hardware of that period: Ryzen 5 5600, GPU
+(this page's state on 2026-11-07). Hardware of that period: Ryzen 5 5600, GPU
 power limit 250 W. The 2026-11-28 section is patch set v2, on the hardware in use since
 2026-11-17 (Ryzen 9 5900X, GPU0/1 power limit 300 W). Numbers from the two periods are
 not a software comparison.
