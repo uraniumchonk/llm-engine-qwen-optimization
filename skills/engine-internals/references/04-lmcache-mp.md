@@ -75,6 +75,10 @@ Measured (E012, E013, E014):
 - Restart the LMCache server after a vLLM instance stops and before the next one starts:
   on 0.28 the server held 8.9 GB on each of the two GPUs after a spec instance stopped,
   and the next instance did not fit.
+  2026-11-28 correction: leave the live KV-cache server running. A restart drops the
+  in-memory tier, and chunks stored there are gone. That day the live server used
+  594 MiB on each of the two GPUs, and the test window does not restart it. The 8.9 GB
+  figure is the 0.28 setup.
 - A test instance whose KV layout differs from production must use its own server or L2
   directory; otherwise it writes objects of another layout into the shared L2 namespace.
 
