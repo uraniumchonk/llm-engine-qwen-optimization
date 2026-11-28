@@ -9,6 +9,16 @@ We ran this loop 28 times between 2026-11-03 and 2026-11-04 (EXP-0, EXP-1, E001�
 outcomes in [qwen3.8-27b/results](../../qwen3.8-27b/results/README.md)). It took a
 speculative decode step on our rig from 27.6 ms on vLLM 0.28.0 to 19.28–19.42 ms on vLLM
 0.33.0 with patches, and the KV pool from 394,971 (unpatched 0.33.0) to 488,000 tokens.
+2026-11-28 correction: that end state is the 2026-11-04 stack on a Ryzen 5 5600 with a
+250 W GPU power limit (E025 for 19.28–19.42 ms; E004 for 394,971; E005 alone, no
+LMCache, for 488,000). Since 2026-11-17 the CPU is a Ryzen 9 5900X and the power limit
+is 300 W; the two periods are not a software comparison. On 2026-11-28, one request,
+greedy, no LMCache, min–max of `step_ms_wall`: unpatched 0.33.0 25.11–26.03 ms, patch
+set v1 18.25–18.29 ms, patch set v2 (the vLLM series is 14 lines) 15.81–15.84 ms.
+Steps-weighted: unpatched 25.42 ms over 6 runs, v2 15.83 ms. Start-log KV pool that
+day: 393,229 unpatched, no LMCache; 486,666 for v1 and 466,666 for v2 (the v0.33.0
+card's LMCache-off table, and the live server with LMCache, both print the v1 and v2
+figures).
 Coding agents wrote the patches (each card names which); every GPU measurement ran on
 our rig.
 
@@ -42,6 +52,12 @@ our rig.
 6. **GPU A/B on a test instance.** Stop production if it shares the GPUs, start a test
    instance per variant with its own compile cache, measure both sides the same day with
    the same command, restore production, check for orphan workers.
+   2026-11-28: run the window on a separate port, stop the live server only when it is
+   idle, leave the KV-cache server running, and restore the live server on every exit,
+   including a failed run. Prompts come from a frozen corpus
+   ([traps](../measurement/references/traps.md)). Compare two builds only when both are
+   test instances or both are the live server
+   ([validation](../measurement/references/validation.md)).
 7. **Numeric validation by class.** Greedy identity for drafter-only and layout changes,
    decode-logit KL against a same-build noise floor for target-math changes, bitwise
    checksums for KV store and retrieve ([validation](../measurement/references/validation.md)).
