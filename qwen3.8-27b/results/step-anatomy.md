@@ -160,11 +160,14 @@ figure as the wall clock in the previous sentence.
 | copy / elementwise | 129.8 | 70.9 | 128.7 | 70.5 | 0.4% |
 | drafter attention | 68.0 | 32.6 | 657.6 | 94.2 | 0.2% |
 | sampling | 29.8 | 30.3 | 30.4 | 31.2 | 0.2% |
+| rotary | 5.4 | 5.6 | 5.4 | 5.5 | 0.0% |
 
-The last column is arithmetic on this table: each v2-short class divided by the v2-short
-wall 15,858.5 µs, rounded to 0.1 percentage point. It is not a figure the capture printed.
-The 17 class times on the v2-short column sum to 15,910.7 µs, 52.2 µs above that wall, so
-the percentages are not a partition.
+The last column is each v2-short class divided by the v2-short wall 15,858.5 µs, rounded
+to 0.1 percentage point. The class listing for that step prints the same shares, and prints
+idle as 1.8%. The 17 class rows other than `wall` and rotary are the run record's class
+table. Those 17 v2-short times sum to 15,910.7 µs, 52.2 µs above the class wall. Rotary is
+in the class listing and not in that table: with it, the v2-short classes sum to 15,916.3 µs,
+57.8 µs above the wall. The percentages are not a partition.
 
 Weight reads. The record's reading: with every switch on, 74% of the step is weight
 reading (int4 GEMMs 10.3 ms, including the drafter and its lm_head, plus the target
@@ -173,22 +176,30 @@ lm_head 1.45 ms). Arithmetic on the short v2 column: 10,322.4 + 1,446.2 = 11,768
 (10,352.0 + 1,433.7) / 18,036.4 = 65.3%. The 74% figure is the short prompt. On the long
 prompt the next class is target attention, 2,383.6 / 18,036.4 = 13.2%.
 
-- The v2 marlin class includes the drafter lm_head in NVFP4. The record's median step, a
-  different aggregation from the class row: one NVFP4 call of 420.3 µs; without it, 9,953 µs
-  against 10,356 µs on the v1 arm.
-- On the v2 arm the bf16 lm_head class is the target call only (the v1 arm is target plus
-  drafter, two calls).
+- The v2 marlin class includes the drafter lm_head in NVFP4. In the median-step kernel list
+  that call is 420.32 µs (short) and 420.61 µs (long). The run record rounds the short call
+  to 420.3 µs, and gives the rest of that median step as 9,953 µs of Marlin against 10,356 µs
+  on the v1 arm. That pair is the record's aggregate of the median step, not the class row
+  minus 420.32 µs.
+- bf16 lm_head calls per step: v2 short 0.99 and v2 long 0.98 (the target call); v1 short
+  and v1 long 1.99 (target plus drafter). The run record describes these as one call and two
+  calls.
 - GPU idle: 1,460.1 → 284.2 µs (short), 2,014.6 → 277.0 µs (long).
-- All-reduce: 139 calls per step. Per-call median 5.76 / 5.95 / 5.41 / 6.08 µs, p10
-  2.14 / 2.66 / 2.14 / 2.37 µs, p90 9.82 / 9.38 / 9.98 / 10.21 µs (same column order).
-  The step totals on the v2 arm are 0.84 ms (short) and 0.87 ms (long).
-- RMSNorm: 167 calls per step on every arm.
-- Target attention: 16 layers. At the long prompt, 2,252.7 and 2,383.6 µs per step
-  (141–149 µs per layer). The record's arithmetic floor, not measured in the engine: a
-  67 MB read per layer is 75 µs; 8 positions × 12 query heads against 2 KV heads is
-  6.45 GFLOP per layer, 99 µs at 65 TFLOPS.
+- All-reduce calls per step: 139.22, 139.02, 138.66, 138.66 (same column order). The run
+  record rounds these to 139. Per-call median 5.76 / 5.95 / 5.41 / 6.08 µs, p10
+  2.14 / 2.66 / 2.14 / 2.37 µs, p90 9.82 / 9.38 / 9.98 / 10.21 µs. The step totals on the v2
+  arm are 838.3 µs (short) and 873.8 µs (long); the run record rounds those to 0.84 ms and
+  0.87 ms.
+- RMSNorm calls per step: 167.17, 166.87, 166.51, 166.42. The run record rounds these to 167.
+- Target attention calls per step: 35.80, 35.74, 35.67, 35.66. The run record counts 16
+  target layers. At the long prompt the class totals are 2,252.7 and 2,383.6 µs per step
+  (63.15 and 66.85 µs per call). Dividing those totals by 16 is 141–149 µs per layer, which
+  is the figure the run record calls measured. The record's arithmetic floor, not measured
+  in the engine: a 67 MB read per layer is 75 µs; 8 positions × 12 query heads against 2 KV
+  heads is 6.45 GFLOP per layer, 99 µs at 65 TFLOPS.
 - The `in_proj_ba` class does not hold the same kernels on the two arms (E043's two kernels
-  versus E006a's one). It is not a before/after for E043.
+  versus E006a's one): 47.67 calls per step against 95.30 on the short prompt, and 47.49
+  against 94.50 on the long prompt. It is not a before/after for E043.
 
 ## Earlier: vLLM 0.28.0 production (EXP-0, E002)
 
