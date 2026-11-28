@@ -92,3 +92,20 @@ Pick the method by what the patch touches (rule 7 in [../SKILL.md](../SKILL.md))
   `tail_ok` 78/78; E014 932 digests, 0 differ, 0 unmatched.
 - Bitwise KV does not imply bitwise text: GDN is not batch-invariant, so judge the text
   with the greedy method above.
+
+## 2026-11-28: same kind of instance, and an old store
+
+- Compare two builds only when both run on a test instance or both run on the live
+  server. The same tree is not bitwise identical across those two. v1, greedy, 973
+  tokens: top-1 agreement 99.38%, KL 4.52e-4, step 18.08 ms on the live server and
+  18.27 ms on the test instance. Cause not examined. v2 against v1 on the test instance:
+  1,125 tokens, top-1 99.56%, KL 4.71e-4. On the live server: 915 tokens, top-1 99.45%,
+  KL 4.42e-4, including one 16,000-character prompt with no divergence over 209 tokens.
+- After a version change, objects an older build stored keep hitting. One 4K-token
+  prompt: the hit, compared with the new build's cold compute, diverged after 31 tokens
+  between two close tokens, mean KL 1.8e-3. The new build storing and reading its own
+  objects was 89 tokens identical, KL 0. Longer contexts, long GDN checkpoint chains,
+  and stored agent sessions were not compared. A new `cache_salt` on the request avoids
+  the old objects. `kv_probe` was not run on patch set v2: that test patch is not on the
+  production branch of the KV server. The test server's external store starts empty, so
+  the lean window does not cover this case.
