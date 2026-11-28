@@ -46,6 +46,14 @@ is 1 + accepted ÷ drafts.
   divided by the step time. Arithmetic for 2026-11-04: 8 ÷ 19.4 ms (inter-token latency
   p50) = 412 tok/s; measured 413.7. It carries the step time and says nothing about
   drafter quality or useful throughput. Quote it as a ceiling only.
+  2026-11-28, test instance, external KV off, temperature 0, 256 tokens, 2 repeats,
+  unpatched 0.33.0 against patch set v2 (Ryzen 9 5900X, 300 W): name which figure you
+  quote. At 4 streams, +29–44% is decode tok/s per stream and +18–41% is the batch's
+  aggregate tok/s. At 1 stream, decode tok/s is +57–65% (numeric 312 → 507, code
+  269 → 434). The one-request greedy step on the same day is a different tool:
+  25.42 ms unpatched is steps-weighted over 6 runs, and 25.1 ms on the chart is the
+  fastest run; v2 is 15.83 ms and 15.81 ms on those two readings
+  ([traps](traps.md)).
 - **code** is one short function. The 374.5 tok/s in our table is one request, 88 generated
   tokens, one run (2026-11-04); the three 2026-09-11 runs generated 85–88 tokens at one stream.
 - **prose and mixed** are the low-acceptance controls. They show how the stack behaves
