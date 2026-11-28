@@ -1,0 +1,235 @@
+From 4e105247d5c60ea75d85218fc79caeb25f5d4639 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:34:18 +0800
+Subject: [PATCH] E042: Triton 3D split-KV over active sliding window + hoisted
+ FP8 scale behind VLLM_TRITON_SWA_3D=1
+
+---
+ .../attention/ops/triton_attention_helpers.py | 15 +++-
+ .../attention/ops/triton_unified_attention.py | 88 ++++++++++++++++---
+ 2 files changed, 89 insertions(+), 14 deletions(-)
+
+diff --git a/vllm/v1/attention/ops/triton_attention_helpers.py b/vllm/v1/attention/ops/triton_attention_helpers.py
+index f2399b7..990bbc4 100644
+--- a/vllm/v1/attention/ops/triton_attention_helpers.py
++++ b/vllm/v1/attention/ops/triton_attention_helpers.py
+@@ -166,6 +166,8 @@ def compute_tile_loop_bounds(
+     MAX_MM_RANGES: tl.constexpr = 0,
+     mm_prefix_range_ptr=None,
+     seq_idx=0,
++    SPLIT_SWA_3D: tl.constexpr = False,
++    NUM_SEGMENTS_PER_SEQ: tl.constexpr = 1,
+ ):
+     """Compute the tile-loop bounds ``(loop_lo, loop_hi)`` and the
+     derived ``max_seq_prefix_len`` used for per-tile masking.
+@@ -273,8 +275,17 @@ def compute_tile_loop_bounds(
+         tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
+ 
+     if IS_3D:
+-        loop_lo = max(segm_idx_or_0 * tiles_per_segment_or_0, tile_start)
+-        loop_hi = min((segm_idx_or_0 + 1) * tiles_per_segment_or_0, tile_end)
++        if SPLIT_SWA_3D:
++            # E042: partition the active sliding-window tile range across
++            # NUM_SEGMENTS_PER_SEQ so long contexts still spread work over
++            # all segments instead of collapsing into the last segment.
++            active_tiles = tl.maximum(tile_end - tile_start, 0)
++            swa_tps = cdiv_fn(active_tiles, NUM_SEGMENTS_PER_SEQ)
++            loop_lo = tile_start + segm_idx_or_0 * swa_tps
++            loop_hi = tl.minimum(loop_lo + swa_tps, tile_end)
++        else:
++            loop_lo = max(segm_idx_or_0 * tiles_per_segment_or_0, tile_start)
++            loop_hi = min((segm_idx_or_0 + 1) * tiles_per_segment_or_0, tile_end)
+     else:
+         loop_lo = tile_start
+         loop_hi = tile_end
+diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
+index 1fba97d..1d18146 100644
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -7,6 +7,7 @@
+ #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
+ #  - Thomas Parnell <tpa@zurich.ibm.com>
+ 
++import os
+ from typing import Any
+ 
+ import torch
+@@ -35,6 +36,23 @@ is_batch_invariant = envs.VLLM_BATCH_INVARIANT
+ float8_info = torch.finfo(current_platform.fp8_dtype())
+ # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
+ MAX_3D_QUERY_LEN = 8
++# E042: opt-in 3D split-KV over the active sliding window (including non-causal
++# drafters like DFlash2) + hoisted software FP8 scale. Off when unset.
++_TRITON_SWA_3D = os.environ.get("VLLM_TRITON_SWA_3D", "0") == "1"
++
++
++@triton.jit
++def _cast_kv_tile_sw_fp8_fast(data, Q, scale_x256):
++    """E042: decode raw E4M3FN bytes with pre-hoisted ``scale * 256.0``.
++
++    Equivalent to ``_decode_e4m3fn(data) * scale`` (256.0 is an exact power of
++    two) while avoiding a per-tile global scale load and 32-bit NaN bitcasts.
++    """
++    tl.static_assert(not Q.dtype.is_fp8(), "software FP8 KV needs FP16/BF16 Q")
++    b = data.to(tl.uint16)
++    h = ((b & 0x80) << 8) | ((b & 0x7F) << 7)
++    f = h.to(tl.float16, bitcast=True).to(tl.float32) * scale_x256
++    return tl.where((b & 0x7F) == 0x7F, float("nan"), f).to(Q.dtype)
+ 
+ 
+ @triton.jit
+@@ -315,6 +333,9 @@ def kernel_unified_attention(
+     # instead of letting them override it. Default False preserves the
+     # original (causal AND SW) OR mm_prefix behavior for all other models.
+     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
++    # E042: partition active sliding-window tiles across 3D segments and hoist
++    # software FP8 KV scale outside the tile loop.
++    SPLIT_SWA_3D: tl.constexpr = False,
+ ):
+     # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
+     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
+@@ -345,7 +366,7 @@ def kernel_unified_attention(
+     if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+         return
+ 
+-    if IS_3D:
++    if IS_3D and not SPLIT_SWA_3D:
+         tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+         if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
+             return
+@@ -411,6 +432,12 @@ def kernel_unified_attention(
+     if USE_FP8_Q_DESCALE:
+         score_scale = scale * tl.load(q_scale) * tl.load(k_scale)
+         value_scale = tl.load(v_scale)
++    if SPLIT_SWA_3D and KV_QUANT_MODE == 1 and key_cache_ptr.dtype.element_ty == tl.uint8:
++        k_scale_x256 = tl.load(k_scale) * 256.0
++        v_scale_x256 = tl.load(v_scale) * 256.0
++    else:
++        k_scale_x256 = 256.0
++        v_scale_x256 = 256.0
+ 
+     context_len = seq_len - cur_batch_query_len
+ 
+@@ -445,6 +472,8 @@ def kernel_unified_attention(
+         MAX_MM_RANGES,
+         mm_prefix_range_ptr,
+         seq_idx,
++        SPLIT_SWA_3D,
++        NUM_SEGMENTS_PER_SEQ,
+     )
+ 
+     # iterate through tiles (now limited to the sliding window range)
+@@ -520,8 +549,12 @@ def kernel_unified_attention(
+                 mask=dim_mask[None, :] & tile_mask[:, None],
+                 other=0.0,
+             )
+-        K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
+-        V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
++        if SPLIT_SWA_3D and KV_QUANT_MODE == 1 and K_load.dtype == tl.uint8:
++            K = _cast_kv_tile_sw_fp8_fast(K_load, Q, k_scale_x256)
++            V = _cast_kv_tile_sw_fp8_fast(V_load, Q, v_scale_x256)
++        else:
++            K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
++            V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
+ 
+         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
+         if USE_PER_TOKEN_HEAD_SCALES:
+@@ -743,6 +776,7 @@ def reduce_segments(
+     USE_FP8: tl.constexpr,  # bool
+     FP8_MIN: tl.constexpr = float8_info.min,
+     FP8_MAX: tl.constexpr = float8_info.max,
++    SPLIT_SWA_3D: tl.constexpr = False,
+ ):
+     query_token_idx = tl.program_id(0)
+     query_head_idx = tl.program_id(1)
+@@ -762,13 +796,18 @@ def reduce_segments(
+ 
+     # number of segments for this particular sequence
+     num_segments = NUM_SEGMENTS_PER_SEQ
+-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
++    if SPLIT_SWA_3D:
++        # E042: every segment executes the epilogue (empty segments write -inf),
++        # so valid_segment alone filters active segments.
++        segm_mask = tl.full([NUM_SEGMENTS_PER_SEQ], True, dtype=tl.int1)
++    else:
++        tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+ 
+-    # create masks for subsequent loads
+-    act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
+-    segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
+-        [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
+-    )
++        # create masks for subsequent loads
++        act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
++        segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
++            [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
++        )
+     dim_mask = tl.where(tl.arange(0, HEAD_SIZE_PADDED) < HEAD_SIZE, 1, 0).to(tl.int1)
+ 
+     # load segment maxima
+@@ -1110,7 +1149,30 @@ def unified_attention(
+         or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+         or is_batch_invariant
+     )
+-    if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
++    use_swa_3d = (
++        _TRITON_SWA_3D
++        and sliding_window_val > 0
++        and not use_rswa
++        and not use_mm_prefix
++        and not use_per_seq_causal
++        and not tuned_large_head
++        and not is_batch_invariant
++        and max_seqlen_q <= MAX_3D_QUERY_LEN
++        and seq_threshold_3D is not None
++        and num_par_softmax_segments is not None
++        and softmax_segm_output is not None
++        and softmax_segm_max is not None
++        and softmax_segm_expsum is not None
++        and num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) <= seq_threshold_3D
++        and softmax_segm_max.shape[0] >= q.shape[0]
++        and softmax_segm_max.numel()
++        >= q.shape[0] * num_query_heads * num_par_softmax_segments
++        and softmax_segm_output.numel()
++        >= q.shape[0] * num_query_heads * num_par_softmax_segments * head_size_padded
++    )
++    if use_swa_3d:
++        use_3d = True
++    elif use_3d and softmax_segm_max.shape[0] < q.shape[0]:
+         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
+         use_3d = False
+ 
+@@ -1144,7 +1206,7 @@ def unified_attention(
+         tile_size = TILE_SIZE_PREFILL
+     else:
+         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
+-        tile_size = TILE_SIZE_DECODE
++        tile_size = TILE_SIZE_PREFILL if use_swa_3d else TILE_SIZE_DECODE
+ 
+     launch_kwargs: dict[str, int] = {}
+     if launch_num_warps is not None:
+@@ -1228,6 +1290,7 @@ def unified_attention(
+         USE_TD=use_td,
+         USE_TD_QO=use_td_qo,
+         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
++        SPLIT_SWA_3D=use_swa_3d,
+         **launch_kwargs,
+     )
+ 
+@@ -1244,11 +1307,12 @@ def unified_attention(
+             output_stride_0=out.stride(0),
+             output_stride_1=out.stride(1),
+             block_table_stride=block_table.stride(0),
+-            TILE_SIZE=TILE_SIZE_DECODE,
++            TILE_SIZE=tile_size,
+             HEAD_SIZE=head_size,
+             HEAD_SIZE_PADDED=head_size_padded,
+             query_start_len_ptr=cu_seqlens_q,
+             BLOCK_Q=BLOCK_Q,
+             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
+             USE_FP8=output_scale is not None,
++            SPLIT_SWA_3D=use_swa_3d,
+         )
+-- 
+2.43.0
+

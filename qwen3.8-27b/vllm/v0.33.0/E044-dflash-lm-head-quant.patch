@@ -1,0 +1,130 @@
+From bcd3dec7ae227fb62e618f4bf69719ec38562772 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:34:18 +0800
+Subject: [PATCH] E044: enable native quantized_lm_head_copy for DFlash drafter
+ behind VLLM_DFLASH_LM_HEAD_QUANT
+
+---
+ vllm/config/speculative.py                    |  5 +++-
+ vllm/v1/spec_decode/llm_base_proposer.py      | 27 +++++++++++++++++--
+ .../v1/worker/gpu/spec_decode/dflash/utils.py | 24 ++++++++++++++++-
+ 3 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index 5c76282..5d283dd 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -1952,7 +1952,10 @@ class SpeculativeConfig:
+ 
+         if self.draft_lm_head_quantization is not None:
+             # Gemma-4 MTP scores tied embedding rows directly; no lm_head to share.
+-            if self.method not in ("eagle", "eagle3", "mtp") or self.use_gemma4_mtp():
++            if (
++                self.method not in ("eagle", "eagle3", "mtp", "dflash")
++                or self.use_gemma4_mtp()
++            ):
+                 raise ValueError(
+                     "draft_lm_head_quantization is not supported for method "
+                     f"{self.method!r}."
+diff --git a/vllm/v1/spec_decode/llm_base_proposer.py b/vllm/v1/spec_decode/llm_base_proposer.py
+index eb4db3c..2fb1165 100644
+--- a/vllm/v1/spec_decode/llm_base_proposer.py
++++ b/vllm/v1/spec_decode/llm_base_proposer.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import dataclasses
++import os
+ from importlib.util import find_spec
+ from typing import TYPE_CHECKING, Any, cast
+ 
+@@ -1553,9 +1554,31 @@ class SpecDecodeBaseProposer:
+             )
+ 
+         if share_lm_head and hasattr(target_language_model, "lm_head"):
++            draft_head = target_language_model.lm_head
++            spec_cfg = self.vllm_config.speculative_config
++            lm_head_quant = (
++                spec_cfg.draft_lm_head_quantization if spec_cfg is not None else None
++            )
++            if (
++                lm_head_quant is None
++                and spec_cfg is not None
++                and spec_cfg.method == "dflash"
++            ):
++                lm_head_quant = os.environ.get("VLLM_DFLASH_LM_HEAD_QUANT") or None
++            if lm_head_quant is not None:
++                if lm_head_quant not in ("fp8", "nvfp4"):
++                    raise ValueError(
++                        "Unsupported draft lm_head quantization: "
++                        f"{lm_head_quant!r} (expected 'fp8' or 'nvfp4')."
++                    )
++                from vllm.model_executor.layers.quantization.online.lm_head import (
++                    quantized_lm_head_copy,
++                )
++
++                draft_head = quantized_lm_head_copy(draft_head, lm_head_quant)
+             if hasattr(self.model, "lm_head"):
+                 del self.model.lm_head
+-            self.model.lm_head = target_language_model.lm_head
++            self.model.lm_head = draft_head
+ 
+             # MTP models call compute_logits via shared_head.head (a
+             # ParallelLMHead inside each MTP layer), not self.model.lm_head.
+@@ -1570,7 +1593,7 @@ class SpecDecodeBaseProposer:
+                     sh = getattr(layer, "shared_head", None)
+                     if sh is not None and hasattr(sh, "head"):
+                         del sh.head
+-                        sh.head = target_language_model.lm_head
++                        sh.head = draft_head
+                         logger.info(
+                             "Shared target model lm_head with MTP shared_head.head."
+                         )
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index d32587d..aca2b4b 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -1,8 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
++
+ import torch.nn as nn
+ 
+ from vllm.config import VllmConfig, replace
++from vllm.model_executor.layers.quantization.online.lm_head import (
++    quantized_lm_head_copy,
++)
+ from vllm.model_executor.model_loader import get_model
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+@@ -68,8 +73,25 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+             dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
+         )
+     ):
++        draft_head = target_lm_head
++        lm_head_quant = (
++            speculative_config.draft_lm_head_quantization
++            or os.environ.get("VLLM_DFLASH_LM_HEAD_QUANT")
++            or None
++        )
++        if lm_head_quant is not None:
++            if lm_head_quant not in ("fp8", "nvfp4"):
++                raise ValueError(
++                    "Unsupported draft lm_head quantization: "
++                    f"{lm_head_quant!r} (expected 'fp8' or 'nvfp4')."
++                )
++            draft_head = quantized_lm_head_copy(target_lm_head, lm_head_quant)
+         if draft_lm_head is not None:
+             del dflash_model.lm_head
+-        dflash_model.lm_head = target_lm_head
++        dflash_model.lm_head = draft_head
++    elif speculative_config.draft_lm_head_quantization is not None:
++        raise ValueError(
++            "draft_lm_head_quantization needs a drafter that shares the target lm_head."
++        )
+ 
+     return dflash_model
+-- 
+2.43.0
+

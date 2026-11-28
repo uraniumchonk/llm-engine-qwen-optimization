@@ -1,0 +1,6 @@
+# sha256 of the three files make_wc.py writes, and of the library our production runs (built 2026-11-28 with
+# build.sh, nvcc from the CUDA 13.2 pip packages, torch 2.14.0+cu132). A rebuild of the .so may differ.
+863b43aeead97cf6238eb7651fda5d36a3f72ef8cf230ebbb5cf3ddbf5803d82  meow_wc.so
+049e84b560d1eb3c77a077de73d1ef1f9c6641e39e52910b1bc4da210e7f5fad  marlin_wc_host.cu
+1c140c4c5466c629a48deb48c54b93c2854050e731f244a999c589da30e81272  kernels_wc.cu
+0319fd1b3c925150c13e6d0fb5fa90d7ad1f9526b4524167e6c33fcbed136534  kernel_selector.h

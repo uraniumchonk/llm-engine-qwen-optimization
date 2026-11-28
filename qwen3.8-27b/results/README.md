@@ -1,7 +1,10 @@
 # Qwen3.8-27B results reference
 
-Every experiment we ran for this model, E001–E026 plus the two early runs EXP-0 and
-EXP-1, with its outcome and the numbers that decided it. Patch details live in the cards:
+Experiments E001–E026, E031, E042–E049 and E052–E056 for this model, plus the two early
+runs EXP-0 and EXP-1, each with its outcome and the numbers that decided it. E027–E041
+other than E031 are not listed here yet; the patches that came out of them (E030, E033,
+E034) have cards under LMCache 0.5.6. Rows dated 2026-11-28 were measured on the current
+hardware (Ryzen 9 5900X, GPUs at a 300 W limit), earlier rows with a Ryzen 5 5600 at 250 W. Patch details live in the cards:
 [vLLM 0.33.0](../vllm/v0.33.0/README.md), [vLLM 0.28.0](../vllm/v0.28.0/README.md),
 [LMCache 0.5.6](../lmcache/v0.5.6/README.md). The decode step breakdown is in
 [step-anatomy.md](step-anatomy.md). How the numbers are taken:
@@ -49,7 +52,7 @@ adopt).
 | E014 | 2026-11-04 | Store GDN and drafter state only at checkpoint chunks (K=4)? | adopted | L2 objects attention 146, GDN 44, drafter 82 (146 each without the patch); 6.39 vs 11.30 GB (−43%). Second-pass cached tokens 3,200 / 8,000 / 22,400 / 70,400, as predicted. kv_probe 932 digests, 0 differ. Cost: a cross-session first hit 8,000 → 6,400 tokens. |
 | E015 | 2026-11-04 | Deploy E014 with K=4 in production | adopted | A 25,219-token request (15 chunks) stored attention 30, GDN 8, drafter 16 objects (both ranks): about 1.26 GB, 2.32 GB without checkpointing. |
 | E016 | 2026-11-04 | Production speed vs our 2026-09-11 record on vLLM 0.28.0 | measured | Single-stream decode, old 3 runs → new 1 run: code 259.6–268.7 → 374.5 tok/s, agent job 142.9–167.6 → 224.0 tok/s; ITL p50 19.4–20.3 ms. The old record used other memory and batch settings. Full tables: notes repo linked above. |
-| E017 | 2026-11-04 | Do the Triton GDN decode kernel or PCIe IPC all-reduce shorten the production step? | PCIe IPC adopted (E025); Triton GDN dead (E023) | Base 19.75–19.93 ms; `VLLM_GDN_DECODE_KERNEL=triton` 19.36–19.52 ms (KL 4.54e-4); PCIe IPC 19.32–19.52 ms (KL 4.64e-4). Same-process rerun of base: KL 0. |
+| E017 | 2026-11-04 | Do the Triton GDN decode kernel or PCIe IPC all-reduce shorten the production step? | PCIe IPC adopted (E025); Triton GDN dead for the v1 stack (E023), set again in patch set v2 (E044, E047) | Base 19.75–19.93 ms; `VLLM_GDN_DECODE_KERNEL=triton` 19.36–19.52 ms (KL 4.54e-4); PCIe IPC 19.32–19.52 ms (KL 4.64e-4). Same-process rerun of base: KL 0. |
 | E018 | 2026-11-04 | Drafter candidates from a vocabulary subset (32k or 64k rows) instead of the full lm_head? | open (this subset dead) | 32k: step 19.70–19.86 → 18.50–18.69 ms, but code tokens per step 6.63 → 5.15 and code 334 → 277 tok/s; prose 72 → 83 tok/s. KV pool 486,666 → 470,666 tokens. 17.0% of generated prose tokens fall outside both subsets. |
 | E019 | 2026-11-04 | A second Triton GDN spec kernel ("triton2")? | dead | Step 19.44–20.08 ms vs 19.35–19.52 ms for the existing Triton kernel; KL 4.70e-4. |
 | E020 | 2026-11-04 | What runs on the CPU while GPU0 idles in the prep phase (nsys, torch profiler)? | measured | Prep idle median 1,611.3 µs under nsys, 954.1 µs of it inside `cudaGraphLaunch`. Estimate, not measured: unprofiled idle 0.8–0.95 ms (unprofiled step 19.75–19.89 ms minus 18.94 ms of kernel-busy time). |
@@ -60,6 +63,19 @@ adopt).
 | E025 | 2026-11-04 | Step time under the CPU governor `performance`; PCIe IPC final check | adopted (PCIe IPC in production since 2026-11-04) | Base 19.75–19.93 → 19.58–19.71 ms; PCIe IPC 19.28–19.42 ms. 4-request code 8.87–8.94 ms per request-step over 3 runs (`schedutil` single runs that day 8.99–13.08). Same tree + same compile cache across a restart: logits bitwise identical. |
 | E031 | 2026-11-13 | Prefix hits on a 64-token grid instead of the 1600-token block (agent-loop TTFT) | adopted (E031) | Drafter sliding-window fine-grained lookup + copy-on-write fix for shared hybrid pages (before the fix 64-grid hits read partly zeroed KV: KL vs recompute 1.2e-2, noise floor 9.4e-4; after: 6.7e-4, exact resume bitwise identical). Replay of 4 stored agent chains, max_tokens 1: fixed system prompt + tools, 29.5K tokens, TTFT p50 796 / 805 → 230 / 229 ms, p90 1,247 / 948 → 538 / 497 ms; chains that rewrite earlier messages and 2K-token chains unchanged; drafter acceptance 0.242 vs 0.241; KV pool 488,000 unchanged |
 | E026 | 2026-11-04 | CPU timestamps per step without a profiler | measured | Worker waits in `seq_lens.cpu()` 16.4 ms (1 request) / 27.1 ms (4). After the wait to the end of graph launch: 816 / 1,036 µs. Graph launch call 58 µs. Engine step with 4 requests 30.5 ms. |
+| E042 | 2026-11-28 | Can the non-causal DFlash2 drafter's sliding-window Triton attention use 3D split-KV? | adopted (v2, E056) | Kernel test 12/12 cases; per drafter layer c1 ctx 4K 128.0 → 21.4 µs. Engine only with E043: c1 18.09–18.24 → 17.88–18.00 ms, c4 0.2–0.3 ms slower; KL 3.17e-4 over 582 positions (E042 + E043). |
+| E043 | 2026-11-28 | One-wave split-K with a fused Triton reduce for the `in_proj_ba` small-M GEMM? | adopted (v2, E056) | CUDA graph per call M=8 6.34 → 3.09 µs, M=16 6.58 → 3.18 µs. Engine only with E042 (see E042). |
+| E044 | 2026-11-28 | An NVFP4 (W4A16 Marlin) copy of the target lm_head for the drafter? | adopted (v2, E056) | c1 17.88–18.00 → 16.85–16.98 ms; KV pool 489,333 → 470,666 tokens; 37 real requests: greedy acceptance 3.283 → 3.218, aggregate greedy 171.3 → 177.7 tok/s. |
+| E045 | 2026-11-28 | Local argmax across TP ranks for DFlash draft tokens? | adopted (v2, E056) | c1 16.53–16.65 → 16.48–16.59 ms, within run-to-run spread; KL 0 over 768 positions (bitwise identical). |
+| E046 | 2026-11-28 | Skip the multimodal merge on text-only steps? | adopted (v2, E056) | No measurable step change (c1 16.48–16.59 → 16.50–16.75 ms); KL 0 over 768 positions; image requests 5/5 greedy identical with the switch off vs on. |
+| E047 | 2026-11-28 | Run short GDN prefills (≤ 256 tokens) through the in-place recurrent kernel? | adopted (v2, E056) | TTFT 39 new tokens 54.9 → 30.8 ms, +131 on a 9,856-token cache 154.4 → 106.2 ms; decode step unchanged; KL 4.08e-4 over 464 positions. |
+| E048 | 2026-11-28 | E042-E047 on 16K / 64K / 128K cached contexts with +50 to +8K new tokens | measured | Decode step 19.54 / 20.84 / 22.81 → 17.41 / 18.86 / 20.66 ms (1 run per context). The increment cells hit only up to the last 1,600-token boundary, so their TTFT does not measure the stated increments (correction in the record). |
+| E049 | 2026-11-28 | Where is lossless headroom below the kernels (Marlin, all-reduce, clocks)? | measured, led to E053 | Marlin at M ≤ 8: 4.6–5.2 µs fixed per call plus bytes at 824–844 GB/s, 256 calls per step. A whole-column launch rule: 9.678 → 9.164 ms per step for the int4 GEMMs (−0.514 ms, kernel level). All-reduce: about 0.5 of 1.0 ms per step is the push, the rest is waiting between cards. |
+| E052 | 2026-11-28 | Plan the target decode attention before the `seq_lens.cpu()` sync? | adopted (v2, E056) | c1 step median 18.20 → 17.625 ms; GPU gap from drafter end to target forward 675.8 → 104.4 µs; KL 0 over 1,967 tokens (bitwise identical); 248 + 4,096 plan cases equal. |
+| E053 | 2026-11-28 | E049's whole-column Marlin launch rule as an engine extension? | adopted (v2, E056) | Decode step at 16K / 64K / 128K −0.29 / −0.46 / −0.40 ms (E054); KL 4.16e-4 over 797 tokens; not bitwise identical for small M (op level max difference 0.0078). |
+| E054 | 2026-11-28 | E052, E053 and E042-E047 alone and together on 16K / 64K / 128K contexts | measured | Decode step 19.53 / 21.09 / 23.03 → 16.56 / 18.09 / 20.08 ms with everything on; repeat of the base arm within −0.09 to +0.12 ms. E052 + E053 add −0.93 to −1.01 ms on top of E042-E047. |
+| E055 | 2026-11-28 | Whole-column Marlin that prefetches the next call's weights into L2? | dead | Kernel level −0.063 ms per step at M=8 and −0.131 ms at M=1, bit-equal output; below our 0.25 ms decision line; not wired into the engine. |
+| E056 | 2026-11-28 | Deploy patch set v2 (E042-E047, E052, E053, `VLLM_GDN_DECODE_KERNEL=triton`) | adopted (in production since 2026-11-28) | Decode step at 16K / 64K / 128K 19.47 / 20.98 / 22.95 → 16.56 / 18.09 / 20.10 ms; c1 short prompt 18.27 → 15.83 ms; KL 4.71e-4 over 1,125 tokens. With LMCache: KV reuse checks 4/4 identical, KL 0; KV pool 486,666 → 466,666 tokens. |
 
 ## Adopted path
 
@@ -76,6 +92,16 @@ Single-request greedy step on the default setup, in the order we stacked the cha
 | + PCIe IPC all-reduce, CPU governor `performance` | 19.28–19.42 | not read | E025 |
 | 0.33.0 without speculative decoding, for reference | 14.23–14.31 | 633,831 | E006 |
 
+The same path measured again on 2026-11-28 with patch set v2 on top (current hardware:
+Ryzen 9 5900X, GPUs at a 300 W limit):
+
+| Stack | Step, ms | KV pool, tokens | Source |
+|---|---|---|---|
+| 0.33.0 unpatched, upstream defaults | 25.11–26.03 | 393,229 | E056 |
+| + patch set v1 (the rows above, plus E031) | 18.25–18.29 | 486,666 | E056 |
+| + E042–E047 and `VLLM_GDN_DECODE_KERNEL=triton` | 16.78–16.89 | not read | E054 |
+| + E052, E053 = patch set v2 | 15.81–15.84 | 466,666 | E056 |
+
 Decisions and the measured reason for each:
 
 - 0.33.0 is the base (chosen 2026-11-03): E003 and E005 port to it with greedy output
@@ -89,6 +115,10 @@ Decisions and the measured reason for each:
 - LMCache 0.5.6 default engine with `--separate-object-groups`: retrieve verified bitwise
   and L2 reload of a 71,899-token prompt 1,132.6 → 409.8 ms (E012).
 - E014 with K=4: L2 bytes −43% on our test workload, retrieve verified bitwise (E014).
+- Patch set v2 (E042–E047, E052, E053 and upstream's Triton GDN decode kernel, in
+  production since 2026-11-28): step 18.25–18.29 → 15.81–15.84 ms on the same day; output
+  against v1 KL 4.71e-4, top-1 agreement 99.56% over 1,125 tokens; KV pool 486,666 →
+  466,666 tokens (E056). What each patch contributes: its row above and its card.
 
 Production speed after the cutover is in E016. The flags of the running stack are in the
 [model README](../README.md#test-rig); the switches are in its patch table.
@@ -105,7 +135,11 @@ Each was measured on the default setup unless noted; the numbers are in the tabl
   left 33.4% of held-out prose tokens outside a 32,768-row subset.
 - Second Triton GDN spec kernel "triton2" (E019): slower than the existing Triton kernel;
   we took no nsys trace of it.
-- Triton GDN decode kernel together with PCIe IPC (E023): the two do not stack.
+- Triton GDN decode kernel together with PCIe IPC (E023): the two do not stack on the v1
+  stack. On the v2 stack the kernel was measured again and is set (E044, E047; note at the
+  end of the [vLLM 0.33.0 cards](../vllm/v0.33.0/README.md)).
+- Whole-column Marlin that prefetches the next call's weights (E055): −0.06 to −0.13 ms
+  per step at kernel level, below our 0.25 ms decision line; not wired into the engine.
 - Other int4 linear kernels on sm86 (E023): TritonW4A16 makes the step 2.4× longer;
   Humming is 0–0.3 ms slower than Marlin (that run overlapped other CPU load). Exllama
   refuses bf16 activations.
@@ -116,8 +150,8 @@ Each was measured on the default setup unless noted; the numbers are in the tabl
   (code 29.0 → 27.8 ms, prose 27.9 → 27.9 ms); 200 W made it up to 7% longer (prose
   29.8 ms) while the SM clock fell 16% (1,823 → 1,530 MHz).
 
-Not tried: unlocking the GeForce half-rate tensor mode, a power limit above 250 W, and
-locked memory clocks.
+Not tried: unlocking the GeForce half-rate tensor mode, and locked memory clocks. The rig
+runs at a 300 W limit for the rows dated 2026-11-28; this page has no A/B of the limit alone.
 
 ## Open
 
@@ -129,6 +163,13 @@ locked memory clocks.
 - CPU critical path (E026): the worker waits 16.4 ms in the target's FlashInfer
   `seq_lens.cpu()` and then spends 816 µs before the graph launch ends. A target attention
   backend that needs no CPU sequence lengths is the candidate; it has not been measured,
-  and its A/B needs long-context prompts.
+  and its A/B needs long-context prompts. E052 (2026-11-28) removes that wait on decode
+  steps by planning before the sync; the target stays on FlashInfer.
+- Patch set v2, 4 requests of 62K tokens asked twice with LMCache off: v2 computed one of
+  the four again in the second round in the one run we have (28.3 s for the round; 3.0 s
+  without patches, 2.5 s with v1). Cause not examined (E056).
+- 4 concurrent cold prompts of 1K to 16K tokens: mean prefill rate per request is lower
+  with v1 and v2 than without patches (4K: 1,219 and 1,218 vs 1,483 tokens per second)
+  while the last request's first-token time is equal. Cause not examined (E056).
 - Four GPUs: vLLM 0.33 disables its custom all-reduce on more than two PCIe-only GPUs and
   falls back to NCCL; we have not measured tensor parallel 4 on 0.33.

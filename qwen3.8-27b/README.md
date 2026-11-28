@@ -1,7 +1,8 @@
 # Qwen3.8-27B on 2× RTX 3090
 
 vLLM and LMCache patches for Qwen3.8-27B, a hybrid Gated DeltaNet (GDN) model, served
-with a DFlash2 speculative drafter. In our production since 2026-11-04 (E031 and E033 since 2026-11-13, E034 since 2026-11-14).
+with a DFlash2 speculative drafter. In our production since 2026-11-04 (E031 and E033 since 2026-11-13, E034 since 2026-11-14,
+patch set v2 = E042–E047, E052 and E053 since 2026-11-28).
 
 Agents start at [AGENTS.md](../AGENTS.md). Every experiment behind these patches:
 [results](results/README.md); where a decode step's time goes:
@@ -25,6 +26,13 @@ The design choices follow from that setup:
 - E014 assumes GDN groups, one attention group and one drafter sliding window.
 - E031's copy fix matters because E005 makes GDN state and attention/drafter KV share one
   allocation per layer slot; its lookup change covers the DFlash sliding-window drafter.
+- E042, E044 and E045 change the DFlash2 drafter's path: its non-causal 2,048-token
+  sliding-window attention with 8 queries per request, its lm_head shared with the target,
+  its token pick across two TP ranks.
+- E043's 80 thread blocks are chosen for the 3090's 82 SMs; E053's rule covers the sizes we
+  measured on this model's layers (M ≤ 8, N 3,584–17,408, K 1,024–17,408, group 32).
+- E052 uses private fields of FlashInfer 0.7.2.post1; its candidate range per request is
+  the number of draft tokens per step (7 here).
 
 We test no other model, drafter, GPU, quantization or parallel size, and we do not
 support them. To port, use the [port skill](../skills/port-to-your-hardware/SKILL.md): it
@@ -35,7 +43,7 @@ enough detail to port it yourself.
 
 | Engine | Folder | Patches | Tested |
 |---|---|---|---|
-| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | E003, E005, E006a, E006b, E006c, E031 | in our production since 2026-11-04 (E031 since 2026-11-13) |
+| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28) |
 | vLLM 0.28.0 | [`vllm/v0.28.0`](vllm/v0.28.0/README.md) | E003 | A/B on 2026-11-03 |
 | LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, plus kv_probe (test only) | in our production since 2026-11-04 (E030 and E033 since 2026-11-13, E034 since 2026-11-14) |
 
@@ -45,17 +53,29 @@ enough detail to port it yourself.
 | E005 | Forces the hybrid KV cache group size instead of taking the smallest layer count (5 drafter layers) | `VLLM_KV_GROUP_SIZE=16` | KV pool 396,364 → 488,000 tokens (+23.1%) |
 | E006a/b/c | Small-M split-K Triton GEMM for GDN `in_proj_ba` during spec decode, dispatched at run time; GDN spec path uses views instead of copies | on when applied; `VLLM_E006_SMALL_M=0` turns E006a/c off | decode step 21.15–21.40 → 19.74–19.91 ms |
 | E031 | Prefix-cache hits on a 64-token grid inside the 1600-token block: the drafter's sliding-window group supports fine-grained lookup, and the copy-on-write block copy no longer skips the attention/drafter KV view that shares its start address with the GDN view | `VLLM_E031_SWA_FINE_HITS=1` plus `--prefix-match-unit 64` | agent turns with a fixed system prompt and tools (29.5K tokens): TTFT p50 796 → 230 ms, p90 1,247 → 538 ms; 64-grid hits vs recompute KL 6.7e-4 (concurrency noise floor 9.4e-4) |
+| E042 | The DFlash2 drafter's sliding-window Triton attention (non-causal, 8 queries per request) takes the 3D split-KV path; the fp8 scale is loaded once outside the tile loop | `VLLM_TRITON_SWA_3D=1` | per drafter attention layer 128.0 → 21.4 µs (1 request, 4K context); decode step together with E043 18.09–18.24 → 17.88–18.00 ms |
+| E043 | E006's small-M GEMM as one wave of 80 thread blocks, with the fp32 reduce and the bf16 store in one Triton kernel | `VLLM_E006_FAST=1` | per call 6.34 → 3.09 µs at M=8 |
+| E044 | The drafter gets an NVFP4 copy of the target's lm_head (W4A16 on Marlin on SM86); the target keeps its bf16 lm_head | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` | decode step 17.88–18.00 → 16.85–16.98 ms; KV pool −18,667 tokens |
+| E045 | Draft tokens by local argmax on each TP rank instead of an all-gather of the full logits | `VLLM_DFLASH_LOCAL_ARGMAX=1` | step within run-to-run spread; output bitwise identical |
+| E046 | Text-only steps skip the multimodal embedding merge | `VLLM_FAST_TEXT_EMBEDS=1` | no measurable step change; output bitwise identical on text |
+| E047 | Prefill steps of at most 256 tokens run GDN through one in-place recurrent Triton kernel | `VLLM_GDN_SHORT_PREFILL_MAX=256` | TTFT for 39 new tokens 54.9 → 30.8 ms; 131 new tokens on a 9,856-token cached prefix 154.4 → 106.2 ms |
+| E052 | The target's FlashInfer decode plan is built for every candidate page count before the sequence-length sync, and a GPU kernel selects the matching one | `VLLM_E052_PLAN_NO_WAIT=1` | decode step −0.47 to −0.52 ms at 16K to 128K context; output bitwise identical |
+| E053 | Marlin W4A16 GEMMs with M ≤ 8 launch with one block per group of whole output columns (extension library built from `ext/meow_wc/`) | `VLLM_MEOW_MARLIN_WC=1`, `VLLM_MEOW_MARLIN_LIB=<meow_wc.so>` | decode step −0.29 to −0.46 ms at 16K to 128K context |
 | E014 | LMCache stores GDN and drafter state only at checkpoint chunks; attention KV is stored for every chunk | `LMCACHE_MEOW_CKPT_K=4` | L2 bytes −43% on our workload |
 | E033 | LMCache lookups count the chunks vLLM already holds without loading or locking them, and vLLM waits a few ms for the lookup answer instead of two scheduler steps | `LMCACHE_MEOW_LOCAL_SKIP=1` (server and vLLM), `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` (vLLM) | request after a 10K-token store 152 → 66 ms and 433 → 0 MB read; 4 parallel agent chains: logged lookup 396 → 31 ms, TTFT p90 5.5 → 4.1 s |
 | E034 | LMCache keeps stored chunks in L1 (`--l2-store-policy default`); a failed L1 allocation evicts unlocked objects at once and retries, and a reservation that still fails shortens the hit to an earlier checkpoint instead of dropping it to 0 | `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1` (server) | after vLLM drops a 10K-token prefix: 433.4 MB disk read, 372-390 ms -> 0 MB, 300-307 ms; 1 GB L1 stress: hits dropped to 0 twice upstream, never with E034 |
 
-With the switch unset, E003, E005, E014, E031, E033 and E034 leave upstream behaviour unchanged.
+With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052 and E053 leave
+upstream behaviour unchanged. Patch set v2 also sets upstream's own `VLLM_GDN_DECODE_KERNEL=triton`.
+Decode step of the whole set against the unpatched wheel, same day and hardware
+(2026-11-28): 25.11–26.03 → 15.81–15.84 ms; v1 alone 18.25–18.29 ms.
 
 ## Test rig
 
 | | |
 |---|---|
-| GPUs | 2× RTX 3090 (sm86), tensor parallel 2 over PCIe, 250 W limit |
+| GPUs | 2× RTX 3090 (sm86), tensor parallel 2 over PCIe, 300 W limit (250 W for every measurement dated before 2026-11-17) |
+| CPU | Ryzen 9 5900X (Ryzen 5 5600 for every measurement dated before 2026-11-17) |
 | Target | Qwen3.8-27B-AWQ-INT4: 48 GDN layers + 16 attention layers, `--attention-backend FLASHINFER` |
 | Drafter | DFlash2-W4A16-GPTQ (5 sliding-window layers), `method=dflash`, 7 speculative tokens, `attention_backend=TRITON_ATTN` |
 | vLLM flags | `--kv-cache-dtype fp8 --block-size 1600 --mamba-ssm-cache-dtype bfloat16 --max-num-seqs 4 --max-num-batched-tokens 2048 --enable-prefix-caching`; since 2026-11-13 also `--prefix-match-unit 64` (E031) |
@@ -72,6 +92,17 @@ each card. The cards give ranges, not means.
 - Applying the series to the released package files gives the files our production
   engine runs, byte for byte (vLLM 0.33.0 PyPI wheel, 7 files; LMCache 0.5.6 built from
   the PyPI sdist, 2 files).
+
+## Checked on 2026-11-28
+
+- The vLLM v0.33.0 series (14 patches) applies with zero fuzz to its upstream tag
+  (`scripts/check-upstream.sh`).
+- Applying that series to the files of the vLLM 0.33.0 PyPI wheel gives the files our
+  production engine runs, byte for byte (23 files).
+- `ext/meow_wc/`: `fetch_sources.sh` and `make_wc.py` reproduce the three source files our
+  production library was built from (sha256 in `SHA256SUMS`). A library rebuilt with
+  `build.sh` loads in torch; its sha256 differs from the production one and it was not run
+  on a GPU.
 
 Field notes on the same model and rig (version matrix, failure modes):
 [vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).

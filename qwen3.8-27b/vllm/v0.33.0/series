@@ -4,3 +4,11 @@ E006a-in-proj-ba-small-m.patch
 E006b-gdn-spec-views.patch
 E006c-small-m-custom-op.patch
 E031-fine-prefix-hits.patch
+E042-triton-swa-3d.patch
+E043-small-m-fast-reduce.patch
+E044-dflash-lm-head-quant.patch
+E045-dflash-local-argmax.patch
+E046-fast-text-embeds.patch
+E047-gdn-short-prefill-recurrent.patch
+E052-plan-no-wait.patch
+E053-marlin-whole-column.patch

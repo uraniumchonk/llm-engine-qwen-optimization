@@ -1,0 +1,13 @@
+# Upstream vLLM v0.33.0 files the extension is compiled from (fetch_sources.sh downloads and checks them).
+# generate_kernels.py is there to be read; the kernel instantiations and the selector are written by make_wc.py.
+# path | url | sha256
+src/core/scalar_type.hpp | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/core/scalar_type.hpp | 8d3671759c43a0219f51e3a1f32c94ef5d70ecc99e264100f4015a781d94bb99
+src/quantization/marlin/dequant.h | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/dequant.h | 39c4640d2de39374ef5d96e7fa27701a675922113c3f5b05d45369321090e728
+src/quantization/marlin/generate_kernels.py | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/generate_kernels.py | 19ac1b047792e1ba810739fb732f73143c367f76262595607db446f0c951e454
+src/quantization/marlin/kernel.h | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/kernel.h | 484cdcce20793d67d3428d64704b0439210b300e03b335bca602c152e2ae1f96
+src/quantization/marlin/marlin.cu | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/marlin.cu | a6e91b6281759b45fd9ca4e781889b072e2566f73612e13a1c0694d49d46bcc2
+src/quantization/marlin/marlin.cuh | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/marlin.cuh | edaa19c541dfbe5e06e547c0be5bcdc1b78b4bbc68d596b72c41a932e2366926
+src/quantization/marlin/marlin_dtypes.cuh | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/marlin_dtypes.cuh | 15b90a65eadb200a3f7165e2e0d7d899f36d4993b20dbd89093ef2cea274da71
+src/quantization/marlin/marlin_mma.h | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/marlin_mma.h | bf863d252bfc468eaff42b2c1bda583c5e6ab97ceacf0ac248c164564ddcce9b
+src/quantization/marlin/marlin_template.h | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/quantization/marlin/marlin_template.h | 972ffd66fdfb6781dad13daea1167981821a78b86a93d865baa2b3c3ed11cd19
+src/torch_utils.h | https://raw.githubusercontent.com/vllm-project/vllm/v0.33.0/csrc/torch_utils.h | f619e1943039a67a3254f7e0679e1f3e0faa9d8fccae795f3b20df9e91a8a429

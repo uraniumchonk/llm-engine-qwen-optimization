@@ -1,0 +1,104 @@
+From cc0130db6dbd380e15cd00ebcec15d6ddcd586f1 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 15:57:08 +0800
+Subject: [PATCH] E053: route small-M bf16 W4A16 (uint4 + zero point, group 32)
+ Marlin calls to the whole-column extension behind VLLM_MEOW_MARLIN_WC=1 +
+ VLLM_MEOW_MARLIN_LIB
+
+Patch file: llm-engine-optimization probes/e053/e053.patch; extension source probes/data/E053/src, generator probes/e053/make_wc.py.
+Load failure logs one warning and falls back to the wheel kernel.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../layers/quantization/utils/marlin_utils.py | 61 +++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils.py b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+index 1ee52a1..e0dc2f8 100644
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+@@ -3,6 +3,7 @@
+ 
+ 
+ import math
++import os
+ 
+ import numpy
+ import torch
+@@ -437,6 +438,32 @@ def get_marlin_workspace(device: torch.device) -> torch.Tensor:
+     )
+ 
+ 
++_MEOW_WC_STATE: list = []  # [] = not decided yet; [op] or [None] after first call
++
++
++def _meow_wc_op():
++    """E053: the extension op torch.ops.meow_wc.gemm when VLLM_MEOW_MARLIN_WC=1 and
++    the library at VLLM_MEOW_MARLIN_LIB loads; else None (original call).
++    Decided once per process at the first marlin_gemm call; a load failure logs
++    one line and falls back."""
++    if _MEOW_WC_STATE:
++        return _MEOW_WC_STATE[0]
++    op = None
++    if os.environ.get("VLLM_MEOW_MARLIN_WC", "0") == "1":
++        lib = os.environ.get("VLLM_MEOW_MARLIN_LIB", "")
++        try:
++            if not lib or not os.path.isfile(lib):
++                raise FileNotFoundError(f"VLLM_MEOW_MARLIN_LIB={lib!r} not a file")
++            torch.ops.load_library(lib)
++            op = torch.ops.meow_wc.gemm
++            logger.info("E053 whole-column Marlin on: %s", lib)
++        except Exception as e:  # noqa: BLE001
++            logger.warning("E053 whole-column Marlin off, load failed: %r", e)
++            op = None
++    _MEOW_WC_STATE.append(op)
++    return op
++
++
+ def _marlin_gemm(
+     a: torch.Tensor,
+     b_q_weight: torch.Tensor,
+@@ -456,6 +483,40 @@ def _marlin_gemm(
+ ) -> torch.Tensor:
+     if workspace is None:
+         workspace = get_marlin_workspace(a.device)
++    # E053: VLLM_MEOW_MARLIN_WC=1 routes bf16 / uint4+zp / group-32 calls to the
++    # whole-column Marlin extension (rule in C++, upstream config otherwise).
++    # Read here, inside the custom op body at run time (not traced).
++    wc = _meow_wc_op()
++    if (
++        wc is not None
++        and a.dtype == torch.bfloat16
++        and b_scales.dtype == torch.bfloat16
++        and b_q_type_id == scalar_types.uint4.id
++        and b_zeros is not None
++        and a_scales is None
++        and global_scale is None
++        and not is_zp_float
++        and b_scales.dim() == 2
++        and b_scales.size(0) * 32 == size_k
++    ):
++        return wc(
++            a,
++            None,
++            b_q_weight,
++            b_bias,
++            b_scales,
++            a_scales,
++            global_scale,
++            b_zeros,
++            workspace,
++            b_q_type_id,
++            size_m,
++            size_n,
++            size_k,
++            use_atomic_add,
++            use_fp32_reduce,
++            is_zp_float,
++        )
+     return torch.ops._C.marlin_gemm(
+         a,
+         None,
+-- 
+2.43.0
+

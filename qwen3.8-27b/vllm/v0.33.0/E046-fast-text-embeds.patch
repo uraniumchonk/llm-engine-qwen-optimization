@@ -1,0 +1,105 @@
+From ae2061a21d82457e91cec99df12a517ed5eec9d4 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:12:53 +0800
+Subject: [PATCH] E046: text-only fast path in prepare_inputs_embeds behind
+ VLLM_FAST_TEXT_EMBEDS=1
+
+---
+ vllm/v1/worker/gpu/mm/encoder_runner.py    | 11 +++++
+ vllm/v1/worker/gpu/model_states/default.py | 48 +++++++++++++++++-----
+ 2 files changed, 49 insertions(+), 10 deletions(-)
+
+diff --git a/vllm/v1/worker/gpu/mm/encoder_runner.py b/vllm/v1/worker/gpu/mm/encoder_runner.py
+index 4d7ab92..635e94b 100644
+--- a/vllm/v1/worker/gpu/mm/encoder_runner.py
++++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
+@@ -306,3 +306,14 @@ class EncoderRunner:
+         # Copy to the pre-allocated buffer for CUDA graphs.
+         self.inputs_embeds[: x.shape[0]] = x
+         return self.inputs_embeds
++
++    @torch.inference_mode()
++    def get_text_only_inputs_embeds(
++        self,
++        input_ids: torch.Tensor,
++    ) -> torch.Tensor:
++        # E046: text-only decode / text-only prefill skips pin_memory bool mask
++        # allocation, CPU->GPU mask transfer, and multimodal merge branches.
++        x = self.model.embed_input_ids(input_ids)
++        self.inputs_embeds[: x.shape[0]] = x
++        return self.inputs_embeds
+diff --git a/vllm/v1/worker/gpu/model_states/default.py b/vllm/v1/worker/gpu/model_states/default.py
+index cc3fb78..3dd8e40 100644
+--- a/vllm/v1/worker/gpu/model_states/default.py
++++ b/vllm/v1/worker/gpu/model_states/default.py
+@@ -1,10 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from typing import Any
+ 
+ import torch
+ import torch.nn as nn
+ 
++_FAST_TEXT_EMBEDS = os.environ.get("VLLM_FAST_TEXT_EMBEDS", "0") == "1"
++
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
+@@ -106,18 +109,43 @@ class DefaultModelState(ModelState):
+         input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
+ 
+         if self.supports_mm_inputs:
+-            self.execute_mm_encoder(scheduled_encoder_inputs)
++            if (
++                _FAST_TEXT_EMBEDS
++                and not scheduled_encoder_inputs
++                and (
++                    (
++                        not self.encoder_runner.is_realtime
++                        and bool(
++                            (
++                                input_batch.num_computed_tokens_np
++                                >= input_batch.prefill_len_np
++                            ).all()
++                        )
++                    )
++                    or all(
++                        not self.encoder_cache.mm_features.get(rid)
++                        for rid in input_batch.req_ids
++                    )
++                )
++            ):
++                inputs_embeds = self.encoder_runner.get_text_only_inputs_embeds(
++                    input_ids_unpadded
++                )
++            else:
++                self.execute_mm_encoder(scheduled_encoder_inputs)
+ 
+-            mm_embeds, is_mm_embed = super().gather_mm_embeddings(input_batch)
+-            if self.mm_pruner is not None and mm_embeds:
+-                # EVS: recompute mrope positions for pruned media.
+-                mm_embeds = self.mm_pruner.recompute(mm_embeds, input_batch, req_states)
+-                # We must flush the staged rope updates for prepare_inputs() to pick up.
+-                self.apply_staged_writes()
++                mm_embeds, is_mm_embed = super().gather_mm_embeddings(input_batch)
++                if self.mm_pruner is not None and mm_embeds:
++                    # EVS: recompute mrope positions for pruned media.
++                    mm_embeds = self.mm_pruner.recompute(
++                        mm_embeds, input_batch, req_states
++                    )
++                    # We must flush the staged rope updates for prepare_inputs() to pick up.
++                    self.apply_staged_writes()
+ 
+-            inputs_embeds = self.encoder_runner.get_inputs_embeds(
+-                input_ids_unpadded, mm_embeds, is_mm_embed
+-            )
++                inputs_embeds = self.encoder_runner.get_inputs_embeds(
++                    input_ids_unpadded, mm_embeds, is_mm_embed
++                )
+         else:
+             input_embeddings = self.model.embed_input_ids(input_ids_unpadded)
+             self.inputs_embeds[: input_embeddings.shape[0]] = input_embeddings
+-- 
+2.43.0
+

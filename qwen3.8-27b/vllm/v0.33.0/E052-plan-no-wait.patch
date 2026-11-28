@@ -1,0 +1,803 @@
+From 4766c5603f4d429725be856761868fe8254bcf05 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 15:57:08 +0800
+Subject: [PATCH] E052: target-attention plan for all candidate page counts
+ before the sequence-length sync, GPU-side slot select, behind
+ VLLM_E052_PLAN_NO_WAIT=1
+
+Patch file: llm-engine-optimization probes/e052/e052.patch (run record knowledge/runs/20261128-E052-a.yaml).
+Step timing marks in vllm/v1/worker/gpu/meow_step_timing.py are off unless their own env switch is set.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ vllm/v1/attention/backends/flashinfer.py | 227 ++++++++++++++++++++---
+ vllm/v1/attention/backends/meow_e052.py  | 225 ++++++++++++++++++++++
+ vllm/v1/worker/gpu/meow_step_timing.py   | 105 +++++++++++
+ vllm/v1/worker/gpu/model_runner.py       |  54 ++++--
+ 4 files changed, 568 insertions(+), 43 deletions(-)
+ create mode 100644 vllm/v1/attention/backends/meow_e052.py
+ create mode 100644 vllm/v1/worker/gpu/meow_step_timing.py
+
+diff --git a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backends/flashinfer.py
+index 1a8c6c3..0ca8249 100644
+--- a/vllm/v1/attention/backends/flashinfer.py
++++ b/vllm/v1/attention/backends/flashinfer.py
+@@ -75,6 +75,7 @@ from vllm.v1.attention.backend import (
+     MultipleOf,
+     max_decode_query_len,
+ )
++from vllm.v1.attention.backends import meow_e052 as _meow_e052
+ from vllm.v1.attention.backends.utils import (
+     get_dcp_local_seq_lens,
+     get_flashinfer_layout_string,
+@@ -1667,6 +1668,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+         # seq_lens_cpu is not needed since TRTLLM paths use GPU tensors
+         # (block_tables, seq_lens) directly.
+         needs_seq_lens_cpu = self.use_dcp or not all_uses_trtllm
++        e052_cand = None  # E052: page-count candidates when the plan is made without the sync
+         if needs_seq_lens_cpu:
+             if (
+                 self._num_speculative_tokens == 0
+@@ -1675,8 +1677,25 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+                 # No speculative token accounting, so the upper bound is exact.
+                 seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+             else:
+-                with gpu_sync_allowed():
+-                    seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
++                from vllm.v1.worker.gpu.meow_step_timing import T as _MEOW_T
++
++                if _meow_e052.ON:
++                    e052_cand = self._e052_candidates(
++                        common_attn_metadata,
++                        num_reqs,
++                        num_decodes,
++                        num_prefills,
++                        num_decode_tokens,
++                        decode_with_flashinfer_trtllm_api,
++                    )
++                    _MEOW_T.info(e052=int(e052_cand is not None))
++                if e052_cand is None:
++                    with gpu_sync_allowed():
++                        seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
++                else:
++                    seq_lens_cpu = None
++
++                _MEOW_T.mark("fi_sync")
+         else:
+             seq_lens_cpu = None
+ 
+@@ -1720,7 +1739,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+             num_decodes > 0 and not decode_with_flashinfer_trtllm_api
+         )
+         needs_paged_kv_indices = needs_native_paged_prefill or needs_native_paged_decode
+-        if needs_paged_kv_indices:
++        if e052_cand is not None:
++            # E052: indptr, indices and last_page_len are written on the GPU in the
++            # decode branch (pure decode only, see _e052_candidates).
++            paged_kv_indices = None
++        elif needs_paged_kv_indices:
+             assert num_blocks_np is not None
+             assert seq_lens_np is not None
+             paged_kv_indices = self._compute_flashinfer_kv_metadata(
+@@ -1934,7 +1957,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+                     ),
+                 )
+             else:
+-                assert seq_lens_cpu is not None
++                assert seq_lens_cpu is not None or e052_cand is not None
+                 pure_decode = num_prefills == 0
+                 use_cudagraph = (
+                     self.enable_cuda_graph
+@@ -1957,32 +1980,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+                 # use FP8 o_data_type so the wrapper matches the
+                 # FP8 output buffer allocated in forward().
+                 o_dtype = FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
+-                paged_kv_indptr_cpu = self.paged_kv_indptr.cpu[: num_input_tokens + 1]
+-                paged_kv_last_page_len_cpu = self.paged_kv_last_page_len.cpu[
+-                    :num_input_tokens
+-                ]
+-                # plan() copies these to the GPU with non_blocking=True;
+-                # stage them in pinned memory so the copies stay async
+-                # (the reused buffers themselves are intentionally not pinned).
+-                if PIN_MEMORY:
+-                    paged_kv_indptr_cpu = paged_kv_indptr_cpu.pin_memory()
+-                    paged_kv_last_page_len_cpu = paged_kv_last_page_len_cpu.pin_memory()
+-                # plan() also copies kv_lens to the GPU with non_blocking=True
+-                # (trtllm-gen/cute-dsl backends), deriving them via
+-                # get_seq_lens() into unpinned memory when seq_lens is not
+-                # passed; pass an explicit pinned copy of the same values
+-                # so that copy stays async too.
+-                kv_lens_decode_cpu = get_seq_lens(
+-                    paged_kv_indptr_cpu, paged_kv_last_page_len_cpu, page_size
+-                )
+-                if PIN_MEMORY:
+-                    kv_lens_decode_cpu = kv_lens_decode_cpu.pin_memory()
+-                fast_plan_decode(
+-                    decode_wrapper,
+-                    indptr_cpu=paged_kv_indptr_cpu,
+-                    indices=paged_kv_indices,
+-                    last_page_len_cpu=paged_kv_last_page_len_cpu,
+-                    seq_lens_cpu=kv_lens_decode_cpu,
++                plan_kwargs = dict(
+                     num_qo_heads=self.num_qo_heads * self.dcp_world_size,
+                     num_kv_heads=self.num_kv_heads,
+                     head_dim=self.head_dim,
+@@ -1999,9 +1997,178 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+                     disable_split_kv=self.disable_split_kv,
+                     q_len_per_req=q_len_per_req,
+                 )
++                e052_done = False
++                if e052_cand is not None:
++                    e052_done = self._e052_plan_decode(
++                        e052_cand,
++                        decode_wrapper,
++                        common_attn_metadata,
++                        block_table_tensor,
++                        num_reqs,
++                        page_size,
++                        plan_kwargs,
++                    )
++                    if not e052_done:
++                        # E052 fallback (plan_info differed): original path with the sync.
++                        with gpu_sync_allowed():
++                            seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
++                        seq_lens_np = seq_lens_cpu.numpy()
++                        num_blocks_np = (seq_lens_np + (page_size - 1)) // page_size
++                        paged_kv_indices = self._compute_flashinfer_kv_metadata(
++                            num_blocks_np,
++                            seq_lens_np,
++                            block_table_tensor,
++                            num_reqs,
++                            page_size,
++                        )
++                if not e052_done:
++                    self._e052_original_decode_plan(
++                        decode_wrapper,
++                        num_input_tokens,
++                        paged_kv_indices,
++                        page_size,
++                        plan_kwargs,
++                    )
+                 attn_metadata.decode = FIDecode(wrapper=decode_wrapper)
+         return attn_metadata
+ 
++    def _e052_original_decode_plan(
++        self, decode_wrapper, num_input_tokens, paged_kv_indices, page_size, plan_kwargs
++    ) -> None:
++        # The original decode plan code (live tree flashinfer.py:1960-2023), moved here
++        # unchanged except that the plan keyword arguments come from plan_kwargs.
++        paged_kv_indptr_cpu = self.paged_kv_indptr.cpu[: num_input_tokens + 1]
++        paged_kv_last_page_len_cpu = self.paged_kv_last_page_len.cpu[:num_input_tokens]
++        # plan() copies these to the GPU with non_blocking=True;
++        # stage them in pinned memory so the copies stay async
++        # (the reused buffers themselves are intentionally not pinned).
++        if PIN_MEMORY:
++            paged_kv_indptr_cpu = paged_kv_indptr_cpu.pin_memory()
++            paged_kv_last_page_len_cpu = paged_kv_last_page_len_cpu.pin_memory()
++        # plan() also copies kv_lens to the GPU with non_blocking=True
++        # (trtllm-gen/cute-dsl backends), deriving them via
++        # get_seq_lens() into unpinned memory when seq_lens is not
++        # passed; pass an explicit pinned copy of the same values
++        # so that copy stays async too.
++        kv_lens_decode_cpu = get_seq_lens(
++            paged_kv_indptr_cpu, paged_kv_last_page_len_cpu, page_size
++        )
++        if PIN_MEMORY:
++            kv_lens_decode_cpu = kv_lens_decode_cpu.pin_memory()
++        fast_plan_decode(
++            decode_wrapper,
++            indptr_cpu=paged_kv_indptr_cpu,
++            indices=paged_kv_indices,
++            last_page_len_cpu=paged_kv_last_page_len_cpu,
++            seq_lens_cpu=kv_lens_decode_cpu,
++            **plan_kwargs,
++        )
++
++    # ---- E052: target decode plan without waiting for the GPU (meow_e052.py) ----
++    def _e052_candidates(
++        self,
++        cm: CommonAttentionMetadata,
++        num_reqs: int,
++        num_decodes: int,
++        num_prefills: int,
++        num_decode_tokens: int,
++        decode_with_flashinfer_trtllm_api: bool,
++    ):
++        """CPU only. Page-count candidates per request, or None (original path)."""
++        guard = getattr(self, "_e052_guard", None)
++        if guard is None:
++            guard = self._e052_guard = _meow_e052.Guard(self.device, self.max_num_reqs)
++        guard.poll()
++        reason = None
++        cand = None
++        if not guard.enabled:
++            reason = "off_after_bad"
++        elif not _meow_e052.REAL_STEP:
++            reason = "not_real_step"
++        elif (
++            self.use_dcp
++            or decode_with_flashinfer_trtllm_api
++            or not self.use_fa2_native_decode
++            or self.nvfp4_trtllm
++        ):
++            reason = "path"
++        elif num_prefills != 0 or num_decodes == 0 or num_decodes != num_reqs:
++            reason = "not_pure_decode"
++        elif (
++            not self.enable_cuda_graph
++            or num_decode_tokens > self._decode_cudagraph_max_bs
++        ):
++            reason = "no_cudagraph"
++        elif num_decode_tokens % num_decodes != 0:
++            reason = "ragged"
++        elif cm.seq_lens_cpu_upper_bound is None:
++            reason = "no_upper_bound"
++        else:
++            wrapper = self._decode_wrappers_cudagraph.get(
++                (num_decodes, num_decode_tokens // num_decodes)
++            )
++            if wrapper is None or getattr(wrapper, "vllm_first_call", True):
++                reason = "wrapper_not_planned"
++            else:
++                cand = _meow_e052.candidates(
++                    cm.seq_lens_cpu_upper_bound[:num_reqs].numpy(),
++                    self._num_speculative_tokens,
++                    self.page_size,
++                )
++                if cand is None:
++                    reason = "candidates"
++        if reason is not None:
++            _meow_e052.count("fallback_" + reason)
++            return None
++        return cand
++
++    def _e052_plan_decode(
++        self,
++        cand,
++        decode_wrapper,
++        cm: CommonAttentionMetadata,
++        block_table_tensor: torch.Tensor,
++        num_reqs: int,
++        page_size: int,
++        plan_kwargs: dict,
++    ) -> bool:
++        """Plan every page-count candidate, then let the GPU pick with the true seq_lens."""
++        guard = self._e052_guard
++        st = guard.state_for(decode_wrapper, num_reqs)
++        lo, hi, straddle = cand
++        ub = cm.seq_lens_cpu_upper_bound[:num_reqs].numpy()
++        # Only the length of last_page_len / kv_lens reaches the C++ plan
++        # (batch_prefill.cu:63-70); fill them from the upper bound.
++        rem = ub % page_size
++        self.paged_kv_last_page_len.np[:num_reqs] = np.where(
++            (rem == 0) & (ub != 0), page_size, rem
++        )
++        last_cpu = self.paged_kv_last_page_len.cpu[:num_reqs]
++        kv_lens_cpu = torch.from_numpy(ub.astype(np.int32))
++        indices = self.paged_kv_indices[: int(hi.sum())]
++        parity = _meow_e052.plan_slots(
++            decode_wrapper, st, cand, num_reqs, fast_plan_decode, plan_kwargs,
++            last_cpu, kv_lens_cpu, indices,
++        )
++        if parity < 0:
++            return False
++        indptr_gpu = self.paged_kv_indptr.gpu[: num_reqs + 1]
++        _meow_e052.select(
++            st, parity, cand, cm.seq_lens, guard.params_gpu, indptr_gpu,
++            self.paged_kv_last_page_len.gpu, guard.flag_gpu, num_reqs, page_size,
++        )
++        # Same kernel and arguments as _compute_flashinfer_kv_metadata (indptr now on GPU).
++        _copy_page_indices_kernel[(num_reqs,)](
++            self.paged_kv_indices,
++            block_table_tensor,
++            block_table_tensor.stride(0),
++            indptr_gpu,
++            BLOCK_SIZE=1024,
++        )
++        guard.after_select()
++        _meow_e052.count("fast", page_size)
++        return True
++
+     def update_draft_decode_metadata(self, _metadata: FlashInferMetadata) -> None:
+         pass
+ 
+diff --git a/vllm/v1/attention/backends/meow_e052.py b/vllm/v1/attention/backends/meow_e052.py
+new file mode 100644
+index 0000000..209b0f0
+--- /dev/null
++++ b/vllm/v1/attention/backends/meow_e052.py
+@@ -0,0 +1,225 @@
++# E052 (llm-engine-optimization): target FlashInfer decode plan without waiting for the GPU.
++# Off unless VLLM_E052_PLAN_NO_WAIT=1 (read at import, in untraced worker code).
++#
++# With speculative decoding the CPU only knows an upper bound U of each request's KV length:
++# the true length is U - (drafts rejected in the previous step), 0..K below U. The FlashInfer
++# plan depends only on per-request page counts (batch_prefill.cu:63-70 drops kv_len_arr), so a
++# request has one page count, or two when [U-K, U] crosses a page boundary. For every page-count
++# combination (at most 2^num_reqs) the plan is made before the result is known, into its own
++# staging slot; one GPU kernel then takes the true seq_lens, writes paged_kv_indptr and
++# paged_kv_last_page_len, and copies the matching slot into the wrapper's int workspace.
++# A guard flag records any request whose true page count is outside its candidates; the CPU
++# reads it a step later (no wait), logs an error and switches the path off.
++import collections
++import os
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_E052_PLAN_NO_WAIT", "0") == "1"
++# Set by the GPU model runner around model_state.prepare_attn of real (non-dummy) steps only.
++REAL_STEP = False
++
++SLOT_BYTES = 64 * 1024
++MAX_SLOTS = 16
++STATS = collections.Counter()
++LOG_EVERY = 2000
++
++# PrefillPlanInfo vector layout (scheduler.cuh:720-736).
++_PBS, _TNR, _TNR_OFF, _RQ_OFF, _QO_OFF, _KV_OFF, _MERGE_OFF, _O_OFF, _KCS_OFF = 0, 1, 2, 4, 5, 6, 7, 8, 9
++_MASK_OFF, _CG, _SPLIT = 12, 13, 14
++
++
++def candidates(ub: np.ndarray, k: int, page_size: int):
++    """Per-request candidate page counts for true lengths in [ub-k, ub]; None if unusable."""
++    if k <= 0 or k >= page_size:
++        return None
++    ub = ub.astype(np.int64)
++    hi = (ub + page_size - 1) // page_size
++    lo = (np.maximum(ub - k, 0) + page_size - 1) // page_size
++    straddle = np.nonzero(hi != lo)[0]
++    if (1 << len(straddle)) > MAX_SLOTS:
++        return None
++    return lo.astype(np.int32), hi.astype(np.int32), straddle
++
++
++def plan_span_words(plan_info: tuple, batch_size: int) -> int:
++    """Bytes of the int workspace the plan fills (scheduler.cuh:807-916), in int32 words."""
++    pbs, tnr = plan_info[_PBS], plan_info[_TNR]
++    ends = [
++        plan_info[_RQ_OFF] + 4 * pbs,
++        plan_info[_QO_OFF] + 4 * pbs,
++        plan_info[_KV_OFF] + 4 * pbs,
++        plan_info[_O_OFF] + 4 * (batch_size + 1),
++        plan_info[_KCS_OFF] + 4,
++    ]
++    if plan_info[_CG]:
++        ends += [plan_info[_TNR_OFF] + 4, plan_info[_MASK_OFF] + pbs]
++    if plan_info[_SPLIT]:
++        ends.append(plan_info[_MERGE_OFF] + 4 * (tnr + 1))
++    return (max(ends) + 3) // 4
++
++
++class WrapperState:
++    """Staging slots and pinned double buffers for one cudagraph decode wrapper."""
++
++    def __init__(self, wrapper, batch_size: int):
++        dev = wrapper._int_workspace_buffer.device
++        self.real_ws = wrapper._int_workspace_buffer
++        self.real_pin = wrapper._pin_memory_int_workspace_buffer
++        self.ref_plan_info = tuple(int(v) for v in wrapper._plan_info)
++        self.span_words = plan_span_words(self.ref_plan_info, batch_size)
++        if self.span_words * 4 > SLOT_BYTES:
++            raise RuntimeError(f"E052: plan span {self.span_words * 4} B > slot {SLOT_BYTES} B")
++        self.slots = torch.zeros((MAX_SLOTS, SLOT_BYTES), dtype=torch.uint8, device=dev)
++        self.pins = torch.zeros((2, MAX_SLOTS, SLOT_BYTES), dtype=torch.uint8, pin_memory=True)
++        self.events = [None, None]
++        self.parity = 0
++
++
++# num_reqs is not specialized, so one compiled variant serves batch sizes 1-4 (BLOCK_R = 16).
++@triton.jit(do_not_specialize=["num_reqs"])
++def _e052_select_kernel(
++    seq_lens_ptr, params_ptr, indptr_ptr, last_ptr, flag_ptr, slots_ptr, ws_ptr,
++    num_reqs, page_size, slot_words, span_words,
++    BLOCK_R: tl.constexpr, BLOCK_W: tl.constexpr,
++):
++    offs = tl.arange(0, BLOCK_R)
++    m = offs < num_reqs
++    s = tl.load(seq_lens_ptr + offs, mask=m, other=0)
++    pages = (s + page_size - 1) // page_size
++    # same rule as flashinfer.py:1544-1549
++    last = s % page_size
++    last = tl.where((last == 0) & (s != 0), page_size, last)
++    tl.store(last_ptr + offs, last, mask=m)
++    csum = tl.cumsum(pages, axis=0)
++    tl.store(indptr_ptr + 1 + offs, csum, mask=m)
++    tl.store(indptr_ptr + offs, tl.zeros([BLOCK_R], dtype=tl.int32), mask=offs == 0)
++    lo = tl.load(params_ptr + offs, mask=m, other=0)
++    hi = tl.load(params_ptr + num_reqs + offs, mask=m, other=0)
++    bit = tl.load(params_ptr + 2 * num_reqs + offs, mask=m, other=-1)
++    bad = m & ((pages < lo) | (pages > hi))
++    shift = tl.maximum(bit, 0)
++    sel = tl.where(m & (bit >= 0) & (pages == hi), 1 << shift, 0)
++    k = tl.sum(sel, axis=0)
++    nbad = tl.sum(bad.to(tl.int32), axis=0)
++    old = tl.load(flag_ptr)
++    tl.store(flag_ptr, tl.maximum(old, tl.minimum(nbad, 1)))
++    tl.store(flag_ptr + 1, k)
++    src = slots_ptr + k * slot_words
++    for i in tl.range(0, span_words, BLOCK_W):
++        w = i + tl.arange(0, BLOCK_W)
++        mw = w < span_words
++        tl.store(ws_ptr + w, tl.load(src + w, mask=mw), mask=mw)
++
++
++def plan_slots(wrapper, st: WrapperState, cand, num_reqs: int, fast_plan, plan_kwargs: dict,
++               last_cpu: torch.Tensor, kv_lens_cpu: torch.Tensor, indices: torch.Tensor) -> int:
++    """Plan every page-count combination into its staging slot. Returns the parity used, or -1."""
++    lo, hi, straddle = cand
++    p = st.parity ^ 1
++    ev = st.events[p]
++    if ev is not None and not ev.query():
++        # This parity's pinned slots were last copied two fast steps ago; wait for that copy.
++        ev.synchronize()
++        STATS["pin_waits"] += 1
++    st.parity = p
++    n_combo = 1 << len(straddle)
++    try:
++        for c in range(n_combo):
++            pages = lo.copy()
++            for j, i in enumerate(straddle):
++                if (c >> j) & 1:
++                    pages[i] = hi[i]
++            indptr = np.zeros(num_reqs + 1, dtype=np.int32)
++            np.cumsum(pages, out=indptr[1:])
++            wrapper._int_workspace_buffer = st.slots[c]
++            wrapper._pin_memory_int_workspace_buffer = st.pins[p, c]
++            fast_plan(
++                wrapper,
++                indptr_cpu=torch.from_numpy(indptr),
++                indices=indices,
++                last_page_len_cpu=last_cpu,
++                seq_lens_cpu=kv_lens_cpu,
++                **plan_kwargs,
++            )
++            if tuple(int(v) for v in wrapper._plan_info) != st.ref_plan_info:
++                STATS["fallback_plan_info"] += 1
++                return -1
++    finally:
++        wrapper._int_workspace_buffer = st.real_ws
++        wrapper._pin_memory_int_workspace_buffer = st.real_pin
++    STATS["plans"] += n_combo
++    if len(straddle):
++        STATS["steps_with_straddle"] += 1
++    return p
++
++
++def select(st: WrapperState, parity: int, cand, seq_lens_gpu: torch.Tensor,
++           params_gpu: torch.Tensor, indptr_gpu: torch.Tensor, last_gpu: torch.Tensor,
++           flag_gpu: torch.Tensor, num_reqs: int, page_size: int) -> None:
++    """Enqueue the GPU selection (after the plans' copies, in stream order)."""
++    lo, hi, straddle = cand
++    bits = np.full(num_reqs, -1, dtype=np.int32)
++    bits[straddle] = np.arange(len(straddle), dtype=np.int32)
++    params = np.concatenate([lo, hi, bits]).astype(np.int32)
++    params_gpu[: 3 * num_reqs].copy_(torch.from_numpy(params).pin_memory(), non_blocking=True)
++    _e052_select_kernel[(1,)](
++        seq_lens_gpu, params_gpu, indptr_gpu, last_gpu, flag_gpu,
++        st.slots.view(torch.int32), st.real_ws.view(torch.int32),
++        num_reqs, page_size, SLOT_BYTES // 4, st.span_words,
++        BLOCK_R=max(16, triton.next_power_of_2(num_reqs)), BLOCK_W=1024,
++    )
++    ev = st.events[parity]
++    if ev is None:
++        ev = st.events[parity] = torch.cuda.Event()
++    ev.record()
++
++
++class Guard:
++    """Sticky GPU flag: a request whose true page count was outside its candidates."""
++
++    def __init__(self, device: torch.device, max_num_reqs: int):
++        self.flag_gpu = torch.zeros(2, dtype=torch.int32, device=device)
++        self.flag_cpu = torch.zeros(2, dtype=torch.int32, pin_memory=True)
++        self.params_gpu = torch.zeros(3 * max_num_reqs, dtype=torch.int32, device=device)
++        self.ev = torch.cuda.Event()
++        self.armed = False
++        self.enabled = True
++        self.states: dict[int, WrapperState] = {}
++
++    def poll(self) -> None:
++        if self.armed and self.ev.query() and int(self.flag_cpu[0]) != 0:
++            STATS["bad"] += 1
++            self.enabled = False
++            logger.error(
++                "E052: a request's true page count was outside its candidates; the step(s) since "
++                "the last check used a wrong plan. Plan-without-wait is now off. stats=%s",
++                dict(STATS),
++            )
++
++    def after_select(self) -> None:
++        self.flag_cpu.copy_(self.flag_gpu, non_blocking=True)
++        self.ev.record()
++        self.armed = True
++
++    def state_for(self, wrapper, batch_size: int) -> WrapperState:
++        st = self.states.get(id(wrapper))
++        if st is None:
++            st = self.states[id(wrapper)] = WrapperState(wrapper, batch_size)
++            logger.info(
++                "E052 plan-without-wait: new wrapper bs=%d span=%d B plan_info=%s",
++                batch_size, st.span_words * 4, st.ref_plan_info,
++            )
++        return st
++
++
++def count(key: str, page_size: int = 0) -> None:
++    STATS[key] += 1
++    if key == "fast" and STATS["fast"] % LOG_EVERY == 1:
++        logger.info("E052 plan-without-wait: page_size=%d stats=%s", page_size, dict(STATS))
+diff --git a/vllm/v1/worker/gpu/meow_step_timing.py b/vllm/v1/worker/gpu/meow_step_timing.py
+new file mode 100644
+index 0000000..d5034bb
+--- /dev/null
++++ b/vllm/v1/worker/gpu/meow_step_timing.py
+@@ -0,0 +1,105 @@
++# E026 (llm-engine-optimization): per-step CPU timestamps without a profiler.
++# Off unless VLLM_MEOW_STEP_TIMING names an output directory. Records only full-CUDA-graph
++# decode steps; writes one JSON line per step to <dir>/rank<r>_<pid>.jsonl.
++# Times are microseconds from execute_model entry (em0). gpu_draft_end_to_fwd_us is the GPU-clock
++# gap between an event recorded after the previous step's drafter launch and an event recorded just
++# before the target graph replay (GPU idle plus the prep kernels queued in between).
++import collections
++import json
++import os
++import time
++
++import torch
++
++_DIR = os.environ.get("VLLM_MEOW_STEP_TIMING", "")
++
++
++class _MeowStepTiming:
++    def __init__(self) -> None:
++        self.on = bool(_DIR)
++        self.cur: dict | None = None
++        self.buf: list[str] = []
++        self.pending: collections.deque = collections.deque()
++        self.prev_draft_ev = None
++        self.prev_st_exit: int | None = None
++        self.step = 0
++        self.path: str | None = None
++
++    def _path(self) -> str:
++        if self.path is None:
++            r = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
++            os.makedirs(_DIR, exist_ok=True)
++            self.path = os.path.join(_DIR, f"rank{r}_{os.getpid()}.jsonl")
++        return self.path
++
++    def begin(self) -> None:
++        if not self.on:
++            return
++        t = time.perf_counter_ns()
++        self.cur = {"step": self.step, "em0": t}
++        if self.prev_st_exit is not None:
++            self.cur["gap_prev_st1_us"] = (t - self.prev_st_exit) / 1e3
++        self.step += 1
++
++    def mark(self, key: str) -> None:
++        if self.cur is not None and key not in self.cur:
++            self.cur[key] = time.perf_counter_ns()
++
++    def info(self, **kw) -> None:
++        if self.cur is not None:
++            self.cur.update(kw)
++
++    def drop(self) -> None:
++        if self.cur is not None:
++            self.cur = None
++            self.prev_draft_ev = None
++            self.prev_st_exit = None
++
++    def gpu_fwd(self) -> None:
++        if self.cur is None:
++            return
++        ev = torch.cuda.Event(enable_timing=True)
++        ev.record()
++        self.cur["_ev_fwd"] = ev
++        self.cur["_ev_prev"] = self.prev_draft_ev
++
++    def draft_end(self) -> None:
++        if self.cur is None:
++            return
++        ev = torch.cuda.Event(enable_timing=True)
++        ev.record()
++        t = time.perf_counter_ns()
++        self.cur["st1"] = t
++        self.prev_draft_ev = ev
++        self.prev_st_exit = t
++        self.pending.append(self.cur)
++        self.cur = None
++        self._resolve()
++
++    def _resolve(self) -> None:
++        while self.pending:
++            r = self.pending[0]
++            ev, prev = r.get("_ev_fwd"), r.get("_ev_prev")
++            if ev is not None and not ev.query():
++                break
++            self.pending.popleft()
++            out = {}
++            t0 = r["em0"]
++            for k, v in r.items():
++                if k.startswith("_"):
++                    continue
++                if k in ("step", "em0") or not isinstance(v, int) or k in ("num_reqs", "num_tokens"):
++                    out[k] = v
++                else:
++                    out[k] = round((v - t0) / 1e3, 1)
++            out["em0"] = t0
++            if ev is not None and prev is not None and prev.query():
++                out["gpu_draft_end_to_fwd_us"] = round(prev.elapsed_time(ev) * 1e3, 1)
++            self.buf.append(json.dumps(out))
++        if len(self.buf) >= 32:
++            with open(self._path(), "a") as f:
++                f.write("\n".join(self.buf) + "\n")
++            self.buf = []
++
++
++T = _MeowStepTiming()
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index df254fe..4b37d98 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -30,6 +30,8 @@ import torch
+ import torch.nn as nn
+ 
+ import vllm.envs as envs
++from vllm.v1.worker.gpu.meow_step_timing import T as _MEOW_T
++from vllm.v1.attention.backends import meow_e052 as _meow_e052
+ from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+ from vllm.compilation.counter import compilation_counter
+ from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+@@ -1773,6 +1775,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         randomize_inputs: bool = False,
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
+         if not dummy_run:
++            _MEOW_T.begin()
+             # Update the request states.
+             self.update_pp_decode_requests()
+             self.finish_requests(scheduler_output)
+@@ -1784,6 +1787,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 for req_id, updates in scheduler_output.encoder_input_updates.items():
+                     self.encoder_cache.update_encoder_inputs(req_id, updates)
+             self.block_tables.apply_staged_writes()
++            _MEOW_T.mark("upd")
+             if self.aux_output_connector is not None:
+                 # Register this step before the GPU forward.
+                 self.aux_output_connector.begin_step(
+@@ -1847,6 +1851,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             allow_skip_drafts=scheduler_output.skip_drafts,
+         )
+ 
++        if not dummy_run:
++            if batch_desc.cg_mode != CUDAGraphMode.FULL:
++                _MEOW_T.drop()
++            else:
++                _MEOW_T.mark("disp")
+         if batch_desc.num_tokens == 0:
+             # All DP ranks have zero tokens to run.
+             empty_output = self.kv_connector.no_forward(scheduler_output)
+@@ -1862,7 +1871,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             input_batch = self.prepare_inputs(
+                 scheduler_output, batch_req_state, batch_desc, num_active_loras
+             )
++            _MEOW_T.mark("pin")
++            _MEOW_T.info(num_reqs=int(input_batch.num_reqs), num_tokens=int(input_batch.num_tokens))
+             block_tables, slot_mappings = self.prepare_attn(input_batch)
++            _MEOW_T.mark("pattn")
+             # Mamba "align" pre-copy: migrate recurrent state across block
+             # boundaries before the forward. Runs only on real batches, and
+             # before model_state.prepare_attn gathers num_accepted_tokens so the
+@@ -1964,19 +1976,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
+                     for groups in attn_groups
+                 ]
+-            attn_metadata = self.model_state.prepare_attn(
+-                input_batch,
+-                batch_desc.cg_mode,
+-                block_tables,
+-                slot_mappings,
+-                attn_groups,
+-                self.kv_cache_config,
+-                # FULL replay reads capture-time metadata buffers. Re-stage them
+-                # from the zeroed dummy block tables instead of retaining state
+-                # indices from the previous real batch.
+-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+-            )
++            _MEOW_T.mark("meta0")
++            # E052: only real steps may plan the target decode attention without the sync.
++            _meow_e052.REAL_STEP = not dummy_run
++            try:
++                attn_metadata = self.model_state.prepare_attn(
++                    input_batch,
++                    batch_desc.cg_mode,
++                    block_tables,
++                    slot_mappings,
++                    attn_groups,
++                    self.kv_cache_config,
++                    # FULL replay reads capture-time metadata buffers. Re-stage them
++                    # from the zeroed dummy block tables instead of retaining state
++                    # indices from the previous real batch.
++                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                )
++            finally:
++                _meow_e052.REAL_STEP = False
+ 
++        _MEOW_T.mark("meta1")
+         input_ids = input_batch.input_ids
+         inputs_embeds = None
+         ec_connector_output = None
+@@ -2008,6 +2027,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
+                 input_ids = None
+ 
++        _MEOW_T.mark("emb1")
+         model_inputs = {
+             "input_ids": input_ids,
+             "positions": input_batch.positions,
+@@ -2056,7 +2076,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.kv_connector.pre_forward(
+                 scheduler_output, input_batch, attn_metadata=attn_metadata
+             )
++            _MEOW_T.mark("launch0")
++            _MEOW_T.gpu_fwd()
+             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
++            _MEOW_T.mark("launch1")
+         else:
+             # For piecewise and eager mode, just call model().
+             batch_descriptor = BatchDescriptor(
+@@ -2142,6 +2165,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             return self.pp_handler.relay_aux_hidden_states(
+                 model_inputs["intermediate_tensors"], output_intermediate_tensors
+             )
++        _MEOW_T.mark("em1")
+         return None
+ 
+     @torch.inference_mode()
+@@ -2197,9 +2221,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
+             )
+ 
++        _MEOW_T.mark("st0")
+         sampler_output, num_sampled, num_rejected = self.sample(
+             hidden_states, input_batch, grammar_output
+         )
++        _MEOW_T.mark("samp")
+ 
+         if self.pp_handler is not None:
+             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+@@ -2304,6 +2330,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.speculator.prepare_watermarking(
+                     self.sampler, input_batch.idx_mapping
+                 )
++            _MEOW_T.mark("prop0")
+             with use_workspace_lane(self._draft_workspace_lane):
+                 draft_tokens = self.speculator.propose(
+                     input_batch,
+@@ -2321,6 +2348,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
++            _MEOW_T.mark("prop1")
+             if num_spec_tokens < self.num_speculative_steps:
+                 draft_tokens[:, num_spec_tokens:] = -1
+             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+@@ -2343,7 +2371,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         if defer_kv_finalize:
+             self.kv_connector.finalize_step()
+         model_runner_output.ec_connector_output = ec_connector_output
+-
++        _MEOW_T.draft_end()
+         return async_output
+ 
+     def take_draft_token_ids(self) -> DraftTokenIds | None:
+-- 
+2.43.0
+
