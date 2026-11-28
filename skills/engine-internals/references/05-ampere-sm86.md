@@ -1,8 +1,10 @@
 # 05 Ampere sm86 (RTX 3090) as measured
 
-Scope: 2× RTX 3090 (compute capability 8.6), 250 W power limit, torch 2.14.0+cu132,
+Scope: 2× RTX 3090 (compute capability 8.6), torch 2.14.0+cu132,
 Triton 3.8.0 on 0.33 (3.7.1 on 0.28), FlashInfer 0.7.2.post1, AWQ-INT4 target run by
-Marlin W4A16.
+Marlin W4A16. The clocks and kernel times below were read at a 250 W power limit,
+before 2026-11-17. Since 2026-11-17 the limit is 300 W; there is no A/B of the limit
+alone.
 
 ## fp8 on sm86
 
@@ -64,7 +66,11 @@ request.
 - GDN recurrence: 0.33's fused GDN MTP decode kernel applies when
   `num_v_heads // num_k_heads` is in (1, 2, 3, 4, 8); 48 // 16 = 3 passes. It takes 1.29 ms
   per step in the target (E022). `VLLM_GDN_DECODE_KERNEL=triton` shortened the step by
-  0.3–0.6 ms at KL 4.54e-4 (E017) and did not stack with PCIe IPC (E023).
+  0.3–0.6 ms at KL 4.54e-4 (E017, 2026-11-04). E023 the same day found no gain together
+  with PCIe IPC, so the v1 stack left the switch at `cuda`. Patch set v2 (2026-11-28)
+  sets `triton` again on top of PCIe IPC: with E042–E044 on, one-request short prompts
+  16.85–16.98 → 16.51–16.68 ms (run record E044). Its own share next to E045–E047, E052
+  and E053 was not measured.
 
 ## Power and clocks
 
@@ -75,11 +81,14 @@ request.
 | 0.28 no spec, 1 request | 1,875 MHz | 250 W | EXP-0 |
 | 0.33 production code, 1 and 4 requests mixed | 1,575 (GPU0) / 1,545 (GPU1) MHz median | 249 W median | E022 |
 
-- The throttle reason under decode load is the software power cap (0x4) against our
-  250 W limit. The memory clock under CUDA load is 9,501 MHz (P2 state), not 9,751 MHz.
+- The throttle reason under decode load is the software power cap (0x4) against the
+  250 W limit of these runs (E022, before 2026-11-17). The memory clock under CUDA
+  load is 9,501 MHz (P2 state), not 9,751 MHz.
 - GPU utilization on 0.28 spec decode at one request was 77% (nvidia-smi), 98% without
   speculation.
 - Power limit sweep on 0.28 (one request): 250 / 225 / 200 W gave SM 1,823 / 1,686 /
   1,530 MHz and code steps 29.0 / 27.8 / 29.5 ms, prose 27.9 / 27.9 / 29.8 ms.
 - Not tried: unlocking the GeForce half-rate FP16/BF16-with-FP32-accumulate tensor mode,
-  power limits above 250 W, and locked memory clocks.
+  and locked memory clocks. 2026-11-28 correction: "power limits above 250 W" is
+  superseded. Since 2026-11-17 the limit is 300 W. There is no A/B of 250 W against
+  300 W. The clocks in the table above were read at 250 W.
