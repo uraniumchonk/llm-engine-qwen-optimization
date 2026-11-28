@@ -47,7 +47,10 @@ do not. Write each result as a measured sentence: what, setup, n, date, range.
    with both reference levels: one extra concurrent request on the same build gave KL
    1.72e-4 and mean
    |Δlogprob| 3.37e-3 (2026-11-04). A different tree with a fresh compile cache, same code
-   path, gave 4.48e-4; the patches we adopted measured 4.11e-4 to 4.64e-4. The prefill
+   path, gave 4.48e-4; the patches adopted by 2026-11-04 measured 4.11e-4 to 4.64e-4.
+   2026-11-28: patch set v2 against v1 was KL 4.71e-4 over 1,125 tokens on the test
+   instance and KL 4.42e-4 over 915 tokens on the live server. Compare two builds only
+   on the same kind of instance ([validation](references/validation.md)). The prefill
    `dump`/`cmp` mode does not reach kernels that only run at small M.
 
 ## A/B procedure
@@ -61,7 +64,9 @@ do not. Write each result as a measured sentence: what, setup, n, date, range.
 3. Stop the production server if the GPUs are shared, restart the KV-cache server, save
    the list of GPU process PIDs (the `nvidia-smi` query in step 6), start the test
    instance with its own compile cache root (`VLLM_CACHE_ROOT`) per variant, wait for
-   health 200.
+   health 200. 2026-11-28: do not restart the live KV-cache server (a restart drops its
+   in-memory tier). Run the window on a separate port, stop the live server only when
+   it is idle, and restore it on every exit ([traps](references/traps.md)).
 4. Read the start log: KV pool, the patch's confirmation line, the attention and
    all-reduce backends, the CUDA graph mode. A missing confirmation line means the run
    measures something else.
@@ -73,7 +78,7 @@ do not. Write each result as a measured sentence: what, setup, n, date, range.
    the PIDs this test instance started: those absent from the list saved in step 3, other
    than the KV-cache server. Report every other PID to your human and leave it running.
    Restart the KV-cache server, then bring production back and confirm its health and KV
-   pool.
+   pool. 2026-11-28: bring the live server back and leave the KV-cache server running.
 7. Write the run record (fields: [optimization-method](../optimization-method/SKILL.md)).
 
 ## Scripts
