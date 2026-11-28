@@ -123,5 +123,27 @@ each card. The cards give ranges, not means.
   are compared on one kind of instance. Six unit groups (E042, E043, E044, E047, E052, E053)
   passed on the v2 tree. kv_probe was not run on v2.
 
+## Upstream after our base (pages read 2026-11-28)
+
+Our series target vLLM v0.33.0 and LMCache v0.5.6. Newer upstream code exists; none of it
+was applied or measured here, and our patches were not checked against it.
+
+- vLLM v0.34.0 was released on 16 Nov and is the latest release
+  ([v0.34.0](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)).
+- [vllm#68533](https://github.com/vllm-project/vllm/pull/68533), merged to `main` on
+  2026-11-19 (after v0.34.0): KV cache groups are no longer sized from draft-only
+  sliding-window buckets ("the target's full-attention layers no longer get padding
+  layers"). This is the problem E005 works around with `VLLM_KV_GROUP_SIZE`.
+- [vllm#64368](https://github.com/vllm-project/vllm/pull/64368), in v0.34.0:
+  `draft_lm_head_quantization` extended to DSpark drafters ("so far was limited to EAGLE and
+  MTP"). E044 does this for the DFlash2 drafter; whether v0.34.0 covers DFlash2 was not
+  checked.
+- LMCache: the latest release on the releases page is v0.5.9rc2 (28 Nov).
+  [LMCache#5383](https://github.com/LMCache/LMCache/pull/5383) (merged to `dev` 2026-10-17)
+  skips lookup and prefetch of the prefix the engine already holds, which overlaps E033's
+  local skip. [LMCache#6428](https://github.com/LMCache/LMCache/pull/6428) (merged to `dev`
+  2026-11-11) keeps prefetched keys in L1 under the default policy, which overlaps the
+  retention half of E034. Which release each PR is in was not read.
+
 Field notes on the same model and rig (version matrix, failure modes):
 [vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
