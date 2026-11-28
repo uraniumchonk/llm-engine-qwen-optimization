@@ -88,7 +88,8 @@ request.
   speculation.
 - Power limit sweep on 0.28 (one request): 250 / 225 / 200 W gave SM 1,823 / 1,686 /
   1,530 MHz and code steps 29.0 / 27.8 / 29.5 ms, prose 27.9 / 27.9 / 29.8 ms.
-- Not tried: unlocking the GeForce half-rate FP16/BF16-with-FP32-accumulate tensor mode,
-  and locked memory clocks. 2026-11-28 correction: "power limits above 250 W" is
-  superseded. Since 2026-11-17 the limit is 300 W. There is no A/B of 250 W against
-  300 W. The clocks in the table above were read at 250 W.
+- Not tried: locked memory clocks. 2026-11-28 correction: "power limits above 250 W" and
+  "unlocking the half-rate tensor mode" are superseded. Since 2026-11-17 GPU0/1 run at
+  300 W with the FP16/BF16-with-FP32-accumulate mode unlocked (gpu-unlock kernel module);
+  the unlock and power-limit A/B numbers are in `qwen3.8-27b/results/README.md` (section
+  Dead ends, last paragraph). The clocks in the table above were read at 250 W, locked.

@@ -105,6 +105,8 @@ Card details for every patch, including the "Keep when porting" lines:
 What does not transfer: our step times, KV pools, KL values (measure your own noise
 floor), LMCache L2 directories (layout-specific), compile caches.
 
-Not tried on our rig: unlocking the GeForce half-rate tensor mode, and locked memory
-clocks. 2026-11-28 correction: "power limits above 250 W" is superseded. Since
-2026-11-17 the limit is 300 W. There is no A/B of 250 W against 300 W.
+Not tried on our rig: locked memory clocks. 2026-11-28 correction: "power limits above
+250 W" and "unlocking the half-rate tensor mode" are superseded. Since 2026-11-17 GPU0/1
+run at 300 W with that mode unlocked (gpu-unlock kernel module); every 2026-11-28 number
+was measured that way, so a locked card at 250 W prefills slower (A/B numbers in
+`qwen3.8-27b/results/README.md`).

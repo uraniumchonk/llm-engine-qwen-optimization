@@ -619,7 +619,7 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   - Engine (run record E054, one decode request): 16K / 64K / 128K −0.29 / −0.46 / −0.40 ms
     per step; c1 short prompts 18.33–18.36 → 17.92–17.97 ms.
   - Output: on the shapes the rule covers, the engine layer is not bitwise identical to
-    the wheel at small M. Layer check `check_switch_on_20261128.json` (2026-11-28): the
+    the wheel at small M. Layer check of 2026-11-28 (12 rows): the
     layer matches the extension on every row. Against the wheel, gate_up (K=5120, N=17408):
     M=1 differs in 19 elements, max abs 0.015625; M=8 differs in 133 elements, max abs
     0.0078125; M=16 and M=32 identical. out_o (K=3072, N=5120): M=1 differs in 1 element,

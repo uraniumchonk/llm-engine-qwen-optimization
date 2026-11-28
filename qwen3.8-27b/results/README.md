@@ -157,8 +157,17 @@ Each was measured on the default setup unless noted; the numbers are in the tabl
   (code 29.0 → 27.8 ms, prose 27.9 → 27.9 ms); 200 W made it up to 7% longer (prose
   29.8 ms) while the SM clock fell 16% (1,823 → 1,530 MHz).
 
-Not tried: unlocking the GeForce half-rate tensor mode, and locked memory clocks. The rig
-runs at a 300 W limit for the rows dated 2026-11-28; this page has no A/B of the limit alone.
+Not tried: locked memory clocks.
+
+2026-11-28 correction: the GeForce half-rate tensor mode (FP16/BF16 inputs with FP32
+accumulate) has been unlocked on GPU0/1 since 2026-11-17 with the open-source gpu-unlock
+kernel module ([Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)); every row
+dated 2026-11-28 was measured unlocked at a 300 W limit. Our A/B (vLLM 0.33 with the
+2026-11-14 tree, Ryzen 9 5900X, test instance, LMCache off): cold 72K prefill +32.8 /
++38.8 / +40.2% at 250 / 300 / 350 W; 4-request decode step −8.9% to −13.7%; 1-request
+decode step −0.6% to −1.2%; logits identical to the locked card (KL 0 over 1,978 tokens).
+Power limit alone, locked (Ryzen 5 5600): cold 72K prefill 1,493 / 1,609 / 1,678 tok/s
+at 250 / 300 / 350 W, power-capped at every limit.
 
 ## Open
 
