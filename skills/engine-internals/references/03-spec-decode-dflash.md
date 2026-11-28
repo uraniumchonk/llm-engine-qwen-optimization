@@ -15,7 +15,10 @@ drafter on `TRITON_ATTN` with E003. Earlier numbers from 0.28.0 are marked.
    sliding-window layers over masked positions, conditioned on target hidden states
    (our start log lists auxiliary target layers 6, 20, 34, 48, 62). It scores candidates
    through the target's full bf16 lm_head (248,320 rows), a second full lm_head read per
-   step. In 0.28 DFlash inherits the common speculative proposer and skips the
+   step. 2026-11-28, patch set v2, `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4`: the drafter scores
+   through an NVFP4 copy of that head (357.6 MB per GPU) and the target stays bf16. The
+   1.47 ms drafter lm_head below is E022, before that copy. In 0.28 DFlash inherits the
+   common speculative proposer and skips the
    sequential EAGLE loop; in 0.33 the V2 runner selects `DFlash2Speculator`.
 
 - The step costs the same at any acceptance: on 0.28 code (acceptance 78.7%) and prose
@@ -27,7 +30,8 @@ drafter on `TRITON_ATTN` with E003. Earlier numbers from 0.28.0 are marked.
   of GPU time (EXP-0).
 - Speculation also costs KV pool: GDN speculative slots and the drafter's group (see
   [02-hybrid-gdn-kv-cache.md](02-hybrid-gdn-kv-cache.md)); 488,000 tokens with the drafter vs
-  633,831 without (E005, E006).
+  633,831 without (E005, E006). 488,000 is E005 alone, no LMCache, 2026-11-03. On
+  2026-11-28, patch set v2 reads 466,666 (see 02).
 
 ## Acceptance and when speculation pays
 
@@ -44,9 +48,9 @@ for Traditional Chinese):
 - Our production benchmark at temperature 0 (six prompt types, 1 and 4 requests)
   accepted 3,911 of 12,397 draft tokens, 0.315 (E016).
 - Speculation pays when tokens per step exceed the ratio of spec to no-spec step time.
-  Estimate, not measured: 0.28 needed more than 27.6 / 14.2 = 1.94 (E001); 0.33 with all
-  patches needs more than 1.38–1.40 (19.75–19.93 ms over 14.23–14.31 ms, E017 base and
-  E006).
+  Estimate, not measured: 0.28 needed more than 27.6 / 14.2 = 1.94 (E001); 0.33 with
+  E003, E005 and E006 needs more than 1.38–1.40 (19.75–19.93 ms over 14.23–14.31 ms,
+  E017 base and E006, 2026-11-04). That ratio is not the 14-line series.
 - Measured on 0.33 with E003 + E005 + E006 (E006): one prose request 73.7 tok/s with
   speculation vs 70.4 tok/s without; four prose requests 168.5 vs 240.8 tok/s in total.
   At four requests the no-spec instance is faster on prose.
@@ -68,7 +72,9 @@ for Traditional Chinese):
   lengths. It exposes rejected draft context, shifts causal and sliding-window
   boundaries, and can reference an extra page.
 - The target still uses FlashInfer and its build still calls `seq_lens.cpu()`; on 0.33
-  that wait is 16.4 ms per step at one request (E026). See
+  that wait is 16.4 ms per step at one request (E026, 2026-11-04). 2026-11-28: E052
+  plans a qualifying decode step before that sync. The measured step change is −0.47 to
+  −0.52 ms at 16K–128K, not −16.4 ms. See
   [01-stack-top-down.md](01-stack-top-down.md).
 
 ## Changing the drafter or the verify width
