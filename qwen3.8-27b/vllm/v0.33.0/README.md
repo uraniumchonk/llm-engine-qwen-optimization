@@ -627,8 +627,8 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
     identical. N=2048, outside the rule, is identical at M=1, 8, 16 and 32. On the two
     shapes the rule covers, M ≥ 16 is identical. The check stores the count of differing
     elements and the largest absolute difference, not the output values, so the M=1 and
-    M=8 differences are not stated in bf16 ulp here. Engine: KL 4.16e-4, top-1 0.9925 over 797 tokens, about the 4.5e-4 reference
-    level for a tree or compile-cache change.
+    M=8 differences are not stated in bf16 ulp here. Engine: KL 4.16e-4, top-1 0.9925 over
+    797 tokens, about the 4.5e-4 reference level for a tree or compile-cache change.
   - Public build flow (trial 2026-11-28): the three source files the public flow generates
     have the same sha256 as the sources the production library was built from. The rebuilt
     `.so` loads. Its sha256 differs from the production library, and it was not run on a GPU.
