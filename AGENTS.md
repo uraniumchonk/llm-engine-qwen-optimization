@@ -14,7 +14,7 @@ one Qwen model at a time, plus the method we used to make and measure them.
 
 | Model | Folder | Engine version | Patches | Status |
 |---|---|---|---|---|
-| Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28) |
+| Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 since 2026-11-29) |
 | | | LMCache 0.5.6 | E014, E030, E033, E034 (+ kv_probe, test only) | in our production since 2026-11-04, with vLLM 0.33.0 (E030 and E033 since 2026-11-13, E034 since 2026-11-14) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
 

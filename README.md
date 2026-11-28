@@ -63,7 +63,7 @@ Even if your GPU, model, or engine version differs completely, most of the value
 | Path | Contents |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | Entry point, guardrails, routes, and factual writing rules for coding agents |
-| [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 14 zero-fuzz vLLM 0.33.0 patches: v1 (`E003`, `E005`, `E006a/b/c`, `E031`) and v2 (`E042`–`E047`, `E052`, `E053` with the source of its extension library) + per-patch cards |
+| [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 15 zero-fuzz vLLM 0.33.0 patches: v1 (`E003`, `E005`, `E006a/b/c`, `E031`), v2 (`E042`–`E047`, `E052`, `E053` with the source of its extension library) and `E058` + per-patch cards |
 | [`qwen3.8-27b/lmcache/v0.5.6/`](qwen3.8-27b/lmcache/v0.5.6/README.md) | 4 LMCache 0.5.6 patches (`E014`, `E030`, `E033`, `E034`) + bitwise `kv_probe` test patch |
 | [`qwen3.8-27b/vllm/v0.28.0/`](qwen3.8-27b/vllm/v0.28.0/README.md) | Earlier vLLM 0.28.0 `E003` patch (superseded by 0.33.0) |
 | [`qwen3.8-27b/results/`](qwen3.8-27b/results/README.md) | Every experiment (adopted, dead, blocked, open) + full [`step-anatomy.md`](qwen3.8-27b/results/step-anatomy.md) |

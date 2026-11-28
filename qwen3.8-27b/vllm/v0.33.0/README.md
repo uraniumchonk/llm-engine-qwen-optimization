@@ -1,7 +1,7 @@
 # vLLM 0.33.0
 
 Upstream: `vllm-project/vllm` tag `v0.33.0`. Apply order: [`series`](series).
-In our production since 2026-11-04 (E031 since 2026-11-13; patch set v2 = E042–E047, E052 and E053 since 2026-11-28) together with [LMCache 0.5.6 + E014](../../lmcache/v0.5.6/README.md).
+In our production since 2026-11-04 (E031 since 2026-11-13; patch set v2 = E042–E047, E052 and E053 since 2026-11-28; E058 since 2026-11-29) together with [LMCache 0.5.6 + E014](../../lmcache/v0.5.6/README.md).
 Rig and flags: [model README](../../README.md#test-rig).
 Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 drafter on
 2× RTX 3090 only; no attempt at generality. See [Scope](../../README.md#scope-one-model-one-rig).
@@ -22,6 +22,7 @@ Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 d
 | E047 | `VLLM_GDN_SHORT_PREFILL_MAX=<tokens>` (we use 256) | `model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`, `third_party/flash_linear_attention/ops/fused_sigmoid_gating.py` |
 | E052 | `VLLM_E052_PLAN_NO_WAIT=1` | `v1/attention/backends/flashinfer.py`, new `v1/attention/backends/meow_e052.py`, new `v1/worker/gpu/meow_step_timing.py`, `v1/worker/gpu/model_runner.py` |
 | E053 | `VLLM_MEOW_MARLIN_WC=1` plus `VLLM_MEOW_MARLIN_LIB=<path to meow_wc.so>` | `model_executor/layers/quantization/utils/marlin_utils.py`; extension sources in [`ext/meow_wc/`](ext/meow_wc/) |
+| E058 | `VLLM_MEOW_TP_SAMPLE_BCAST=1` | new `v1/worker/gpu/meow_tp_bcast.py`, `v1/worker/gpu/model_runner.py` |
 
 Paths are under `vllm/`.
 
@@ -74,6 +75,8 @@ VLLM_E052_PLAN_NO_WAIT=1 VLLM_MEOW_MARLIN_WC=1 VLLM_MEOW_MARLIN_LIB=<path>/meow_
 
 `VLLM_GDN_DECODE_KERNEL` is upstream's own switch (note at the end of this page). E053 needs a
 library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the patch stays off.
+Since 2026-11-29 production also sets `VLLM_MEOW_TP_SAMPLE_BCAST=1` (E058), against a TP rank
+desync of the DFlash2 drafter; see its card.
 
 ---
 
@@ -533,7 +536,9 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
   logs an error and turns the path off for good, and the step or steps before that check have
   already used a wrong plan. The bound U − true length ≤ 7 is inferred from scheduler source
   (async scheduling keeps at most 2 steps in flight), not proven; 0 guard errors were logged
-  in our runs. The page size was 64 in our runs. The code uses private FlashInfer wrapper
+  in our runs. Correction 2026-11-29: in production the guard fired once, on rank 1 only
+  (2026-11-28 20:44); the cause was the TP rank KV-length desync described under E058, not
+  the bound. The page size was 64 in our runs. The code uses private FlashInfer wrapper
   fields (`_int_workspace_buffer`, `_pin_memory_int_workspace_buffer`, `_plan_info`,
   `vllm_first_call`) and the plan-info layout of flashinfer_python 0.7.2.post1; a plan span
   above 64 KB raises in `WrapperState`. Each worker compiles one Triton kernel on its first
@@ -634,6 +639,65 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
     `.so` loads. Its sha256 differs from the production library, and it was not run on a GPU.
 - Written by: Claude (subagent); measured by Claude (host).
 - Upstream status: not checked.
+
+### E058 TP ranks use rank 0's draft tokens and sampler results
+
+- Switch: `VLLM_MEOW_TP_SAMPLE_BCAST=1`, read once at import. Unset = upstream: every TP rank
+  verifies its own drafts and keeps its own sampler result.
+- Files: new `vllm/v1/worker/gpu/meow_tp_bcast.py` (`ON`, `Counters`, `bcast_drafts`,
+  `bcast_sampler`); `vllm/v1/worker/gpu/model_runner.py` (import and switch, counters in
+  `__init__`, `bcast_sampler` just before `sample()` returns, `bcast_drafts` after the real
+  step's `propose()`; the dummy-run `propose()` is untouched).
+- Problem: in the V2 model runner each TP rank keeps its draft tokens on the GPU
+  (`req_states.draft_tokens`) and verifies them itself, while the scheduler follows rank 0.
+  Each rank also compiles and stores its own Inductor kernels
+  (`torch_aot_compile/<hash>/rank_{0,1}_0`), and the two ranks' fused add+RMSNorm kernels
+  (hidden size 5120) can end up with different reduction blocks, R0_BLOCK 2048 on one rank
+  and 8192 on the other: a different fp32 summation order, last-bit differences. In the
+  target model the next all-reduce removes them (target hidden states were bit-identical
+  across ranks in every run). The DFlash2 drafter uses them past its collectives:
+  `DFlashGroupedConv.finish()` applies coefficients that `prepare()` computed from the rank's
+  own normed hidden state before the attention / MLP all-reduce, and the replicated
+  `CandidateSelector` scores and greedy walk follow the final norm. On a near-tie (top-2
+  margin exactly 0 on 0.24–0.32% of walk steps) the ranks pick different drafts; when the
+  differing draft falls inside the accepted run, the ranks accept different counts and rank
+  1's KV length stays off for the rest of the request, its attention heads read wrong
+  positions, and the reply degenerates. Nothing errors. Whether a compile is affected is
+  luck: the same cache key compiled twice came out rank-consistent once and inconsistent
+  once. `TORCHINDUCTOR_DETERMINISTIC=1` does not help with released torch up to 2.15.0: the
+  first Dynamo frame resets the flag (pytorch/pytorch#198563, fixed on main).
+- Change: after `propose()` rank 0's `draft_tokens` `[num_reqs, K]`, and after `sample()` its
+  `sampled_token_ids`, `num_sampled` and `num_rejected` (packed into one int64 buffer), are
+  broadcast on the TP group (NCCL `broadcast`, eager, outside CUDA graphs); the other ranks
+  use rank 0's values. Ranks other than 0 first compare their own values (sampler: only the
+  slots below `num_sampled`) and count the differences.
+- Keep when porting: both broadcasts must run on every rank the same number of times per
+  step; a mismatch hangs NCCL instead of raising. The sampler broadcast is skipped when
+  `shard_metadata` is set (not our setup). Only the TP group is covered.
+- Signs it is off or broken: on: Worker_TP1 alone logs `E058 TP broadcast: steps=1
+  sample_steps_differed=0 sample_reqs_differed=0 draft_steps_differed=0 draft_reqs_differed=0`,
+  then one line every 2,000 steps with cumulative counts. Broken: no such line with the switch
+  set; `sample_steps_differed` rising (another source of rank disagreement); requests that hang
+  with both GPUs busy.
+- Measured (2× RTX 3090 at 300 W, Ryzen 9 5900X, TP2, LMCache connected, E052 off in the
+  record runs, 2–4 concurrent replayed agent conversations of 700–1,200 output tokens):
+  - Without E058, per-rank step records: four runs on caches where a drafter RMSNorm kernel
+    differs between ranks (6,035–6,569 steps each): target hidden differs on 0 steps, drafter
+    hidden on 4,369–5,782, own drafts on 7–14; two runs desynced (55 and 39 consecutive
+    differing steps). Two runs on rank-consistent caches (6,738 and 6,768 steps): 0 on every
+    field.
+  - With E058 on a cache with a mid-layer RMSNorm at 2048 on rank 0 and 8192 on rank 1
+    (6,464 steps, per-rank records): own drafts differed on 2 steps; inputs, lengths and
+    sampler results after the broadcast differed on 0.
+  - Cost: one request, greedy, 300 tokens: 15.85 → 15.93 ms per step (+0.08, two pairs);
+    4 requests: no visible change. Greedy outputs identical to the build without E058.
+  - Production, 2026-11-29 (cache with two drafter RMSNorm kernels at 2048 on rank 0 and
+    8192 on rank 1): 2 differing drafts overridden in 2,001 steps at 4 requests, 0 sampler
+    differences.
+- Tool: [`tools/aot_rank_diff.py`](tools/aot_rank_diff.py) lists, per AOT cache entry, the
+  Triton reduction kernels whose reduction block differs between rank 0 and rank 1.
+- Written by: Claude (host); measured by Claude (host).
+- Upstream status: not reported yet.
 
 ### Upstream switch `VLLM_GDN_DECODE_KERNEL=triton` (no patch file)
 

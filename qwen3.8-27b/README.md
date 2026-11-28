@@ -2,7 +2,7 @@
 
 vLLM and LMCache patches for Qwen3.8-27B, a hybrid Gated DeltaNet (GDN) model, served
 with a DFlash2 speculative drafter. In our production since 2026-11-04 (E031 and E033 since 2026-11-13, E034 since 2026-11-14,
-patch set v2 = E042–E047, E052 and E053 since 2026-11-28).
+patch set v2 = E042–E047, E052 and E053 since 2026-11-28, E058 since 2026-11-29).
 
 Agents start at [AGENTS.md](../AGENTS.md). Every experiment behind these patches:
 [results](results/README.md); where a decode step's time goes:
@@ -43,7 +43,7 @@ enough detail to port it yourself.
 
 | Engine | Folder | Patches | Tested |
 |---|---|---|---|
-| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28) |
+| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053; E058 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 since 2026-11-29) |
 | vLLM 0.28.0 | [`vllm/v0.28.0`](vllm/v0.28.0/README.md) | E003 | A/B on 2026-11-03 |
 | LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, plus kv_probe (test only) | in our production since 2026-11-04 (E030 and E033 since 2026-11-13, E034 since 2026-11-14) |
 
@@ -61,13 +61,14 @@ enough detail to port it yourself.
 | E047 | Prefill steps of at most 256 tokens run GDN through one in-place recurrent Triton kernel | `VLLM_GDN_SHORT_PREFILL_MAX=256` | TTFT for 39 new tokens 54.9 → 30.8 ms; 131 new tokens on a 9,856-token cached prefix 154.4 → 106.2 ms |
 | E052 | The target's FlashInfer decode plan is built for every candidate page count before the sequence-length sync, and a GPU kernel selects the matching one | `VLLM_E052_PLAN_NO_WAIT=1` | decode step −0.47 to −0.52 ms at 16K to 128K context; output bitwise identical |
 | E053 | Marlin W4A16 GEMMs with M ≤ 8 launch with one block per group of whole output columns (extension library built from `ext/meow_wc/`) | `VLLM_MEOW_MARLIN_WC=1`, `VLLM_MEOW_MARLIN_LIB=<meow_wc.so>` | decode step −0.29 to −0.46 ms at 16K to 128K context |
+| E058 | TP rank 0's draft tokens and sampler results are broadcast to the other ranks, so a per-rank difference in the drafter's compiled RMSNorm cannot split the ranks' KV lengths | `VLLM_MEOW_TP_SAMPLE_BCAST=1` | +0.08 ms per step at 1 request; length desyncs 2 in 4 inconsistent-cache runs without it, 0 with it |
 | E014 | LMCache stores GDN and drafter state only at checkpoint chunks; attention KV is stored for every chunk | `LMCACHE_MEOW_CKPT_K=4` | L2 bytes −43% on our workload |
 | E033 | LMCache lookups count the chunks vLLM already holds without loading or locking them, and vLLM waits a few ms for the lookup answer instead of two scheduler steps | `LMCACHE_MEOW_LOCAL_SKIP=1` (server and vLLM), `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` (vLLM) | request after a 10K-token store 152 → 66 ms and 433 → 0 MB read; 4 parallel agent chains: logged lookup 396 → 31 ms, TTFT p90 5.5 → 4.1 s |
 | E034 | LMCache keeps stored chunks in L1 (`--l2-store-policy default`); a failed L1 allocation evicts unlocked objects at once and retries, and a reservation that still fails shortens the hit to an earlier checkpoint instead of dropping it to 0 | `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1` (server) | after vLLM drops a 10K-token prefix: 433.4 MB disk read, 372-390 ms -> 0 MB, 300-307 ms; 1 GB L1 stress: hits dropped to 0 twice upstream, never with E034 |
 
-With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052 and E053 leave
+With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052, E053 and E058 leave
 upstream behaviour unchanged. Patch set v2 also sets upstream's own `VLLM_GDN_DECODE_KERNEL=triton`.
-The v2 switch lines in the table plus that one are the ten v2 switches (E053 contributes two variables).
+The v2 switch lines in the table plus that one are the ten v2 switches (E053 contributes two variables); E058 adds an eleventh on 2026-11-29.
 
 Decode step of the whole set, greedy, 1 request, short prompt, LMCache off, 2026-11-28,
 Ryzen 9 5900X, GPU0/1 at a 300 W limit. The chart labels 25.1 ms and 15.8 ms are the fastest
