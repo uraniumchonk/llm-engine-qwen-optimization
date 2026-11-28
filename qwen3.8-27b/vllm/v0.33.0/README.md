@@ -618,10 +618,16 @@ library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the
     each.
   - Engine (run record E054, one decode request): 16K / 64K / 128K −0.29 / −0.46 / −0.40 ms
     per step; c1 short prompts 18.33–18.36 → 17.92–17.97 ms.
-  - Output: not bitwise identical for small M. Op level, M 1 and 8 against the wheel: 133
-    elements differ in gate_up at M=8, max difference 0.0078 (summation order over the whole
-    column; E049 recorded it as within 1 bf16 ulp). Engine: KL 4.16e-4, top-1 0.9925 over
-    797 tokens, about the 4.5e-4 reference level for a tree or compile-cache change.
+  - Output: on the shapes the rule covers, the engine layer is not bitwise identical to
+    the wheel at small M. Layer check `check_switch_on_20261128.json` (2026-11-28): the
+    layer matches the extension on every row. Against the wheel, gate_up (K=5120, N=17408):
+    M=1 differs in 19 elements, max abs 0.015625; M=8 differs in 133 elements, max abs
+    0.0078125; M=16 and M=32 identical. out_o (K=3072, N=5120): M=1 differs in 1 element,
+    max abs 0.000244140625; M=8 differs in 16 elements, max abs 0.00390625; M=16 and M=32
+    identical. N=2048, outside the rule, is identical at M=1, 8, 16 and 32. On the two
+    shapes the rule covers, M=1 and M=8 differ by at most one bf16 ulp, and M ≥ 16 is
+    identical. Engine: KL 4.16e-4, top-1 0.9925 over 797 tokens, about the 4.5e-4 reference
+    level for a tree or compile-cache change.
   - Public build flow (trial 2026-11-28): `fetch_sources.sh` + `make_wc.py` reproduce the three
     written source files byte for byte (sha256 equal to the files our production library was
     built from). The rebuilt `.so` loads in torch and exposes `torch.ops.meow_wc.gemm`; its
