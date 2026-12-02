@@ -85,6 +85,7 @@ the table above.
 | E031 | vLLM env and flag | `VLLM_E031_SWA_FINE_HITS=1` and `--prefix-match-unit 64` | block-grid hits |
 | E033 | server and vLLM env | `LMCACHE_MEOW_LOCAL_SKIP=1` on both; `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` on vLLM | upstream lookup |
 | E034 | LMCache server env | `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1`, with `--l2-store-policy default` | upstream reservation |
+| E062 | none (connector in the vLLM process) | on when applied (in production since 2026-12-02) | — |
 | E042 | vLLM env | `VLLM_TRITON_SWA_3D=1` | upstream 2D/3D choice |
 | E043 | vLLM env | `VLLM_E006_FAST=1` | E006c's earlier kernel |
 | E044 | vLLM env | `VLLM_DFLASH_LM_HEAD_QUANT=nvfp4` (`fp8` needs SM89 or newer) | drafter shares the bf16 lm_head |

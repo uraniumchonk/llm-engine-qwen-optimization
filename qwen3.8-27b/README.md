@@ -2,7 +2,7 @@
 
 vLLM and LMCache patches for Qwen3.8-27B, a hybrid Gated DeltaNet (GDN) model, served
 with a DFlash2 speculative drafter. In our production since 2026-11-04 (E031 and E033 since 2026-11-13, E034 since 2026-11-14,
-patch set v2 = E042–E047, E052 and E053 since 2026-11-28, E058 since 2026-11-29).
+patch set v2 = E042–E047, E052 and E053 since 2026-11-28, E058 since 2026-11-29, E062 since 2026-12-02).
 
 Agents start at [AGENTS.md](../AGENTS.md). Every experiment behind these patches:
 [results](results/README.md); where a decode step's time goes:
@@ -45,7 +45,7 @@ enough detail to port it yourself.
 |---|---|---|---|
 | vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053; E058 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 since 2026-11-29) |
 | vLLM 0.28.0 | [`vllm/v0.28.0`](vllm/v0.28.0/README.md) | E003 | A/B on 2026-11-03 |
-| LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, plus kv_probe (test only) | in our production since 2026-11-04 (E030 and E033 since 2026-11-13, E034 since 2026-11-14) |
+| LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, E062, plus kv_probe (test only) | in our production since 2026-11-04 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
 
 | Patch | What it does | Switch | Measured on our rig |
 |---|---|---|---|
@@ -65,9 +65,10 @@ enough detail to port it yourself.
 | E014 | LMCache stores GDN and drafter state only at checkpoint chunks; attention KV is stored for every chunk | `LMCACHE_MEOW_CKPT_K=4` | L2 bytes −43% on our workload |
 | E033 | LMCache lookups count the chunks vLLM already holds without loading or locking them, and vLLM waits a few ms for the lookup answer instead of two scheduler steps | `LMCACHE_MEOW_LOCAL_SKIP=1` (server and vLLM), `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` (vLLM) | request after a 10K-token store 152 → 66 ms and 433 → 0 MB read; 4 parallel agent chains: logged lookup 396 → 31 ms, TTFT p90 5.5 → 4.1 s |
 | E034 | LMCache keeps stored chunks in L1 (`--l2-store-policy default`); a failed L1 allocation evicts unlocked objects at once and retries, and a reservation that still fails shortens the hit to an earlier checkpoint instead of dropping it to 0 | `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1` (server) | after vLLM drops a 10K-token prefix: 433.4 MB disk read, 372-390 ms -> 0 MB, 300-307 ms; 1 GB L1 stress: hits dropped to 0 twice upstream, never with E034 |
+| E062 | Backport of upstream LMCache #5938: the connector delays freeing a finished request's blocks only when a store was scheduled for it, so a request that only loaded KV no longer reaches vLLM's scheduler as both loaded and stored, which tripped a scheduler assert when its load failed or was aborted | none (on when applied) | fault-injected test: unpatched engine died at the 1st failed load and at the 2nd aborted load; patched 0 deaths in 6 failed and 80 aborted loads; decode step 16.08 → 16.07 ms (production, median) |
 
 With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052, E053 and E058 leave
-upstream behaviour unchanged. Patch set v2 also sets upstream's own `VLLM_GDN_DECODE_KERNEL=triton`.
+upstream behaviour unchanged. E062 has no switch: it is upstream LMCache's own fix, backported. Patch set v2 also sets upstream's own `VLLM_GDN_DECODE_KERNEL=triton`.
 The v2 switch lines in the table plus that one are the ten v2 switches (E053 contributes two variables); E058 adds an eleventh on 2026-11-29.
 
 Decode step of the whole set, greedy, 1 request, short prompt, LMCache off, 2026-11-28,
@@ -146,6 +147,8 @@ was applied or measured here, and our patches were not checked against it.
   prefetch of the APC-covered prefix, which is related to E033's local skip. [LMCache#6428](https://github.com/LMCache/LMCache/pull/6428) (merged to `dev`
   2026-11-11) keeps prefetched keys in L1 under the default policy, which overlaps the
   retention half of E034. Which release each PR is in was not read.
+  [LMCache#5938](https://github.com/LMCache/LMCache/pull/5938) (merged as `752e01f`) is in
+  the PyPI wheel 0.5.9rc3 (read 2026-12-02); E062 backports it to 0.5.6.
 
 Field notes on the same model and rig (version matrix, failure modes):
 [vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).

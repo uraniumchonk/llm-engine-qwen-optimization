@@ -1,6 +1,6 @@
 # Qwen3.8-27B results reference
 
-Experiments E001–E026, E031, E042–E049 and E052–E056 for this model, plus the two early
+Experiments E001–E026, E031, E042–E049, E052–E056, E058 and E062 for this model, plus the two early
 runs EXP-0 and EXP-1, each with its outcome and the numbers that decided it. E027–E041
 other than E031 are not listed here yet; the patches that came out of them (E030, E033,
 E034) have cards under LMCache 0.5.6. Rows dated 2026-11-28 were measured on the current
@@ -77,6 +77,7 @@ adopt).
 | E055 | 2026-11-28 | Whole-column Marlin that prefetches the next call's weights into L2? | dead | Kernel level −0.063 ms per step at M=8 and −0.131 ms at M=1, bit-equal output; below our 0.25 ms decision line; not wired into the engine. |
 | E056 | 2026-11-28 | Deploy patch set v2 (E042-E047, E052, E053, `VLLM_GDN_DECODE_KERNEL=triton`) | adopted (in production since 2026-11-28) | Decode step at 16K / 64K / 128K 19.47 / 20.98 / 22.95 → 16.56 / 18.09 / 20.10 ms; c1 short prompt 18.27 → 15.83 ms; KL 4.71e-4 over 1,125 tokens. With LMCache: KV reuse checks 4/4 identical, KL 0; KV pool 486,666 → 466,666 tokens. |
 | E058 | 2026-11-29 | TP rank 1's KV length sometimes splits from rank 0's under concurrent decoding and the reply degenerates: why, and can the ranks be made to agree? | adopted (in production since 2026-11-29) | Cause: per-rank Inductor reduction blocks in the drafter's RMSNorms (2048 vs 8192), carried past the all-reduce by `DFlashGroupedConv` and the replicated candidate selector, pick different drafts on near-ties. Without the fix, inconsistent caches: drafter hidden differs on 4,369–5,782 of 6,035–6,569 steps, own drafts on 7–14, length desync in 2 of 4 runs; consistent caches 0. With rank 0's drafts and sampler results broadcast: 0 differing inputs over 6,464 steps; +0.08 ms per step at 1 request. |
+| E062 | 2026-12-02 | Our production engine died when an LMCache load failed (scheduler assert on a second completion signal): does upstream LMCache #5938, backported to 0.5.6, close that path? | adopted (in production since 2026-12-02) | Fault-injected test instance: unpatched, the engine died at the 1st failed load and at the 2nd aborted load; patched, 0 deaths in 6 failed and 80 aborted loads, idle KV usage 0.0 and LMCache locks 0 after every item, loads vs cold recompute KL 0. Upstream unit tests 39/39 pass (28/39 fail unpatched). Production decode step at 1 request 16.08 → 16.07 ms (median of 6). Preempt-then-reload covered by unit tests only. |
 
 ## Adopted path
 

@@ -4,7 +4,9 @@ Upstream: `LMCache/LMCache` tag `v0.5.6`. Apply order: [`series`](series).
 In our production since 2026-11-04 with [vLLM 0.33.0](../../vllm/v0.33.0/README.md).
 Patch set v2 (2026-11-28) did not change LMCache: production still runs this 0.5.6 series
 (E014, E030, E033, E034). The "in production since" lines below are those deploys, and they
-still describe the running server.
+still describe the running server. E062 (in production since 2026-12-02) changes only the
+connector that runs inside the vLLM process; our LMCache server process runs the four-patch
+build.
 
 Rig and server flags: [model README](../../README.md#test-rig).
 Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 drafter on
@@ -16,6 +18,7 @@ Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 d
 | E030 | `LMCACHE_MEOW_L2_SYNC=1` in the LMCache server | `lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py` |
 | E033 | `LMCACHE_MEOW_LOCAL_SKIP=1` in the LMCache server and the vLLM process; `LMCACHE_MEOW_LOOKUP_WAIT_MS=<ms>` in the vLLM process | `lmcache/integration/vllm/lmcache_mp_connector.py`, `lmcache/integration/vllm/vllm_multi_process_adapter.py`, `lmcache/v1/distributed/api.py`, `lmcache/v1/distributed/storage_controllers/prefetch_controller.py`, `lmcache/v1/multiprocess/modules/lookup.py`, `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` |
 | E034 | `LMCACHE_MEOW_RESERVE_FALLBACK=1` and `LMCACHE_MEOW_SYNC_EVICT=1` in the LMCache server (we run them with `--l2-store-policy default`) | `lmcache/v1/distributed/storage_controllers/prefetch_controller.py`, `lmcache/v1/distributed/storage_controllers/eviction_controller.py`, `lmcache/v1/distributed/storage_manager.py` |
+| E062 | none; on when applied (backport of upstream LMCache #5938) | `lmcache/integration/vllm/lmcache_mp_connector.py`, `lmcache/integration/vllm/lmcache_mp_metadata.py` |
 | kv_probe (test only, `test-only/`) | `LMCACHE_MEOW_KV_PROBE=1` in the LMCache server | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` |
 
 Build note: the 0.5.6 PyPI wheel's `lmcache.cuda_ops` is built against torch 2.13. Under
@@ -263,6 +266,81 @@ hs=512`, drafter `nh=4 hs=256`. 0.5.6 cannot combine blend mode with
   setting; check turns stayed within the 9.4e-4 concurrency floor; no lock was left. The L1 is
   fully pinned at start (81,920 MB at usage 0), so keeping chunks adds no RAM. In production
   since 2026-11-14: the request after a 10K-token store took 64.9 ms with 0 MB read.
+
+### E062 Delay the block free only for requests that stored (backport of upstream LMCache #5938)
+
+- Switch: none; on when applied. Drop it on an LMCache release that has the upstream fix
+  (see Upstream status).
+- Files: `lmcache/integration/vllm/lmcache_mp_metadata.py` (tracker field
+  `store_scheduled`; metadata field `delay_free_req_ids`);
+  `lmcache/integration/vllm/lmcache_mp_connector.py` (`_delay_free_req_ids` on the
+  scheduler side and the worker side; `start_load_kv`, `get_finished`,
+  `build_connector_meta`, `request_finished` and the two `_process_*_requests`).
+- Problem:
+  - In 0.5.6 the MP connector's `request_finished` returns True (delay the free of the
+    request's blocks) for every request whenever it can store (kv role `kv_both`), and the
+    worker reports every request id the engine finished as `finished_sending`, including
+    requests that only loaded KV.
+  - When such a request finishes while its LMCache load is still in flight (the load
+    fails, the client disconnects, or the request was preempted and is loading again),
+    vLLM receives two completion signals for it: `finished_recving` from the load and
+    `finished_sending` from the worker. The first one frees the request; the second hits
+    `assert req_id in self.requests` in vLLM 0.33.0's
+    `Scheduler._update_from_kv_xfer_finished` (receive loop or send loop). EngineCore exits
+    and every running request fails.
+  - Our production server died this way on 2026-12-02: the KV pool was full, two requests
+    were preempted, one LMCache retrieve then failed (`Some keys not found during
+    retrieve!`), and the scheduler asserted in the send loop. What removed those keys is
+    not known yet.
+- Change (following upstream commit 2ce9629):
+  1. The request tracker records whether a non-lazy STORE was scheduled since the tracker
+     was created. `request_finished` returns True only then, and adds the id to a
+     scheduler-side set.
+  2. The set goes to every worker with the next step's connector metadata. The worker's
+     `get_finished` reports only ids in the set as `finished_sending` and removes them
+     once reported.
+  3. A preempted request gets a new tracker at its next lookup (0.5.6's
+     `_get_or_create_request_tracker`), so `store_scheduled` starts at False again.
+  4. The adapter still receives every finished id (store-completion telemetry unchanged).
+- Keep when porting: the lazy-offload path returns False as upstream does
+  (`lmcache.mp.lazy_offload`, off by default). vLLM's `kv_load_failure_policy` stays at its
+  default `fail`: a failed load ends that request with an error and the engine keeps
+  running. The worker calls `start_load_kv` before `get_finished` in every step, as vLLM
+  0.33.0's `kv_connector_model_runner_mixin.py` does, also on steps without a forward.
+- Signs: without the patch, the vLLM log shows `AssertionError` in
+  `_update_from_kv_xfer_finished` after `Something went wrong when processing the retrieve
+  request` or after a client abort during a load. A port that drops reports shows
+  `vllm:kv_cache_usage_perc` above 0, or running or waiting requests above 0, on an idle
+  server.
+- Tested:
+  - Upstream's unit tests from 2ce9629 (`tests/v1/test_mp_connector_kv_roles.py`, the 39
+    cases on finish, load and preemption; CPU; `pack_token_ids` stubbed because 0.5.6 has
+    no `token_codec`): 39/39 pass with the patch. On unpatched 0.5.6, 28/39 fail, with
+    `request_finished` returning `(True, None)` for load-only requests.
+  - Test instance, 2026-12-02, each arm with its own LMCache server. Failed loads came from
+    a test-only change in that LMCache server that fails the retrieve of request ids
+    carrying a tag (not in this repo). Unpatched: the first injected failure killed the
+    engine at the send-loop assert, the line of the production crash; a client disconnect
+    during a 48K-token load killed it at the second attempt, at the receive-loop assert.
+    Patched: 80 aborted loads (disconnect after 0.05–2.03 s, two sweeps) and 6 injected
+    failures, 0 engine deaths. Each injected request got HTTP 500, and the normal load
+    after it hit LMCache. LMCache loads matched a cold recompute (32 greedy tokens, KL 0).
+    After each item the idle KV usage was 0.0, running and waiting 0, and the LMCache read
+    and write lock counts 0.
+  - Not run on a GPU: the preempt-then-reload path (the test window had 0 preemptions).
+    Only the upstream unit tests cover it.
+  - In our production since 2026-12-02. Same short probes on the production instance
+    before and after, median of 6 runs: decode step at 1 request 16.08 → 16.07 ms, at 4
+    requests 5.83 → 5.83 ms; top-20 logit KL 4.23e-4 over 1,337 greedy tokens (a change of
+    our build directory or compile cache alone has read about 4.5e-4).
+- Upstream status: [LMCache#5938](https://github.com/LMCache/LMCache/pull/5938) (fixes
+  [LMCache#5937](https://github.com/LMCache/LMCache/issues/5937)), merged as `752e01f`. The
+  PyPI wheel 0.5.9rc3 contains it (`store_scheduled` and `_delay_free_req_ids` in
+  `lmcache_mp_connector.py`, read 2026-12-02). 0.5.9rc3 also delays the free for requests
+  that hold pinned partial-chunk boundary state blocks (`_pinned_boundary_state_blocks`);
+  0.5.6 has no such blocks, and that part is not ported. On an LMCache that has those two
+  names, drop E062.
+- Written by: upstream LMCache PR #5938; ported to 0.5.6 by Claude.
 
 ### kv_probe (test only)
 

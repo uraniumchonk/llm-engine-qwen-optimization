@@ -78,6 +78,7 @@ set. Later patches, one condition each; the cards have the rest.
 | E030 | nixl flat L2 | flat layout only |
 | E033 | skip chunks the engine already holds | the connector must send `meow.local_hit_tokens` |
 | E034 | keep stored chunks in the in-memory tier | fetching policy `prefix`; unset is upstream |
+| E062 | LMCache MP connector with kv role `kv_both` on an LMCache without upstream #5938 | drop it when your `lmcache_mp_connector.py` has `store_scheduled` (0.5.9rc3 has it) |
 
 Card details for every patch, including the "Keep when porting" lines:
 [vllm/v0.33.0](../../qwen3.8-27b/vllm/v0.33.0/README.md),

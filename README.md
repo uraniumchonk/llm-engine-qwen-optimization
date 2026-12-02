@@ -23,6 +23,7 @@ The chart's 25.1 ms and 15.8 ms are the fastest run of each end stage (minimum w
 | **LMCache L2 disk use** | 11.30 GB (test workload) | 6.39 GB (**−43%**) | **E014**: store GDN & drafter states only at checkpoints (`K=4`) |
 | **LMCache lookup latency** (4 parallel agent chains) | **396.2 ms** (TTFT p90 **5.5 s**) | **30.7 ms** (TTFT p90 **4.1 s**) | **E033**: skip loading/locking locally held chunks + 5 ms lookup wait budget |
 | **LMCache L1 pressure** (1 GB L1 stress, 4 chains) | Hits dropped to 0 twice | **0 drops to 0** (shortens hit to earlier checkpoint) | **E034**: synchronous eviction on allocation failure + reserve fallback |
+| **Failed or aborted LMCache load** (fault-injected test instance, 2026-12-02) | Engine died at the 1st failed load and at the 2nd aborted load (scheduler assert) | **0 deaths** in 6 failed and 80 aborted loads | **E062**: backport of upstream LMCache #5938 (delay the block free only for requests that stored) |
 
 v2 output is not bitwise identical to v1: top-20 decode logit KL 4.71e-4 over 1,125 greedy tokens (top-1 agreement 99.56%, test instance) and 4.42e-4 over 915 tokens (99.45%, live instance). Open items are in the notes repo: one 62K × 4 second round recomputed a prompt, 4-stream cold prefill at 1K–16K is slower per request, E041 is not in v2, kv_probe was not run on v2, and more than 4 concurrent requests and preemption were not measured. The 2026-11-07 charts (fastest run 27.6 → 19.3 ms; 0.28.0 vs 0.33.0 per stream) were measured on the previous hardware (Ryzen 5 5600, GPUs at 250 W).
 
@@ -64,7 +65,7 @@ Even if your GPU, model, or engine version differs completely, most of the value
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | Entry point, guardrails, routes, and factual writing rules for coding agents |
 | [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 15 zero-fuzz vLLM 0.33.0 patches: v1 (`E003`, `E005`, `E006a/b/c`, `E031`), v2 (`E042`–`E047`, `E052`, `E053` with the source of its extension library) and `E058` + per-patch cards |
-| [`qwen3.8-27b/lmcache/v0.5.6/`](qwen3.8-27b/lmcache/v0.5.6/README.md) | 4 LMCache 0.5.6 patches (`E014`, `E030`, `E033`, `E034`) + bitwise `kv_probe` test patch |
+| [`qwen3.8-27b/lmcache/v0.5.6/`](qwen3.8-27b/lmcache/v0.5.6/README.md) | 5 LMCache 0.5.6 patches (`E014`, `E030`, `E033`, `E034`, `E062`) + bitwise `kv_probe` test patch |
 | [`qwen3.8-27b/vllm/v0.28.0/`](qwen3.8-27b/vllm/v0.28.0/README.md) | Earlier vLLM 0.28.0 `E003` patch (superseded by 0.33.0) |
 | [`qwen3.8-27b/results/`](qwen3.8-27b/results/README.md) | Every experiment (adopted, dead, blocked, open) + full [`step-anatomy.md`](qwen3.8-27b/results/step-anatomy.md) |
 | [`scripts/`](scripts/) | `apply.sh` (scratch-verified zero-fuzz patcher) and `check-upstream.sh` |
