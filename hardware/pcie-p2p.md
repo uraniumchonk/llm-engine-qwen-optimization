@@ -1,8 +1,8 @@
 # PCIe peer-to-peer on GeForce RTX 3090 without NVLink
 
 Our RTX 3090 cards have no NVLink bridge, and they still run peer-to-peer (P2P) at about
-26 GB/s per direction. Our patched stacks in this repo ran with P2P on; the baseline arms that
-ran with P2P off say so. This page covers how
+26 GB/s per direction. Our patched stacks in this repo ran with P2P on; the Qwen4-35B-A3B
+baseline arms that ran with P2P off say so in their rows. This page covers how
 our cards get P2P, what it is worth in serving, how to check your own machine, and the traps we
 hit. Dates are when we measured. The machine had four RTX 3090 on 2026-09-16; on 2026-12-05 it
 has three and serves on two.
@@ -119,13 +119,14 @@ Rollback: copy the backed-up `.ko*` files back into `updates/dkms/`, `depmod -a`
 3. **`lspci` reports `Unknown header type 7f` on healthy PEX88096 ports.** Read a port's
    command register instead: `setpci -s <port> 0x04.w` prints `ffff` when the switch has left
    the bus.
-4. **The switch board powers every slot (2026-09-17, twice).** The board's own inputs (one
-   24-pin-style and two EPS 8-pin connectors) feed slot power for all GPUs. When the power
-   supply behind those inputs tripped under a burst of long prefills, every GPU under the
-   switch dropped off the bus at once (Xid 79), including cards whose 8-pin power came from
-   the other supply. The board's LEDs stayed lit while the switch had no power. We moved all
-   of the board's inputs to the larger supply together; splitting them across two supplies
-   ties two 12 V rails together.
-5. **The open module always runs GSP.** It ignores `NVreg_EnableGpuFirmware=0`; the stock module
-   with that option runs without GSP and without P2P. GSP errors (Xid 120, for example) need GSP
+4. **The switch board's power inputs carry the whole GPU tree (2026-09-17).** The board takes
+   its own power (two EPS 8-pin and one 24-pin-style input) and feeds slot power to every GPU
+   under it (about 60 W per slot, read at the UPS on 2026-11-21). On 2026-09-17 the 850 W
+   supply that fed the board and two of the four cards' 8-pin inputs went to 0 V. The whole
+   GPU-side switch tree read `ffff`, and all four GPUs dropped off the bus at once (Xid 79),
+   the two cards powered by the other supply included, because their upstream switch was
+   gone. The NVMe switch on another root port stayed up. The board's LEDs stayed lit: they
+   draw from the motherboard. The board now runs from the 1300 W supply.
+5. **The open module always runs GSP.** It ignores `NVreg_EnableGpuFirmware=0`; on our machine the
+   stock module with that option ran without GSP and without P2P (trap 1). GSP errors (Xid 120, for example) need GSP
    to be running, so when you compare two crashes, check which module was loaded in each.
