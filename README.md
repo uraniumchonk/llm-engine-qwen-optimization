@@ -16,7 +16,7 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 ### Throughput (2026-12-05, same window, one run per level)
 
-| Concurrent requests | No patches (MTP off) | Third-party settings (MTP 1) | Our stack (MTP 2) | vs no patches | vs third-party |
+| Requests | No patches<br>*(MTP off)* | Third-party<br>*(MTP 1)* | Our stack<br>*(MTP 2)* | vs no patches | vs third-party |
 |---:|---:|---:|---:|---:|---:|
 | **1** | 125.1 tok/s | 173.1 tok/s | **282.0 tok/s** | **2.25×** | **1.63×** |
 | **2** | 222.3 tok/s | 293.1 tok/s | **457.8 tok/s** | **2.06×** | **1.56×** |
@@ -27,10 +27,10 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 | Metric | Before | After | Main drivers |
 |---|---|---|---|
-| **Decode step** (1 request) | 9.66 ms *(PR tree, MTP 1)* | **7.49 ms** *(MTP 2, 1.17 accepted/step)* | PCIe IPC all-reduce, async NVMe PLE overlap (`E066`, `E072`, `E080`), small-M BF16 GEMM (`E067`, `E071`), fused MoE kernels (`E070`, `E074`, `E081`) |
-| **Short agent turn TTFT** *(+50 / +200 tok on 128K cached)* | 121 / 295 ms | **62–67 / 69–73 ms** | Lookup gate, in-block turn, tokenizer memo (`E083`), prefill CUDA graph list |
-| **Concurrent LMCache restores** *(6 agents × 140K, 36 restores)* | 2 of 36 failed | **0 of 36 failed** | Retrieve relock (`E085`) + `kv_load_failure_policy: recompute` |
-| **KV pool** *(262,144 max context)* | — | **597,328 tokens** *(BF16 KV)* | Start-log reading of the production config |
+| **Decode step**<br>*(1 request)* | 9.66 ms<br>*(PR tree, MTP 1)* | **7.49 ms**<br>*(MTP 2, 1.17 acc/step)* | • PCIe IPC all-reduce<br>• Async NVMe PLE overlap (E066, E072, E080)<br>• Small-M BF16 GEMM (E067, E071)<br>• Fused MoE kernels (E070, E074, E081) |
+| **Short agent turn TTFT**<br>*(128K cached history)* | +50 tok: 121 ms<br>+200 tok: 295 ms | **+50 tok: 62–67 ms**<br>**+200 tok: 69–73 ms** | • Lookup gate, in-block turn, tokenizer memo (E083)<br>• Prefill CUDA graph list |
+| **Concurrent LMCache restores**<br>*(6 agents × 140K, 36 restores)* | 2 of 36 failed | **0 of 36 failed** | • Retrieve relock (E085)<br>• `kv_load_failure_policy: recompute` |
+| **KV pool**<br>*(262,144 max context)* | — | **597,328 tokens**<br>*(BF16 KV)* | Start-log reading of the production config |
 
 Every number above was recounted from the raw run files.
 
@@ -109,18 +109,18 @@ Full setup in [`qwen3.8-27b/README.md`](qwen3.8-27b/README.md), every experiment
 
 Ranges are the min–max of the named runs.
 
-| Metric | Before (0.33.0 unpatched) | After (patch set v2) | What drove it |
+| Metric | Before<br>*(0.33.0 unpatched)* | After<br>*(patch set v2)* | What drove it |
 |---|---|---|---|
-| **Agent-loop TTFT** *(29.5K turns, fixed system prompt & tools)* | p50 796 / p90 1,247 ms | **p50 230 / p90 538 ms** | **E031**: 64-token prefix hits inside 1,600-token hybrid blocks + CoW copy fix |
-| **Decode step** *(1 req, greedy, short prompt, 6 runs)* | 25.11–26.03 ms | **15.81–15.84 ms** | v1 (`E003`, `E005`, `E006a/b/c`, `E031`, PCIe IPC: 18.25–18.31 ms) + v2 (`E042–E047`, Triton GDN decode, `E052`, `E053`) |
-| **Decode step at 16K / 64K / 128K context** | 26.0 / 27.9 / 29.1 ms | **16.6 / 18.1 / 20.1 ms** | Same series |
-| **Decode tok/s per stream** *(`typev2`, 6 types)* | 0.33.0, no patches | **+57–65%** (1 stream), **+29–44%** (4 streams) | e.g., 1 stream: numeric 312 → 507, code 269 → 434 tok/s |
-| **First token after prefix hit** *(+50 tok on 16K / 64K / 128K)* | 166 / 940 / 562 ms | **83 / 106 / 197 ms** | **E031** 64-token hits; **E047** short-prefill kernel |
-| **GPU KV pool** | 393,229 tokens | **466,666 tokens** *(+18.7%)* | **E005**: `VLLM_KV_GROUP_SIZE=16` removes padding for 5 drafter layers |
-| **LMCache L2 disk use** *(test workload)* | 11.30 GB | **6.39 GB** *(−43%)* | **E014**: GDN & drafter states stored at checkpoints (`K=4`) |
-| **LMCache lookup latency** *(4 parallel agent chains)* | 396.2 ms | **30.7 ms** | **E033**: skip locally held chunks, 5 ms lookup wait budget |
-| **LMCache L1 under pressure** *(1 GB L1, 4 chains)* | hits dropped to 0 twice | **no drops** | **E034**: synchronous eviction on allocation failure, reserve fallback |
-| **Failed / aborted LMCache load** *(fault injection, 2026-12-02)* | died at 1st failed / 2nd aborted | **0 deaths** *(6 failed, 80 aborted)* | **E062**: backport of upstream LMCache #5938 |
+| **Agent-loop TTFT**<br>*(29.5K turns, fixed system & tools)* | p50 796 ms<br>p90 1,247 ms | **p50 230 ms**<br>**p90 538 ms** | **E031**: 64-token prefix hits inside 1,600-token hybrid blocks + CoW copy fix |
+| **Decode step**<br>*(1 req, greedy, short prompt, 6 runs)* | 25.11–26.03 ms | **15.81–15.84 ms** | • v1: E003, E005, E006a/b/c, E031, PCIe IPC *(18.25–18.31 ms)*<br>• v2: E042–E047, Triton GDN decode, E052, E053 |
+| **Decode step by context**<br>*(16K / 64K / 128K)* | 26.0 / 27.9 / 29.1 ms | **16.6 / 18.1 / 20.1 ms** | Same series |
+| **Decode tok/s per stream**<br>*(typev2, 6 types)* | 0.33.0, no patches | **+57–65%** *(1 stream)*<br>**+29–44%** *(4 streams)* | e.g., 1 stream:<br>numeric 312 → 507, code 269 → 434 tok/s |
+| **First token after prefix hit**<br>*(+50 tok on 16K / 64K / 128K)* | 166 / 940 / 562 ms | **83 / 106 / 197 ms** | • **E031**: 64-token hits<br>• **E047**: short-prefill kernel |
+| **GPU KV pool** | 393,229 tokens | **466,666 tokens**<br>*(+18.7%)* | **E005**: VLLM_KV_GROUP_SIZE=16 removes padding for 5 drafter layers |
+| **LMCache L2 disk use**<br>*(test workload)* | 11.30 GB | **6.39 GB**<br>*(−43%)* | **E014**: GDN & drafter states stored at checkpoints (K=4) |
+| **LMCache lookup latency**<br>*(4 parallel agent chains)* | 396.2 ms | **30.7 ms** | **E033**: skip locally held chunks, 5 ms lookup wait budget |
+| **LMCache L1 under pressure**<br>*(1 GB L1, 4 chains)* | hits dropped to 0 twice | **no drops** | **E034**: synchronous eviction on allocation failure, reserve fallback |
+| **Failed / aborted LMCache load**<br>*(fault injection, 2026-12-02)* | died at 1st failed<br>or 2nd aborted | **0 deaths**<br>*(6 failed, 80 aborted)* | **E062**: backport of upstream LMCache #5938 |
 
 v2 output is not bitwise identical to v1: top-20 decode logit KL is 4.4–4.7e-4, with 99.45–99.56% top-1 agreement.
 
@@ -133,15 +133,15 @@ v2 output is not bitwise identical to v1: top-20 decode logit KL is 4.4–4.7e-4
 | Path | Contents |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | Entry point for coding agents: guardrails, routes, writing rules |
-| [`scripts/`](scripts/) | `apply.sh` (zero-fuzz patcher on scratch copy first) and `check-upstream.sh` |
-| [`skills/`](skills/) | Agent skills: `apply-patch-set`, `port-to-your-hardware`, `optimization-method`, `measurement`, `engine-internals` |
-| [`qwen4-35b-a3b/vllm/pr71659-23ead69/`](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 25 zero-fuzz patches on vLLM PR #71659 head `23ead69`, with per-patch cards |
-| [`qwen4-35b-a3b/lmcache/v0.5.6/`](qwen4-35b-a3b/lmcache/v0.5.6/README.md) | The 27B LMCache set (by relative path) + `E041`, `E078`, `E084`, `E085` |
+| [`scripts/`](scripts/) | apply.sh (zero-fuzz patcher on scratch copy first) and check-upstream.sh |
+| [`skills/`](skills/) | Agent skills: apply-patch-set, port-to-your-hardware, optimization-method, measurement, engine-internals |
+| [`qwen4-35b-a3b/vllm/pr71659-23ead69/`](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 25 zero-fuzz patches on vLLM PR #71659 head 23ead69, with per-patch cards |
+| [`qwen4-35b-a3b/lmcache/v0.5.6/`](qwen4-35b-a3b/lmcache/v0.5.6/README.md) | 27B LMCache set (by relative path) + E041, E078, E084, E085 |
 | [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md) | 35B baselines, step ladder, typev2 vs 27B, PLE FP8 vs BF16 & NVMe vs RAM, MoE noise, turns, restores |
-| [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 15 zero-fuzz vLLM 0.33.0 patches: v1 (`E003`, `E005`, `E006a/b/c`, `E031`), v2 (`E042`–`E047`, `E052`, `E053`), `E058` |
-| [`qwen3.8-27b/lmcache/v0.5.6/`](qwen3.8-27b/lmcache/v0.5.6/README.md) | 5 LMCache 0.5.6 patches (`E014`, `E030`, `E033`, `E034`, `E062`) + bitwise `kv_probe` test patch |
-| [`qwen3.8-27b/vllm/v0.28.0/`](qwen3.8-27b/vllm/v0.28.0/README.md) | Earlier vLLM 0.28.0 `E003` patch, superseded by 0.33.0 |
-| [`qwen3.8-27b/results/`](qwen3.8-27b/results/README.md) | Every 27B experiment (adopted, dead, blocked, open) + [`step-anatomy.md`](qwen3.8-27b/results/step-anatomy.md) |
+| [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 15 zero-fuzz vLLM 0.33.0 patches:<br>v1 (E003, E005, E006a/b/c, E031), v2 (E042–E047, E052, E053), E058 |
+| [`qwen3.8-27b/lmcache/v0.5.6/`](qwen3.8-27b/lmcache/v0.5.6/README.md) | 5 LMCache 0.5.6 patches (E014, E030, E033, E034, E062) + bitwise kv_probe test patch |
+| [`qwen3.8-27b/vllm/v0.28.0/`](qwen3.8-27b/vllm/v0.28.0/README.md) | Earlier vLLM 0.28.0 E003 patch, superseded by 0.33.0 |
+| [`qwen3.8-27b/results/`](qwen3.8-27b/results/README.md) | Every 27B experiment (adopted, dead, blocked, open) + [step-anatomy.md](qwen3.8-27b/results/step-anatomy.md) |
 
 ## Scope & license
 

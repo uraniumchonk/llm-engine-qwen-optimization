@@ -27,18 +27,18 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 | Engine | Folder | Patches | Status |
 |---|---|---|---|
-| **vLLM PR #71659** *(head `23ead69`)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | `E065a`, `E065b`; ports `E006a/b/c`, `E043`–`E047`, `E058`; new `E066`–`E075`, `E077`, `E080`, `E081`, `E083`, `E084` *(25 patches)* | Production since 2026-12-05 |
-| **LMCache 0.5.6** | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | Qwen3.8-27B set (`E014`, `E030`, `E033`, `E034`, `E062`) + `E041`, `E078`, `E084`, `E085` *(9 patches)* | Production since 2026-12-05 |
+| **vLLM PR #71659**<br>*(head 23ead69)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | • Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New: E066–E075, E077, E080, E081, E083, E084 *(25 patches)* | Production<br>*(since 2026-12-05)* |
+| **LMCache 0.5.6** | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | • 27B set: E014, E030, E033, E034, E062<br>• New: E041, E078, E084, E085 *(9 patches)* | Production<br>*(since 2026-12-05)* |
 
 ### Summary of measured results (2026-12-05)
 
 | Metric | Result | Details |
 |---|---|---|
-| **Aggregate tok/s (1 / 2 / 4 / 8 req)** | **282.0 / 457.8 / 741.4 / 1,130.3** | vs unpatched PR tree MTP off (125.1 / 222.3 / 387.1 / 630.7, **2.25×–1.79×**); vs third-party no-NVLink settings MTP 1 (173.1 / 293.1 / 523.7 / 779.4, **1.63×–1.45×**). One run per level |
-| **Decode step (1 req, MTP 2)** | **7.49 ms** | 290.2 tok/s per stream, 1.17 accepted draft tokens/step |
+| **Aggregate tok/s**<br>*(1 / 2 / 4 / 8 req)* | **282.0 / 457.8 /<br>741.4 / 1,130.3** | • vs unpatched PR tree, MTP off: 125.1 / 222.3 / 387.1 / 630.7 *(2.25×–1.79×)*<br>• vs third-party no-NVLink, MTP 1: 173.1 / 293.1 / 523.7 / 779.4 *(1.63×–1.45×)*<br>• One run per level |
+| **Decode step**<br>*(1 req, MTP 2)* | **7.49 ms** | 290.2 tok/s per stream, 1.17 accepted draft tokens/step |
 | **KV pool** | **597,328 tokens** | BF16 KV at 262,144-token context limit |
-| **Short agent turn TTFT (128K cached)** | **62–73 ms** | Down from 121–295 ms |
-| **Concurrent LMCache restores** | **0 / 36 failed** | Down from 2 / 36 before `E085` |
+| **Short agent turn TTFT**<br>*(128K cached)* | **62–73 ms** | Down from 121–295 ms |
+| **Concurrent LMCache restores** | **0 / 36 failed** | Down from 2 / 36 before E085 |
 
 Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 
@@ -50,12 +50,12 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 
 | Component | Configuration |
 |---|---|
-| **GPUs** | 2× RTX 3090 (`sm_86`), TP2 over PCIe (no NVLink); same machine and GPU settings as [Qwen3.8-27B test rig](../qwen3.8-27b/README.md#test-rig) |
+| **GPUs** | 2× RTX 3090 (sm_86), TP2 over PCIe (no NVLink)<br>Same machine and GPU settings as [Qwen3.8-27B test rig](../qwen3.8-27b/README.md#test-rig) |
 | **CPU / RAM** | Ryzen 9 5900X, 125 GB |
-| **Storage** | PLE table files on a separate PCIe 4.0 NVMe SSD; rest of checkpoint on another NVMe |
-| **Engine stack** | vLLM PR #71659 tree on the merge base's precompiled library, PyTorch `2.14.0+cu132`, FlashInfer `0.7.6` |
-| **KV connector** | `LMCacheMPConnector` (`kv_both`, `kv_load_failure_policy: recompute`) |
-| **LMCache L2** | `nixl_store_dynamic` (POSIX, direct I/O); production L1 48 GB (measurements used a 40 GB test server) |
+| **Storage** | PLE table files on a separate PCIe 4.0 NVMe SSD;<br>rest of checkpoint on another NVMe |
+| **Engine stack** | vLLM PR #71659 tree on the merge base's precompiled library<br>PyTorch 2.14.0+cu132, FlashInfer 0.7.6 |
+| **KV connector** | LMCacheMPConnector (kv_both, kv_load_failure_policy: recompute) |
+| **LMCache L2** | nixl_store_dynamic (POSIX, direct I/O)<br>Production L1 48 GB *(measurements used a 40 GB test server)* |
 
 ### Production flags
 
