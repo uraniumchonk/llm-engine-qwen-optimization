@@ -1,6 +1,6 @@
 # llm-engine-qwen-optimization
 
-vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwen models (Gated DeltaNet + attention) with speculative decoding on **2× RTX 3090 (PCIe, no NVLink)**.
+vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwen models (Gated DeltaNet + attention) with speculative decoding on **2× RTX 3090 (PCIe peer-to-peer through a switch, no NVLink)**.
 
 > **Live in production (since 2026-12-05):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP 2). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
 
@@ -10,7 +10,7 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 ## Qwen4-35B-A3B
 
-25 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4) + 4 new LMCache 0.5.6 patches stacked on the 27B set. Full setup in [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md); complete tables in [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md).
+26 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4; 25 plus the E091 build fix of 2026-12-05) + 4 new LMCache 0.5.6 patches stacked on the 27B set. Full setup in [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md); complete tables in [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md).
 
 ![Qwen4-35B-A3B on 2x RTX 3090: upstream vs our patches, tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261205.svg)
 
@@ -79,7 +79,8 @@ Port this, make no mistake.
 
 ### Findings beyond this rig
 
-- **The 20 GB PLE table does not need to sit in RAM.** Reading rows from NVMe while layer 0 computes (`E066`, `E072`) runs at the speed of the upstream pinned-RAM path, even with the page cache dropped.
+- **No NVLink does not mean no P2P.** Our GeForce RTX 3090s have no NVLink bridge and run peer-to-peer at about 26 GB/s per direction (1.35 µs) through a PCIe switch, with NVIDIA's open kernel modules plus the GeForce P2P patch. On the 35B (MTP 1, 2026-12-04), FlashInfer PCIe IPC all-reduce ran 10–15% above the P2P-off arm at 1 request and 12.5–54.6% above it at 4–24 requests. How, what it is worth, and the traps: [`hardware/pcie-p2p.md`](hardware/pcie-p2p.md).
+- **The 20 GB PLE table does not need to sit in RAM.** Reading rows from NVMe while layer 0 computes (`E066`, `E072`) runs at the speed of the upstream pinned-RAM path, even with the page cache dropped (our rig: 12-core Ryzen 9 5900X, WD SN850X). A reader with an 8-core CPU reported pinned RAM 13–22% faster; fewer cores and other SSDs are untested here ([details](qwen4-35b-a3b/README.md#before-you-change-these-for-your-machine)).
 - **MoE runs do not repeat bit for bit.** Sending the same request alone three times to one server matched in 0 of 560 prompt positions. Our `E069` test switch makes repeats identical at an 18–23% speed cost. Quality checks therefore compare against a rerun floor measured the same way; the FP8 PLE table vs the official BF16 table falls inside that floor, so production uses FP8.
 - **Silent KV corruption on hybrid CoW copy (`E031`).** vLLM 0.33.0 de-duplicated per-layer KV views by `(device, data_ptr())` alone, skipping attention and drafter views that shared a start address with a GDN state (KL 1.2e-2 before the fix; bitwise exact after).
 - **`torch.compile` hiding a passing kernel (`E006a → E006c`).** Tracing froze `x.shape[0] <= 16`, so the compiled graph never called the Triton GEMM. Only `nsys` kernel names revealed it.
@@ -135,7 +136,8 @@ v2 output is not bitwise identical to v1: top-20 decode logit KL is 4.4–4.7e-4
 | [`AGENTS.md`](AGENTS.md) | Entry point for coding agents: guardrails, routes, writing rules |
 | [`scripts/`](scripts/) | apply.sh (zero-fuzz patcher on scratch copy first) and check-upstream.sh |
 | [`skills/`](skills/) | Agent skills: apply-patch-set, port-to-your-hardware, optimization-method, measurement, engine-internals |
-| [`qwen4-35b-a3b/vllm/pr71659-23ead69/`](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 25 zero-fuzz patches on vLLM PR #71659 head 23ead69, with per-patch cards |
+| [`hardware/pcie-p2p.md`](hardware/pcie-p2p.md) | PCIe P2P on GeForce RTX 3090 without NVLink: PCIe switch, open kernel modules with the P2P patch, measured gains, traps |
+| [`qwen4-35b-a3b/vllm/pr71659-23ead69/`](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 26 zero-fuzz patches on vLLM PR #71659 head 23ead69, with per-patch cards |
 | [`qwen4-35b-a3b/lmcache/v0.5.6/`](qwen4-35b-a3b/lmcache/v0.5.6/README.md) | 27B LMCache set (by relative path) + E041, E078, E084, E085 |
 | [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md) | 35B baselines, step ladder, typev2 vs 27B, PLE FP8 vs BF16 & NVMe vs RAM, MoE noise, turns, restores |
 | [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 15 zero-fuzz vLLM 0.33.0 patches:<br>v1 (E003, E005, E006a/b/c, E031), v2 (E042–E047, E052, E053), E058 |

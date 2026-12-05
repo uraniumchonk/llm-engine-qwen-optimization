@@ -20,7 +20,7 @@ Write each item down with the command output before the first experiment.
 |---|---|---|
 | GPU, arch, sm | `nvidia-smi --query-gpu=name,compute_cap,memory.total,power.limit --format=csv` | 2× RTX 3090, 8.6, 24 GB class, 250 W |
 | Clocks under load | `nvidia-smi --query-gpu=clocks.sm,clocks.mem,power.draw,clocks_throttle_reasons.active --format=csv -lms 200` during decode | SM 1,545–1,575 MHz, memory 9,501 MHz, software power cap active |
-| Interconnect and P2P | `nvidia-smi topo -m`, `nvidia-smi topo -p2p r` | PXB (one PCIe switch), gen4 x16, P2P OK |
+| Interconnect and P2P | `nvidia-smi topo -m`, `nvidia-smi topo -p2p r`, BAR1 size in `nvidia-smi -q` | PXB (one PCIe switch), gen4 x16, P2P OK without NVLink (open kernel modules + GeForce P2P patch, [hardware/pcie-p2p.md](../../hardware/pcie-p2p.md)), BAR1 32768 MiB |
 | CPU | `lscpu`; governor in `/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor` | 6 cores / 12 threads, `performance` |
 | Model layer types and counts | model `config.json` (layer type list, hidden size, head counts and dims) or the KV planner's start log | 48 GDN (`linear_attention`) + 16 `full_attention`, hidden 5120, GDN 48 value heads / 16 key heads of dim 128, attention 4 KV heads of dim 256, vocabulary 248,320 |
 | Drafter | speculative config: method, layers, attention type and window, tokens | DFlash2, 5 sliding-window layers, window 2048, 7 tokens |

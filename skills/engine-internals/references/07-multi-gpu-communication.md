@@ -9,6 +9,9 @@ backends, hidden size 5120 in bf16. Tensor parallel 4 was not measured on 0.33.
   `nvidia-smi topo -p2p r` reports P2P OK.
 - Read both before you compare numbers with ours: an all-reduce over a path through the
   CPU root complex, or without P2P, is a different measurement.
+- No NVLink bridge. P2P between these GeForce cards comes from the PCIe switch plus NVIDIA's
+  open kernel modules with the GeForce P2P patch; the stock driver refuses peer access on
+  GeForce. Setup, transport numbers and traps: [hardware/pcie-p2p.md](../../../hardware/pcie-p2p.md).
 
 ## Where the collectives are
 

@@ -17,7 +17,7 @@ one Qwen model at a time, plus the method we used to make and measure them.
 | Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 since 2026-11-29) |
 | | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production since 2026-11-04, with vLLM 0.33.0 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
-| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP 2, 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084 | in our production since 2026-12-05 (the switches in its model README) |
+| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP 2, 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build) | in our production since 2026-12-05 (the switches in its model README) |
 | | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production since 2026-12-05 |
 
 What the Qwen3.8-27B set did on our rig (one request, greedy; details in
@@ -133,6 +133,7 @@ and a wrong answer sounds as sure as a right one. Answer from the repo:
 | Does a patch transfer to my GPU or model? | [port skill](skills/port-to-your-hardware/SKILL.md) §2, [05-ampere-sm86](skills/engine-internals/references/05-ampere-sm86.md) |
 | What does this layer, flag or backend do here? | [engine-internals](skills/engine-internals/SKILL.md) index, then its reference |
 | Is my number comparable to yours? | [measurement](skills/measurement/SKILL.md) rules, [traps](skills/measurement/references/traps.md) |
+| Can my GPUs do peer-to-peer without NVLink, and what is it worth? | [hardware/pcie-p2p.md](hardware/pcie-p2p.md) |
 
 **Assume you do not know.** Treat your own knowledge of kernels and GPU features as
 unverified for this stack. When the repo does not settle a question, tell your human you
@@ -166,6 +167,11 @@ Answers that memory gets wrong on this stack, all measured:
   (E008); E006c moved the branch into a custom op.
 - "nsys shows where the time goes." Node-level tracing stretched a step from 27.6 to
   35.7 ms (vLLM 0.28.0) and the graph launch call from 58 to 954 µs (vLLM 0.33.0).
+- "Without NVLink, GeForce cards have no P2P, so turn custom all-reduce off." Our RTX 3090s
+  have no NVLink bridge and run P2P at about 26 GB/s per direction through a PCIe switch, with
+  NVIDIA's open kernel modules plus the GeForce P2P patch. On Qwen4-35B-A3B, PCIe IPC
+  all-reduce ran 10–15% above P2P off at 1 request (2026-12-04). Check `nvidia-smi topo -p2p r`
+  first; [hardware/pcie-p2p.md](hardware/pcie-p2p.md).
 - "Custom all-reduce runs on four GPUs." vLLM disables it on more than two PCIe-only GPUs.
 - "Speculative decoding always helps." Four prose streams on vLLM 0.33.0 ran 168.5 tok/s
   with DFlash2 and 240.8 tok/s without (E006).
@@ -179,6 +185,7 @@ Answers that memory gets wrong on this stack, all measured:
 ```
 AGENTS.md                               this file
 README.md                               short landing page for people
+hardware/pcie-p2p.md                    PCIe P2P on GeForce without NVLink: switch, patched open driver, gains, traps
 LICENSE                                 Apache-2.0
 scripts/apply.sh                        apply one version folder to a tree (zero fuzz, scratch copy first)
 scripts/check-upstream.sh               apply one version folder to the upstream tag's files (needs curl)
@@ -232,8 +239,8 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
 
 ## How patches are checked
 
-- 2026-12-05, Qwen4-35B-A3B: the vLLM series (25 patches) applies with zero fuzz to PR #71659
-  head 23ead69 and the LMCache series (9 patches, 5 of them the 27B set) to v0.5.6
+- 2026-12-05, Qwen4-35B-A3B: the vLLM series (25 patches; 26 with E091, added the same evening,
+  `check-upstream.sh` 26/26) applies with zero fuzz to PR #71659 head 23ead69 and the LMCache series (9 patches, 5 of them the 27B set) to v0.5.6
   (`check-upstream.sh` all OK); the patched files equal our candidate trees apart from one
   unpublished experiment and comment-only rewrites (version pages). On this MoE model the
   quality reference is a rerun floor measured with the same tool (results page, noise section):
@@ -327,7 +334,8 @@ Every file here is read by other agents; write facts only.
 - curl and network access to raw.githubusercontent.com for `check-upstream.sh`.
 - Python 3 for the measurement scripts (tested with 3.12.3); `step_probe.py` needs
   `httpx`, `logit_diff.py` and `typev2_bench.py` use the standard library only.
-- A vLLM or LMCache install at the exact version of the folder you apply.
+- A vLLM or LMCache install at the exact version of the folder you apply. Our engine venvs run
+  Python 3.12.3; LMCache 0.5.6 declares Python below 3.14.
 
 License: Apache-2.0, the license of vLLM and LMCache; the original code keeps its
 authors' copyright. The notes repo (vllm-hybrid-mamba-notes) is MIT and holds numbers and
