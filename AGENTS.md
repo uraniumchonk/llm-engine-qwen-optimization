@@ -17,6 +17,8 @@ one Qwen model at a time, plus the method we used to make and measure them.
 | Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 since 2026-11-29) |
 | | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production since 2026-11-04, with vLLM 0.33.0 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
+| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP 2, 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084 | in our production since 2026-12-05 (the switches in its model README) |
+| | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production since 2026-12-05 |
 
 What the Qwen3.8-27B set did on our rig (one request, greedy; details in
 [results](qwen3.8-27b/results/README.md)): decode step 25.11–26.03 ms on unpatched vLLM
@@ -29,6 +31,13 @@ unpatched engine read 27.10–27.47 ms and E003, E005 and E006a/b/c 19.74–19.9
 with E014; prefix hits on a 64-token grid with E031 (agent turns with a fixed system
 prompt and tools, 29.5K tokens: TTFT p50 796 → 230 ms). Whole-stack benchmark tables live in
 [vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
+
+What the Qwen4-35B-A3B set did on the same rig (2026-12-05, aggregate tok/s at 1/2/4/8
+requests, one run per level; details in [results](qwen4-35b-a3b/results/README.md)): 125.1 /
+222.3 / 387.1 / 630.7 on the unpatched PR tree with MTP off, 173.1 / 293.1 / 523.7 / 779.4 with
+the third-party settings for a pair without NVLink, 282.0 / 457.8 / 741.4 / 1,130.3 with our
+vLLM and LMCache sets; decode step at one request 7.49 ms with MTP 2; KV pool 597,328 tokens at a
+262,144-token context limit.
 
 ## Guardrails
 
@@ -88,14 +97,18 @@ Pick one route, load its skill, and follow it.
 Read order for any route:
 
 1. This file.
-2. The model README: [qwen3.8-27b/README.md](qwen3.8-27b/README.md) (scope, rig, flags,
-   patch summary, last check).
+2. The model README: [qwen3.8-27b/README.md](qwen3.8-27b/README.md) or
+   [qwen4-35b-a3b/README.md](qwen4-35b-a3b/README.md) (scope, rig, flags, patch summary, last
+   check).
 3. The version folder's cards: [vllm/v0.33.0](qwen3.8-27b/vllm/v0.33.0/README.md),
    [vllm/v0.28.0](qwen3.8-27b/vllm/v0.28.0/README.md),
-   [lmcache/v0.5.6](qwen3.8-27b/lmcache/v0.5.6/README.md).
+   [lmcache/v0.5.6](qwen3.8-27b/lmcache/v0.5.6/README.md); for the 35B
+   [vllm/pr71659-23ead69](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) and
+   [lmcache/v0.5.6](qwen4-35b-a3b/lmcache/v0.5.6/README.md).
 4. The route's skill, then the references it names.
 5. Before you compare any number with ours: [skills/measurement](skills/measurement/SKILL.md)
-   and [qwen3.8-27b/results](qwen3.8-27b/results/README.md).
+   and the model's results page ([qwen3.8-27b](qwen3.8-27b/results/README.md),
+   [qwen4-35b-a3b](qwen4-35b-a3b/results/README.md)).
 
 ## Answering questions
 
@@ -156,6 +169,10 @@ Answers that memory gets wrong on this stack, all measured:
 - "Custom all-reduce runs on four GPUs." vLLM disables it on more than two PCIe-only GPUs.
 - "Speculative decoding always helps." Four prose streams on vLLM 0.33.0 ran 168.5 tok/s
   with DFlash2 and 240.8 tok/s without (E006).
+- "Greedy decoding on one server repeats bit for bit." On Qwen4-35B-A3B the same request sent
+  alone three times matched in 0 of 560 prompt positions (KL(top-5) mean 6.1e-2); the upstream
+  Marlin MoE alignment orders routes with an atomic counter. E069's test switch makes repeats
+  identical at an 18–23% speed cost.
 
 ## Repo map
 
@@ -167,7 +184,8 @@ scripts/apply.sh                        apply one version folder to a tree (zero
 scripts/check-upstream.sh               apply one version folder to the upstream tag's files (needs curl)
 <model>/README.md                       scope, test rig and flags, patch index, date of the last check
 <model>/<engine>/v<X.Y.Z>/UPSTREAM      repo= and tag= of the upstream release
-<model>/<engine>/v<X.Y.Z>/series        patch file names in apply order (# starts a comment)
+<model>/<engine>/pr<N>-<sha7>/          same layout for an unreleased pull-request head; tag= holds the full commit id
+<model>/<engine>/v<X.Y.Z>/series        patch file names in apply order (# starts a comment); a name may be a relative path into another model's folder of the same engine version
 <model>/<engine>/v<X.Y.Z>/*.patch       git diffs against the untouched upstream files of that tag
 <model>/<engine>/v<X.Y.Z>/README.md     one card per patch
 <model>/<engine>/v<X.Y.Z>/ext/          sources built beside the series, not applied by apply.sh (v0.33.0: ext/meow_wc/ for E053, since 2026-11-28)
@@ -193,6 +211,7 @@ also the `site-packages` directory of the installed PyPI wheel.
 scripts/apply.sh qwen3.8-27b/vllm/v0.33.0 /path/to/site-packages --check   # CLEAN / APPLIED / CONFLICT
 scripts/apply.sh qwen3.8-27b/vllm/v0.33.0 /path/to/site-packages           # apply the whole series
 scripts/check-upstream.sh qwen3.8-27b/vllm/v0.33.0                          # every line must read OK
+scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  # a checkout of PR head 23ead69
 ```
 
 - `apply.sh` needs GNU patch. It tries the whole series on a scratch copy of the touched
@@ -213,6 +232,12 @@ scripts/check-upstream.sh qwen3.8-27b/vllm/v0.33.0                          # ev
 
 ## How patches are checked
 
+- 2026-12-05, Qwen4-35B-A3B: the vLLM series (25 patches) applies with zero fuzz to PR #71659
+  head 23ead69 and the LMCache series (9 patches, 5 of them the 27B set) to v0.5.6
+  (`check-upstream.sh` all OK); the patched files equal our candidate trees apart from one
+  unpublished experiment and comment-only rewrites (version pages). On this MoE model the
+  quality reference is a rerun floor measured with the same tool (results page, noise section):
+  chat KL(top-5) between two server starts was 0.014–0.026, far above the 27B levels below.
 - Every series applies with zero fuzz to its upstream tag (`check-upstream.sh`). The
   model README gives the date of the last check and whether the patched files equal the
   ones our production engine runs. Checked 2026-11-07: vLLM 0.33.0 wheel, 7 files;
@@ -248,7 +273,8 @@ Tools and the eight measurement rules: [skills/measurement](skills/measurement/S
    [qwen3.8-27b/README.md](qwen3.8-27b/README.md)) and a row in the model table of this
    file.
 2. A new engine version gets `<model>/<engine>/v<X.Y.Z>/` with `UPSTREAM`, `series` and
-   the patch files. Make each patch as a `git diff` against the untouched upstream files
+   the patch files. An unreleased pull-request head gets `pr<N>-<sha7>/` with the full commit
+   id as `tag=`. Make each patch as a `git diff` against the untouched upstream files
    of that tag, one patch per change.
 3. Name a patch `<id>-<short-name>.patch`. The id is the experiment number, unique across
    the repo, and stays the same when the patch is ported.

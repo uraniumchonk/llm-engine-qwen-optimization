@@ -2,7 +2,7 @@
 
 Production vLLM + LMCache patches and an **agent-run optimization playbook** for hybrid GDN/Mamba models with speculative decoding.
 
-Built and measured on one rig (Qwen3.8-27B + DFlash2 on 2× RTX 3090), structured around [`AGENTS.md`](AGENTS.md) and modular [`skills/`](skills/) so **your coding agent can profile, port, and validate the same workflow on your own hardware**—no guesswork, no unverified speedups.
+Built and measured on one rig (2× RTX 3090): Qwen3.8-27B + DFlash2, and since 2026-12-05 Qwen4-35B-A3B (MoE) + MTP. Structured around [`AGENTS.md`](AGENTS.md) and modular [`skills/`](skills/) so **your coding agent can profile, port, and validate the same workflow on your own hardware**—no guesswork, no unverified speedups.
 
 ![Decode step time per stage, 25.1 to 15.8 ms](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/step_time_by_stage_20261128.svg)
 
@@ -30,6 +30,20 @@ v2 output is not bitwise identical to v1: top-20 decode logit KL 4.71e-4 over 1,
 ![Decode tok/s per stream, vLLM 0.33.0 without patches vs 0.33.0 with patches](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/typev2_toks_033_nopatch_vs_v2_20261128.svg)
 
 Full benchmark tables, hardware comparisons, and failure modes live in [vllm-hybrid-mamba-notes](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes).
+
+## Measured results (2× RTX 3090, Qwen4-35B-A3B W4A16 + MTP 2, 2026-12-05)
+
+Our production model since 2026-12-05. 25 vLLM patches on PR #71659 (no vLLM release had Qwen4 yet) and 4 LMCache patches on top of the 27B set. Every number is recounted from the raw run files; one run per level unless stated. Full setup in [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md), tables in [`results`](qwen4-35b-a3b/results/README.md).
+
+| Metric | Before | After | What drove it |
+|---|---|---|---|
+| **Aggregate tok/s at 1 / 2 / 4 / 8 requests** | **125.1 / 222.3 / 387.1 / 630.7** (PR tree, MTP off); 173.1 / 293.1 / 523.7 / 779.4 (third-party settings, MTP 1) | **282.0 / 457.8 / 741.4 / 1,130.3** | MTP 2, PCIe IPC all-reduce, PLE rows read from NVMe off the critical path (**E066**, **E072**, **E080**), skinny-M BF16 GEMM (**E067**, **E071**), fused MoE kernels (**E070**, **E074**, **E081**) |
+| **Decode step, 1 request** (decode only, MTP 1 → MTP 2) | **9.66 ms** (PR tree, all switches off, MTP 1) | **7.49 ms** (1.17 accepted draft tokens per step) | Same series; per-stage ladder in the results |
+| **Short agent turn** (+50 / +200 tokens on a 128K cached history, LMCache on) | **121 / 295 ms** | **62–67 / 69–73 ms** | **E083** (lookup gate, in-block turn, tokenizer memo) + prefill CUDA graph list |
+| **Concurrent LMCache restores** (6 agents × 140K tokens, 36 restores) | **2 of 36 failed** | **0 of 36** | **E085** relock below the E033 floor + `kv_load_failure_policy: recompute` |
+| **KV pool** at a 262,144-token context limit | – | **597,328 tokens** (BF16 KV) | start-log reading of the production config |
+
+On this MoE model the same request sent alone three times to one server never gave bit-identical logits (0 of 560 prompt positions); our E069 test switch makes them identical at an 18–23% speed cost. Quality checks therefore use a rerun floor measured the same way (FP8 vs BF16 PLE table: inside the floor).
 
 ## Use it with your coding agent
 
@@ -68,12 +82,15 @@ Even if your GPU, model, or engine version differs completely, most of the value
 | [`qwen3.8-27b/lmcache/v0.5.6/`](qwen3.8-27b/lmcache/v0.5.6/README.md) | 5 LMCache 0.5.6 patches (`E014`, `E030`, `E033`, `E034`, `E062`) + bitwise `kv_probe` test patch |
 | [`qwen3.8-27b/vllm/v0.28.0/`](qwen3.8-27b/vllm/v0.28.0/README.md) | Earlier vLLM 0.28.0 `E003` patch (superseded by 0.33.0) |
 | [`qwen3.8-27b/results/`](qwen3.8-27b/results/README.md) | Every experiment (adopted, dead, blocked, open) + full [`step-anatomy.md`](qwen3.8-27b/results/step-anatomy.md) |
+| [`qwen4-35b-a3b/vllm/pr71659-23ead69/`](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 25 zero-fuzz patches on vLLM PR #71659 head 23ead69 for Qwen4-35B-A3B + per-patch cards |
+| [`qwen4-35b-a3b/lmcache/v0.5.6/`](qwen4-35b-a3b/lmcache/v0.5.6/README.md) | The 27B LMCache set by relative path + `E041`, `E078`, `E084`, `E085` |
+| [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md) | Speed vs baselines, step ladder, typev2 vs the 27B, PLE table FP8 vs BF16, MoE noise floor, agent turns, LMCache failures |
 | [`scripts/`](scripts/) | `apply.sh` (scratch-verified zero-fuzz patcher) and `check-upstream.sh` |
 | [`skills/`](skills/) | Agent skills: `apply-patch-set`, `port-to-your-hardware`, `optimization-method`, `measurement`, `engine-internals` |
 
 ## Scope & support policy
 
-One model on one rig. The patches make no attempt at generality; other GPUs, models, quantizations, and engine versions are untested and unsupported—hand the repo to your coding agent and let it derive what fits your machine via [`skills/port-to-your-hardware`](skills/port-to-your-hardware/SKILL.md).
+One rig, one folder per model. The patches make no attempt at generality; other GPUs, models, quantizations, and engine versions are untested and unsupported—hand the repo to your coding agent and let it derive what fits your machine via [`skills/port-to-your-hardware`](skills/port-to-your-hardware/SKILL.md).
 
 Patches were co-authored with coding agents (Claude, Codex, Grok, Gemini; credited per card) and reviewed, tested, and measured in production by us.
 
