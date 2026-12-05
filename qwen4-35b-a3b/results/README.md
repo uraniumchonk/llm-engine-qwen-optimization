@@ -197,11 +197,15 @@ we did not examine why.
 | E083 | Agent-turn latency | adopted (all four parts) | turn table |
 | E084 | Retained-state eviction B3, last boundary state B4 | adopted | fill test |
 | E085 | Failed LMCache restores | adopted (relock + recompute policy) | 2/36 → 0/36 |
+| E091 | E070 retried nvcc for every layer after a failed build | fixed in the series (2026-12-05); our production build has the `libcudart.so` link and never failed | nvcc runs 41 → 1 on a failing stub; E091 card |
 
 ## Not tested
 
-- One machine, one pair of RTX 3090 on PCIe without NVLink, TP2. No other GPU, no other parallel
-  size, no NVLink.
+- One machine, one pair of RTX 3090 on PCIe without NVLink, TP2, with P2P on through a PCIe switch
+  ([hardware/pcie-p2p.md](../../hardware/pcie-p2p.md)). No other GPU, no other parallel size, no
+  NVLink, no P2P path through a CPU root complex.
+- The PLE NVMe-vs-RAM result on a CPU with fewer than 12 cores, on another SSD, or with little free
+  RAM for the page cache.
 - One checkpoint (W4A16 routed experts, FP8 PLE table; the BF16 table only in the A/B above).
 - A vLLM build from source of this tree; we ran it on the merge base's precompiled library.
 - One run per level in most arms; more than 8 concurrent requests; preemption.

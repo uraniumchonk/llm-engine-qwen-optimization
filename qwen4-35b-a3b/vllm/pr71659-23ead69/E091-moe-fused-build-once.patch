@@ -1,0 +1,165 @@
+From 9d0d5096527d4687daf62283eb35548fda01a321 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:30:00 +0800
+Subject: [PATCH] E091: MoE fused library: build once per process, link a
+ versioned libcudart
+
+E070 retried nvcc for every MoE layer after a failed build (41 layers on each
+TP rank, one after another behind the build lock) and logged only a per-layer
+WARNING. A failed build or load is now kept: one ERROR line with the nvcc
+output, the other layers stay upstream without running nvcc again;
+VLLM_MEOW_MOE_FUSED_STRICT=1 stops start-up instead. When the toolkit has only
+libcudart.so.N (the CUDA 13 nvidia-cuda-runtime pip wheel), the build links it
+through a libcudart.so link in the library cache, so no hand-made link is
+needed.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E091.
+---
+ .../layers/fused_moe/meow_moefuse.py          | 77 +++++++++++++++++--
+ 1 file changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/meow_moefuse.py b/vllm/model_executor/layers/fused_moe/meow_moefuse.py
+index c7826c5..9533e8e 100644
+--- a/vllm/model_executor/layers/fused_moe/meow_moefuse.py
++++ b/vllm/model_executor/layers/fused_moe/meow_moefuse.py
+@@ -98,6 +98,16 @@ VLLM_MEOW_MOE_FUSED_OCC=<a>,<b>     (optional, tests) CTAs per SM: a = the
+     b = mf_k2 (default: runtime occupancy).
+ VLLM_MEOW_MOE_FUSED_CACHE=<dir>     (optional) where the built library goes;
+     default $XDG_CACHE_HOME/vllm/meow_moefuse or ~/.cache/vllm/meow_moefuse.
++VLLM_MEOW_MOE_FUSED_STRICT=1        (optional, E091) a failed build or load of
++    the library stops engine start-up instead of leaving every layer on the
++    upstream path.
++Build (E091): one nvcc run per process at most. A failed build or load is
++    remembered: it logs one ERROR with the nvcc output, and every later layer
++    stays upstream without running nvcc again. When the toolkit's lib folder
++    has only a versioned libcudart.so.N (the CUDA 13 nvidia-cuda-runtime pip
++    wheel, under nvidia/cu13, ships no unversioned libcudart.so), the build
++    links it through a libcudart.so
++    link in <cache>/lib, so the toolkit needs no hand-made link.
+ """
+ 
+ from __future__ import annotations
+@@ -133,6 +143,7 @@ def _int_env(name: str, lo: int, hi: int) -> int:
+ 
+ 
+ FUSED_MAX = _int_env("VLLM_MEOW_MOE_FUSED", 1, 32)
++STRICT = _int_env("VLLM_MEOW_MOE_FUSED_STRICT", 1, 1)
+ 
+ 
+ def _occ_env() -> tuple[int, int]:
+@@ -157,12 +168,14 @@ _NVCC_FLAGS = ["-O3", "-std=c++17", "-arch=sm_86", "-shared", "-Xcompiler",
+ _lock = threading.Lock()
+ _lib: ctypes.CDLL | None = None
+ _lib_path: str = ""
++_lib_error: Exception | None = None  # E091: a failed build or load, kept
+ _info: list[int] = []
+ _info3: list[int] = []
+ _tickets: dict[int, torch.Tensor] = {}
+ _tab_ints = 0
+ _logged_first = False
+ _layers_on = 0
++_layers_off_lib: list[str] = []  # E091: layers left upstream by a failed build
+ 
+ 
+ def _find_nvcc() -> str:
+@@ -195,6 +208,31 @@ def _cache_dir() -> Path:
+     return Path(base) / "vllm" / "meow_moefuse"
+ 
+ 
++def _cudart_link_flags(nvcc: str, cache: Path) -> list[str]:
++    """E091: `-cudart shared` links -lcudart, which needs an unversioned
++    libcudart.so. When the toolkit's lib folder holds only libcudart.so.N,
++    point a link in <cache>/lib at it and return ["-L<cache>/lib"]."""
++    top = Path(nvcc).resolve().parent.parent
++    dirs = [top / "lib", top / "lib64", top / "targets" / "x86_64-linux" / "lib"]
++    dirs = [d for d in dirs if d.is_dir()]
++    if any((d / "libcudart.so").exists() for d in dirs):
++        return []
++    found = sorted(p for d in dirs for p in d.glob("libcudart.so.*")
++                   if re.fullmatch(r"libcudart\.so\.\d+", p.name))
++    if not found:
++        return []  # nothing to point at; nvcc reports the link error
++    libdir = cache / "lib"
++    libdir.mkdir(parents=True, exist_ok=True)
++    link = libdir / "libcudart.so"
++    if not (link.is_symlink() and Path(os.readlink(link)) == found[-1]):
++        tmp = libdir / f".libcudart.so.{os.getpid()}"
++        if tmp.is_symlink() or tmp.exists():
++            tmp.unlink()
++        tmp.symlink_to(found[-1])
++        os.replace(tmp, link)
++    return [f"-L{libdir}"]
++
++
+ def build_library() -> str:
+     """Compile meow_moefuse.cu once per source/flags/nvcc; returns the path.
+     Concurrent workers wait on a file lock; the file appears atomically."""
+@@ -211,10 +249,12 @@ def build_library() -> str:
+         if so.is_file():
+             return str(so)
+         tmp = cache / f".meow_moefuse_{key}.{os.getpid()}.so"
+-        cmd = [nvcc, *_NVCC_FLAGS, "-o", str(tmp), str(_SRC)]
++        cmd = [nvcc, *_NVCC_FLAGS, *_cudart_link_flags(nvcc, cache), "-o", str(tmp),
++               str(_SRC)]
+         res = subprocess.run(cmd, capture_output=True, text=True)
+         if res.returncode != 0:
+-            raise RuntimeError(f"meow E065 MoE fused: nvcc failed:\n{res.stderr[-4000:]}")
++            raise RuntimeError(f"meow E065 MoE fused: nvcc failed ({' '.join(cmd)}):\n"
++                               f"{res.stderr[-4000:]}")
+         os.replace(tmp, so)
+     return str(so)
+ 
+@@ -222,11 +262,21 @@ def build_library() -> str:
+ def load_library() -> ctypes.CDLL:
+     """Build/load the library and load its kernels on the current device
+     (call outside CUDA graph capture)."""
+-    global _lib, _lib_path, _info, _tab_ints
++    global _lib, _lib_path, _info, _tab_ints, _lib_error
+     with _lock:
++        if _lib is None and _lib_error is not None:
++            raise _lib_error
+         if _lib is None:
+-            path = build_library()
+-            lib = ctypes.CDLL(path)
++            try:
++                path = build_library()
++                lib = ctypes.CDLL(path)
++            except Exception as exc:
++                _lib_error = exc
++                logger.error("meow E091 MoE fused: library build or load failed; %s: %s",
++                             "start-up stops (VLLM_MEOW_MOE_FUSED_STRICT=1)" if STRICT else
++                             "every MoE layer stays on the upstream path "
++                             "(VLLM_MEOW_MOE_FUSED_STRICT=1 stops start-up instead)", exc)
++                raise
+             lib.meow_moefuse_launch.restype = ctypes.c_int
+             lib.meow_moefuse_launch.argtypes = [ctypes.c_void_p] * 13 + [
+                 ctypes.c_int, ctypes.c_void_p] + [ctypes.c_int] * 6
+@@ -549,11 +599,22 @@ def prepare_layer(method, layer: torch.nn.Module) -> None:
+         if not why:
+             load_library()
+     except Exception as exc:  # never break loading: upstream runs instead
+-        why = f"error {exc!r}"
++        if exc is _lib_error:
++            if STRICT:
++                raise
++            why = "fused library unavailable, see the meow E091 ERROR line"
++        else:
++            why = f"error {exc!r}"
+     layer._meow_moefuse = not why
+     if why:
+-        logger.warning("meow E065 MoE fused: layer %s stays upstream (%s)",
+-                       getattr(layer, "layer_name", "?"), why)
++        if why.startswith("fused library unavailable") and _layers_off_lib:
++            logger.debug("meow E065 MoE fused: layer %s stays upstream (%s)",
++                         getattr(layer, "layer_name", "?"), why)
++        else:
++            logger.warning("meow E065 MoE fused: layer %s stays upstream (%s)",
++                           getattr(layer, "layer_name", "?"), why)
++        if why.startswith("fused library unavailable"):
++            _layers_off_lib.append(getattr(layer, "layer_name", "?"))
+         return
+     _layers_on += 1
+     if _layers_on == 1:
+-- 
+2.43.0
+

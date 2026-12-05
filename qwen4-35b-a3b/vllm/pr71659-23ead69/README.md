@@ -38,6 +38,7 @@ our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcach
 | E081 | `VLLM_MEOW_MOE_FUSED_V3=1` (with E070) | yes | `meow_moefuse.cu`, `meow_moefuse.py`, `moe_runner.py` |
 | E083 | `VLLM_MEOW_TURN=` any of `tokmemo,inblock,lmcgate,steplog` | yes (all four) | new `meow_turn.py`, new `meow_lmcgate.py`, `tokenizers/hf.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`, `v1/kv_cache_interface.py`, `distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py`, `model_runner.py` |
 | E084 | `VLLM_MEOW_KV_EVICT_STORED=1` (B3, with LMCache's `LMCACHE_MEOW_EVICT_STORED=1`), `VLLM_MEOW_KV_B4=1` (B4) | yes (both) | new `meow_b4.py`, 15 files under `v1/core/`, `v1/attention/backends/`, `v1/worker/gpu/`, `model_executor/layers/mamba/`, `third_party/flash_linear_attention/ops/`, `models/qwen4_exp/*/ple_layer.py` |
+| E091 | with E070; `VLLM_MEOW_MOE_FUSED_STRICT=1` (optional) | no (our production build has the `libcudart.so` link E091 makes unnecessary) | `fused_moe/meow_moefuse.py` |
 
 With every switch unset, each patch except E065a and E065b runs the upstream code path. E065a
 changes one call so that it works with the merge base's library; E065b only adds the `dflash`
@@ -50,8 +51,11 @@ later are new for this model. Results per experiment, dead ends included:
 
 Native code: E066's `ple_meow_reader.c` is compiled with the system C compiler (`CC`, else `cc`
 or `gcc`) on first use into the vLLM cache directory. E070's `meow_moefuse.cu` is compiled with
-`nvcc -arch=sm_86` on first use (CUDA_HOME or the `nvidia/cu13` wheel's nvcc) into
+`nvcc -arch=sm_86` on first use (the `nvidia/cu13` wheel's nvcc first, then CUDA_HOME, then PATH) into
 `VLLM_MEOW_MOE_FUSED_CACHE`. Other GPUs need that architecture flag changed and the kernels re-tuned.
+Since E091 a failed build runs once per process and logs one ERROR line (before E091 every MoE
+layer re-ran nvcc, 41 layers per TP rank); a toolkit without an unversioned `libcudart.so` links
+through a link in that cache folder.
 
 ## How the series was made and checked (2026-12-05)
 
@@ -71,6 +75,11 @@ or `gcc`) on first use into the vLLM cache directory. E070's `meow_moefuse.cu` i
 - `check-upstream.sh qwen4-35b-a3b/vllm/pr71659-23ead69` on 2026-12-05: 25 of 25 OK (18 files
   are created by the series).
 - Not checked: a build from source. We ran the tree on the merge base's precompiled wheel only.
+- 2026-12-05 evening: E091 added at the end of `series` (made on a clean 23ead69 with the 25
+  patches applied; one file). `check-upstream.sh` 26 of 26 OK. Our candidate tree carries the
+  same change; `meow_moefuse.py` there differs from the series result in comment lines only.
+  On the files of the merged PR commit `937ab38`, 24 of 26 apply with zero fuzz; E083 and E084
+  conflict (apply check, not run).
 
 ## Cards
 
@@ -279,6 +288,9 @@ or `gcc`) on first use into the vLLM cache directory. E070's `meow_moefuse.cu` i
 - Signs it is off or broken: no "MoE fused on (VLLM_MEOW_MOE_FUSED=…)" line, or a "stays upstream"
   line; "MoE fused dispatch: 41 of 41 marked layers dispatched" expected.
 - Measured: see E071/E072 (adopted together in one A/B) and the results.
+- Correction, 2026-12-05: after a failed nvcc build this patch alone runs nvcc again for every
+  MoE layer and logs only a per-layer WARNING (a reader's link failure took about 48 minutes
+  before the engine started on the upstream MoE). E091 fixes it.
 - Written by: Claude.
 
 ### E071 Hyper-connection ops fused into the dense GEMM epilogues
@@ -389,3 +401,28 @@ or `gcc`) on first use into the vLLM cache directory. E070's `meow_moefuse.cu` i
   resident, control 3 / 2 → B3 4 / 3 (no failures). In the merged set the same test read 3 / 2.
   B4's restore length was not re-measured after its fix.
 - Written by: Claude; outside review by DeepSeek V4.1 Flash and GLM 5.3 before merge.
+
+### E091 Fused-MoE library: one build attempt per process, a versioned libcudart link
+- Switch: active with E070 (`VLLM_MEOW_MOE_FUSED`); `VLLM_MEOW_MOE_FUSED_STRICT=1` (optional) stops
+  engine start-up when the library cannot be built or loaded.
+- Files: `fused_moe/meow_moefuse.py`.
+- Problem: a reader's build failed at the link step (`cannot find -lcudart`: NVIDIA's CUDA 13
+  runtime pip wheel, `nvidia-cuda-runtime` under `nvidia/cu13`, ships only `libcudart.so.13`). E070 kept no record of the failure, so each MoE layer ran
+  nvcc again, behind the build lock, and logged one WARNING per layer; the engine then served on
+  the upstream MoE. Our venv had a hand-made `libcudart.so` link (2026-12-04), so our runs never
+  hit it.
+- Change: a failed build or load is kept for the process: one ERROR line with the nvcc command and
+  its output, the other layers stay upstream with one WARNING and DEBUG lines after it. When the
+  toolkit's `lib`, `lib64` or `targets/x86_64-linux/lib` folder holds `libcudart.so.N` and no
+  `libcudart.so`, the build adds `-L<cache>/lib` with a `libcudart.so` link to that file. The
+  kernel source and the nvcc flags are unchanged, and so is the cache key.
+- Signs it is off or broken: "meow E091 MoE fused: library build or load failed" (ERROR) when the
+  build fails; otherwise E070's lines.
+- Checked (2026-12-05, CPU and one RTX 3090; the kernels were not re-timed):
+  - failing nvcc stub, 41 layers: E070 ran nvcc 41 times with 41 WARNING lines; with E091 nvcc ran
+    once, with 1 ERROR, 1 WARNING and 40 DEBUG lines; with the strict switch the first layer
+    raised.
+  - a copy of the pip toolkit without `libcudart.so`: E070's build failed at the link step after
+    44.8 s; with E091 it built in 44.5–46.7 s, `readelf` lists `libcudart.so.13` as NEEDED, and
+    the library loaded and ran its init on an RTX 3090 (82 SMs).
+- Written by: Claude.
