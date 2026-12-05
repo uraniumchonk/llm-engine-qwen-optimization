@@ -1,0 +1,745 @@
+From faffc1c0b380abbb770e118d4a3e3d1e681fb28e Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E072: PLE RAM row cache and read/copy overlap with layer 0
+ (VLLM_MEOW_PLE_CACHE_MIB, VLLM_MEOW_PLE_OVERLAP)
+
+With VLLM_MEOW_PLE_ASYNC=1: VLLM_MEOW_PLE_OVERLAP=1 reads and copies the rows on a side stream
+while layer 0 runs; VLLM_MEOW_PLE_CACHE_MIB adds an optional RAM row cache (not adopted).
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E072.
+---
+ .../qwen4_exp/nvidia/host_staged_embedding.py |   4 +
+ .../qwen4_exp/nvidia/ngram_embedding.py       |   2 +
+ vllm/models/qwen4_exp/nvidia/ple_meow.py      | 166 ++++++++++-
+ .../models/qwen4_exp/nvidia/ple_meow_reader.c | 259 ++++++++++++++++--
+ 4 files changed, 388 insertions(+), 43 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py b/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py
+index 750f048..d808349 100644
+--- a/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py
+@@ -14,6 +14,7 @@ import torch
+ from vllm.platforms import current_platform
+ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+ 
++from . import ple_meow as _ple_meow  # E065 ple2: VLLM_MEOW_PLE_* (unset = upstream)
+ from ..common.ngram_embedding import (
+     Qwen4ExpPLEEmbedding,
+     Qwen4ExpPLEEmbeddingMethod,
+@@ -70,6 +71,9 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
+                 torch.zeros(shape, dtype=dtype, device=device),
+                 host,
+             )
++        # E065 ple2 (VLLM_MEOW_PLE_OVERLAP=1): stream-ordered counters the PLE
++        # layer waits on; None (no change) when the switch is unset.
++        self._meow_ple_sync = _ple_meow.new_sync_counters(device)
+         if self._nvfp4:
+             self._output = torch.zeros(
+                 (*rows, embedding_dim), dtype=params_dtype, device=device
+diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+index 496b8d3..b3488c9 100644
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -641,6 +641,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+             # Prefetch contains full tokens even when hidden states are sharded.
+             embeddings = embedding.finalize_prefetch(total_tokens=input_ids.shape[0])
+         elif isinstance(embedding, Qwen4ExpPLEHostStagedEmbedding):
++            if _ple_meow.OVERLAP:  # E065 ple2: wait for the side-stream rows
++                _ple_meow.wait_rows(embedding)
+             embeddings = embedding.staged_rows(input_ids.shape[0])
+         else:
+             ngram_ids = self.compute_ngram_ids(
+diff --git a/vllm/models/qwen4_exp/nvidia/ple_meow.py b/vllm/models/qwen4_exp/nvidia/ple_meow.py
+index b463013..a6221d0 100644
+--- a/vllm/models/qwen4_exp/nvidia/ple_meow.py
++++ b/vllm/models/qwen4_exp/nvidia/ple_meow.py
+@@ -27,6 +27,24 @@ VLLM_MEOW_PLE_FADVISE=0|1|2  Read policy. 0: blocking pread per row. 1: queue
+ VLLM_MEOW_PLE_MMAP=1       Copy rows from a read-only MADV_RANDOM mapping of the
+                            shard files instead of pread (no syscall per row; an
+                            I/O error becomes SIGBUS). Default 0.
++VLLM_MEOW_PLE_CACHE_MIB=M  (E065 ple2) Keep rows already read in a RAM row
++                           cache of about M MiB per process (each TP rank has
++                           its own; rows + index; prefaulted, mlocked when the
++                           memlock limit allows). A hit is a memcpy inside the
++                           reader, no syscall; a miss reads the file as before
++                           and replaces the oldest row of its set. Implies the
++                           native reader. Unset or 0 = no cache.
++VLLM_MEOW_PLE_CACHE_WAYS=W Rows per cache set (default 8, 1-64).
++VLLM_MEOW_PLE_OVERLAP=1    (E065 ple2; with ASYNC=1) The ids D2H stays on the
++                           compute stream; the host function and the rows H2D
++                           run on a side stream, which then bumps a device
++                           counter. The compute stream bumps an "expected"
++                           counter and goes on (embedding, layer 0); just before
++                           the PLE layer reads the staged rows, a one-thread
++                           kernel spins until counter >= expected. Both are
++                           device ops at fixed addresses (allocated at model
++                           init), so the wait is inside the CUDA graphs. Unset =
++                           the round-1 async order (rows H2D before the forward).
+ VLLM_MEOW_PLE_STATS=N      Log a stats line every N staged steps (any mode,
+                            upstream included): GPU stall from the ids copy to
+                            the end of the rows copy, host read time, sync wait.
+@@ -67,7 +85,12 @@ def _env_int(name: str, default: int) -> int:
+ 
+ 
+ ASYNC = os.environ.get("VLLM_MEOW_PLE_ASYNC", "0") == "1"
+-NATIVE = ASYNC or os.environ.get("VLLM_MEOW_PLE_NATIVE", "0") == "1"
++CACHE_MIB = _env_int("VLLM_MEOW_PLE_CACHE_MIB", 0)
++CACHE_WAYS = _env_int("VLLM_MEOW_PLE_CACHE_WAYS", 8)
++CACHE_BYTES = 0  # tests only: overrides CACHE_MIB << 20 when > 0
++NATIVE = (
++    ASYNC or CACHE_MIB > 0 or os.environ.get("VLLM_MEOW_PLE_NATIVE", "0") == "1"
++)
+ THREADS = _env_int("VLLM_MEOW_PLE_THREADS", 4)
+ PAR_MIN = _env_int("VLLM_MEOW_PLE_PAR_MIN", 128)
+ CHUNK = _env_int("VLLM_MEOW_PLE_CHUNK", 32)
+@@ -75,14 +98,17 @@ FADVISE = _env_int("VLLM_MEOW_PLE_FADVISE", 2)
+ MMAP = _env_int("VLLM_MEOW_PLE_MMAP", 0)
+ STATS_EVERY = _env_int("VLLM_MEOW_PLE_STATS", 0)
+ LOG_IDS = os.environ.get("VLLM_MEOW_PLE_LOG_IDS", "")
+-MODE = "async" if ASYNC else "native" if NATIVE else "upstream"
++OVERLAP = ASYNC and os.environ.get("VLLM_MEOW_PLE_OVERLAP", "0") == "1"
++MODE = (
++    "async_overlap" if OVERLAP else "async" if ASYNC else "native" if NATIVE else "upstream"
++)
+ # Any VLLM_MEOW_PLE_* switch routes staging here; none = upstream code path.
+ ACTIVE = NATIVE or STATS_EVERY > 0 or bool(LOG_IDS)
+ 
+ _LOG_MAGIC = 0x49454C50
+ _ERR_RANGE, _ERR_SHORT, _ERR_SHARD = 1, 2, 3
+ _HIST = 24
+-_NSTAT = 5 + _HIST
++_NSTAT = 6 + _HIST  # calls, rows, ns_sum, ns_max, miss_rows, hist, cache_hit_rows
+ _UNSET = object()
+ 
+ 
+@@ -149,6 +175,12 @@ def load_reader_library() -> ctypes.CDLL:
+     lib.ple_error.restype = ctypes.c_int
+     lib.ple_take_stats.argtypes = [ctypes.c_int, ctypes.POINTER(i64)]
+     lib.ple_take_stats.restype = ctypes.c_int
++    lib.ple_cache_new.argtypes = [ctypes.c_int, i64, i64]
++    lib.ple_cache_new.restype = ctypes.c_int
++    lib.ple_cache_info.argtypes = [ctypes.c_int, ctypes.POINTER(i64)]
++    lib.ple_cache_info.restype = ctypes.c_int
++    lib.ple_cache_free.argtypes = [ctypes.c_int]
++    lib.ple_cache_free.restype = ctypes.c_int
+     _hostfn_ptr = ctypes.cast(lib.ple_hostfn, vp).value
+     _lib = lib
+     return lib
+@@ -230,6 +262,11 @@ class NativeReader:
+             )
+             if ci < 0:
+                 raise OSError(-ci, f"PLE native reader setup failed for {name}")
++            if CACHE_MIB > 0:
++                nbytes = CACHE_BYTES if CACHE_BYTES > 0 else CACHE_MIB << 20
++                rc = lib.ple_cache_new(ci, nbytes, CACHE_WAYS)
++                if rc < 0:
++                    raise OSError(-rc, f"PLE row cache setup failed for {name}")
+             self.contexts.append(ci)
+ 
+     def _path(self) -> str:
+@@ -259,8 +296,24 @@ class NativeReader:
+             if rc != 0:
+                 raise RuntimeError(f"cuLaunchHostFunc failed with CUresult {rc}")
+ 
++    def cache_info(self) -> list[int]:
++        """Summed over planes: [rows held, rows_bytes, index_bytes, all locked]."""
++        info = (ctypes.c_int64 * 5)()
++        rows = rows_bytes = index_bytes = 0
++        locked = 1
++        for ci in self.contexts:
++            if self.lib.ple_cache_info(ci, info) == 1:
++                rows += info[0] * info[1]
++                rows_bytes += info[2]
++                index_bytes += info[3]
++                locked &= int(info[4])
++            else:
++                locked = 0
++        return [rows, rows_bytes, index_bytes, locked]
++
+     def take_stats(self) -> np.ndarray:
+-        """[calls, rows, ns_sum, ns_max, miss_rows, hist...], counters restart."""
++        """[calls, rows, ns_sum, ns_max, miss_rows, hist..., cache_hit_rows],
++        counters restart."""
+         total = np.zeros(_NSTAT, dtype=np.int64)
+         buf = (ctypes.c_int64 * _NSTAT)()
+         for ci in self.contexts:
+@@ -325,14 +378,17 @@ class _Stats:
+                 _merge_stats(native, reader.take_stats())
+         gpu = np.asarray(self.gpu_us) if self.gpu_us else np.zeros(1)
+         miss = float("nan")
++        cache_hit = float("nan")
+         if native[0]:
+             # Native reads: the C reader's own clock, one call per plane.
+             read_mean = native[2] / native[0] / 1000.0
+             read_max = native[3] / 1000.0
+-            cum = np.cumsum(native[5:])
++            cum = np.cumsum(native[5 : 5 + _HIST])
+             read_p99 = 2.0 ** int(np.searchsorted(cum, 0.99 * cum[-1]))
+             if FADVISE == 2 and native[1]:
+                 miss = native[4] / native[1]
++            if CACHE_MIB > 0 and native[1]:
++                cache_hit = native[5 + _HIST] / native[1]
+         else:
+             read_mean = self.host_s / self.steps * 1e6
+             read_max = self.host_max_s * 1e6
+@@ -342,7 +398,7 @@ class _Stats:
+             "gpu_stage_us_p50=%.1f gpu_stage_us_p90=%.1f gpu_stage_us_p99=%.1f "
+             "gpu_stage_us_max=%.1f gpu_stage_us_mean=%.1f host_read_us_mean=%.1f "
+             "host_read_us_p99_le=%.0f host_read_us_max=%.1f page_miss=%.4f "
+-            "sync_wait_us_mean=%.1f",
++            "sync_wait_us_mean=%.1f cache_hit=%.4f",
+             MODE,
+             self.steps,
+             self.rows / self.steps,
+@@ -357,6 +413,7 @@ class _Stats:
+             read_max,
+             miss,
+             self.sync_s / self.steps * 1e6,
++            cache_hit,
+         )
+         self._reset()
+ 
+@@ -377,15 +434,20 @@ def _py_log_ids(module_index: int, host_ids: torch.Tensor) -> None:
+     os.write(fd, head.tobytes() + host_ids.numpy().astype(np.int64).tobytes())
+ 
+ 
+-def _announce(readers, use_async: bool) -> None:
++def _announce(readers, use_async: bool, modules=()) -> None:
+     global _announced
+     if _announced:
+         return
+     _announced = True
+     native = [r for r in readers if r is not None]
++    cache = [0, 0, 0, 0]
++    for r in native:
++        cache = [x + y for x, y in zip(cache, r.cache_info())]
+     logger.info(
+         "PLE[meow] E065 staging mode=%s (async_active=%s) native_modules=%d/%d "
+-        "threads=%d par_min=%d fadvise=%d mmap=%d stats_every=%d log_ids=%s lib=%s",
++        "threads=%d par_min=%d fadvise=%d mmap=%d stats_every=%d log_ids=%s "
++        "cache_mib=%d cache_ways=%d cache_rows=%d cache_ram_mib=%.1f "
++        "cache_mlocked=%s overlap_active=%s lib=%s",
+         MODE,
+         use_async,
+         len(native),
+@@ -396,10 +458,65 @@ def _announce(readers, use_async: bool) -> None:
+         MMAP,
+         STATS_EVERY,
+         LOG_IDS or "-",
++        CACHE_MIB,
++        CACHE_WAYS,
++        cache[0],
++        (cache[1] + cache[2]) / 2**20,
++        bool(cache[3]) if CACHE_MIB > 0 and native else False,
++        OVERLAP
++        and use_async
++        and all(getattr(e, "_meow_ple_sync", None) is not None for _, e in modules),
+         str(build_reader_library()) if native else "-",
+     )
+ 
+ 
++def new_sync_counters(device) -> torch.Tensor | None:
++    """OVERLAP: [rows_ready, expected] int64 device counters, made at model init
++    (before any CUDA graph capture, so the graphs hold a fixed address)."""
++    if not OVERLAP or torch.device(device).type != "cuda":
++        return None
++    return torch.zeros(2, dtype=torch.int64, device=device)
++
++
++_wait_kernel_fn = None
++
++
++def _wait_kernel():
++    global _wait_kernel_fn
++    if _wait_kernel_fn is None:
++        from vllm.triton_utils import tl, triton
++
++        @triton.jit
++        def _ple_meow_wait_rows(sync_ptr):
++            expected = tl.load(sync_ptr + 1, volatile=True)
++            ready = tl.load(sync_ptr, volatile=True)
++            while ready < expected:
++                ready = tl.load(sync_ptr, volatile=True)
++
++        _wait_kernel_fn = _ple_meow_wait_rows
++    return _wait_kernel_fn
++
++
++def wait_rows(embedding) -> None:
++    """OVERLAP: make the current stream wait until this step's rows are staged.
++
++    Called right before the staged rows are read (inside the forward, so also
++    inside CUDA graphs). Without overlap state it does nothing.
++    """
++    sync = getattr(embedding, "_meow_ple_sync", None)
++    if sync is None:
++        return
++    _wait_kernel()[(1,)](sync, num_warps=1)
++
++
++def _side_stream(embedding, device) -> torch.cuda.Stream:
++    stream = getattr(embedding, "_meow_ple_stream", None)
++    if stream is None:
++        stream = torch.cuda.Stream(device=device)
++        embedding._meow_ple_stream = stream
++    return stream
++
++
+ def stage_host_rows(modules, input_ids, query_start_loc, ngram_context) -> None:
+     """Switched replacement of ngram_embedding.stage_host_rows."""
+     num_tokens = input_ids.shape[0]
+@@ -419,15 +536,35 @@ def stage_host_rows(modules, input_ids, query_start_loc, ngram_context) -> None:
+         and all(r is not None and r.pinned for r in readers)
+         and not torch.cuda.is_current_stream_capturing()
+     )
+-    _announce(readers, use_async)
++    _announce(readers, use_async, modules)
+ 
++    end = None
+     if use_async:
+-        stream = torch.cuda.current_stream(input_ids.device).cuda_stream
++        main = torch.cuda.current_stream(input_ids.device)
++        stream = main.cuda_stream
+         for (_, embedding), reader in zip(modules, readers):
+             reader.check()  # errors from earlier steps' host functions
+-            reader.enqueue(stream, num_tokens * embedding._host_ids.shape[1])
+-            for staging, host in embedding._planes.values():
+-                embedding._copy(staging[:num_tokens], host[:num_tokens])
++            sync = getattr(embedding, "_meow_ple_sync", None) if OVERLAP else None
++            if sync is None:
++                reader.enqueue(stream, num_tokens * embedding._host_ids.shape[1])
++                for staging, host in embedding._planes.values():
++                    embedding._copy(staging[:num_tokens], host[:num_tokens])
++                continue
++            # The side stream starts after everything queued on the compute
++            # stream so far: this step's ids D2H and the previous forward,
++            # whose PLE layer is the last reader of the staging buffer.
++            side = _side_stream(embedding, input_ids.device)
++            side.wait_stream(main)
++            reader.enqueue(side.cuda_stream, num_tokens * embedding._host_ids.shape[1])
++            with torch.cuda.stream(side):
++                for staging, host in embedding._planes.values():
++                    embedding._copy(staging[:num_tokens], host[:num_tokens])
++                sync[0:1].add_(1)  # rows ready
++                if start is not None:
++                    end = stats.event()
++            # Only after the side work is queued: a bump without its ready
++            # bump would make the PLE layer wait forever.
++            sync[1:2].add_(1)
+     else:
+         if on_gpu:
+             t0 = time.perf_counter()
+@@ -451,5 +588,6 @@ def stage_host_rows(modules, input_ids, query_start_loc, ngram_context) -> None:
+             stats.host_max_s = max(stats.host_max_s, elapsed)
+ 
+     if stats is not None:
+-        end = stats.event() if on_gpu else None
++        if end is None:
++            end = stats.event() if on_gpu else None
+         stats.end_step(start, end, rows, readers)
+diff --git a/vllm/models/qwen4_exp/nvidia/ple_meow_reader.c b/vllm/models/qwen4_exp/nvidia/ple_meow_reader.c
+index a42722a..3adf546 100644
+--- a/vllm/models/qwen4_exp/nvidia/ple_meow_reader.c
++++ b/vllm/models/qwen4_exp/nvidia/ple_meow_reader.c
+@@ -34,6 +34,26 @@
+ 
+ enum { PLE_OK = 0, PLE_ERR_RANGE = 1, PLE_ERR_SHORT = 2, PLE_ERR_SHARD = 3 };
+ 
++/*
++ * E065 ple2: resident row cache (VLLM_MEOW_PLE_CACHE_MIB). Rows already read
++ * are kept in this process's RAM, set-associative: a row id maps to one set
++ * of `ways` slots (multiplicative hash), a missed row replaces the set's
++ * oldest slot (FIFO). A hit is a memcpy, no syscall. Concurrency: the reader
++ * threads of one step and the next step's callback may touch a set at once;
++ * each set has a sequence counter (seqlock): a writer makes it odd with a CAS
++ * (another writer then skips its insert), writes, makes it even; a reader
++ * that sees it odd or changed treats the row as a miss and reads the disk.
++ */
++typedef struct {
++  int64_t nsets, ways, row_bytes;
++  int32_t *tags;            /* nsets * ways row ids, -1 = empty */
++  _Atomic uint32_t *seq;    /* per set */
++  uint8_t *next;            /* per set: FIFO slot to replace */
++  uint8_t *rows;            /* nsets * ways * row_bytes */
++  size_t rows_bytes, index_bytes;
++  int32_t locked;
++} ple_cache;
++
+ typedef struct {
+   int32_t nshards;
+   int64_t shard_size, vocab, row_bytes, heads;
+@@ -48,8 +68,67 @@ typedef struct {
+   _Atomic int64_t hist[PLE_HIST];
+   _Atomic int32_t error;
+   _Atomic int64_t error_detail;
++  ple_cache *cache;              /* NULL = no cache (round-1 behaviour) */
++  int64_t *miss_list, miss_cap;  /* rows the cache did not hold (ple_run) */
++  _Atomic int64_t cache_hit_rows;
+ } ple_ctx;
+ 
++static inline uint64_t cache_set(const ple_cache *k, int64_t id) {
++  return (((uint64_t)id * 0x9E3779B97F4A7C15ULL) >> 32) % (uint64_t)k->nsets;
++}
++
++/* Copy row i from the cache when it is there; 1 if copied. */
++static inline int try_cache(ple_ctx *c, ple_cache *k, int64_t i, int64_t *hits) {
++  if (!k) return 0;
++  int64_t id = c->ids[i];
++  if (id < 0 || id >= c->vocab) return 0; /* range errors take the disk path */
++  uint64_t st = cache_set(k, id);
++  _Atomic uint32_t *sq = &k->seq[st];
++  uint32_t s1 = atomic_load_explicit(sq, memory_order_acquire);
++  if (s1 & 1) return 0;
++  const int32_t *tg = k->tags + st * k->ways;
++  int64_t w = -1;
++  for (int64_t j = 0; j < k->ways; j++) {
++    if (__atomic_load_n(&tg[j], __ATOMIC_RELAXED) == (int32_t)id) {
++      w = j;
++      break;
++    }
++  }
++  if (w < 0) return 0;
++  memcpy(c->out + i * c->row_bytes, k->rows + (st * k->ways + w) * k->row_bytes,
++         (size_t)c->row_bytes);
++  atomic_thread_fence(memory_order_acquire);
++  if (atomic_load_explicit(sq, memory_order_relaxed) != s1) return 0; /* torn */
++  (*hits)++;
++  return 1;
++}
++
++/* Keep row i (just read from the file into c->out) in the cache. */
++static inline void cache_put(ple_ctx *c, ple_cache *k, int64_t i) {
++  if (!k) return;
++  int64_t id = c->ids[i];
++  uint64_t st = cache_set(k, id);
++  _Atomic uint32_t *sq = &k->seq[st];
++  uint32_t s0 = atomic_load_explicit(sq, memory_order_relaxed);
++  if ((s0 & 1) || !atomic_compare_exchange_strong_explicit(
++                      sq, &s0, s0 + 1, memory_order_acq_rel, memory_order_relaxed))
++    return; /* another thread is writing this set: skip */
++  atomic_thread_fence(memory_order_seq_cst);
++  int32_t *tg = k->tags + st * k->ways;
++  int64_t j;
++  for (j = 0; j < k->ways; j++)
++    if (tg[j] == (int32_t)id) break; /* another thread just added it */
++  if (j == k->ways) {
++    int64_t w = k->next[st];
++    k->next[st] = (uint8_t)((w + 1) % k->ways);
++    __atomic_store_n(&tg[w], -1, __ATOMIC_RELAXED);
++    memcpy(k->rows + (st * k->ways + w) * k->row_bytes, c->out + i * c->row_bytes,
++           (size_t)c->row_bytes);
++    __atomic_store_n(&tg[w], (int32_t)id, __ATOMIC_RELAXED);
++  }
++  atomic_store_explicit(sq, s0 + 2, memory_order_release);
++}
++
+ static ple_ctx *g_ctx[PLE_MAX_CTX];
+ static int g_nctx = 0;
+ static pthread_mutex_t g_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -65,10 +144,11 @@ static struct {
+   int pending;
+   ple_ctx *ctx;
+   int64_t n;
++  const int64_t *list; /* rows to read (NULL = 0..n-1) */
+   _Atomic int64_t next;
+ } P = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+        PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 256, 32, 0, 0,
+-       NULL, 0, 0};
++       NULL, 0, NULL, 0};
+ 
+ static int64_t now_ns(void) {
+   struct timespec ts;
+@@ -103,7 +183,7 @@ static int row_source(ple_ctx *c, int64_t i, int *fd, int64_t *off,
+ }
+ 
+ /* Blocking read of row bytes [got, rb) at off. */
+-static void read_rest(ple_ctx *c, int fd, uint8_t *dst, int64_t off, int64_t got) {
++static int read_rest(ple_ctx *c, int fd, uint8_t *dst, int64_t off, int64_t got) {
+   const int64_t rb = c->row_bytes;
+   while (got < rb) {
+     ssize_t r = pread(fd, dst + got, rb - got, off + got);
+@@ -117,7 +197,9 @@ static void read_rest(ple_ctx *c, int fd, uint8_t *dst, int64_t off, int64_t got
+   if (got < rb) {
+     memset(dst + got, 0, rb - got);
+     set_error(c, PLE_ERR_SHORT, off);
++    return 0;
+   }
++  return 1;
+ }
+ 
+ /*
+@@ -126,18 +208,28 @@ static void read_rest(ple_ctx *c, int fd, uint8_t *dst, int64_t off, int64_t got
+  * preadv2(RWF_NOWAIT), which returns at once when the page is cached, then
+  * WILLNEED for the misses only and blocking reads of their remaining bytes.
+  */
+-static void ple_rows(ple_ctx *c, int64_t a, int64_t b) {
++/*
++ * Rows list[a..b) (rows a..b when list is NULL). look: a cache to copy rows
++ * from first (NULL = do not look); put: a cache to keep rows read from the
++ * file in (NULL = do not keep).
++ */
++static void ple_rows(ple_ctx *c, int64_t a, int64_t b, const int64_t *list,
++                     ple_cache *look, ple_cache *put, int64_t *hits) {
+   const int64_t rb = c->row_bytes;
+   int fd;
+   int64_t off;
+   const uint8_t *mapped;
+   if (c->use_mmap) {
+-    for (int64_t i = a; i < b; i++) {
++    for (int64_t j = a; j < b; j++) {
++      int64_t i = list ? list[j] : j;
++      if (try_cache(c, look, i, hits)) continue;
+       uint8_t *dst = c->out + i * rb;
+-      if (row_source(c, i, &fd, &off, &mapped) != PLE_OK)
++      if (row_source(c, i, &fd, &off, &mapped) != PLE_OK) {
+         memset(dst, 0, rb);
+-      else
++      } else {
+         memcpy(dst, mapped, rb);
++        cache_put(c, put, i);
++      }
+     }
+     return;
+   }
+@@ -150,17 +242,21 @@ static void ple_rows(ple_ctx *c, int64_t a, int64_t b) {
+       if (miss && miss != stack_miss) free(miss);
+       if (gots && gots != stack_got) free(gots);
+       /* Out of memory for the miss list: plain blocking reads. */
+-      for (int64_t i = a; i < b; i++) {
++      for (int64_t j = a; j < b; j++) {
++        int64_t i = list ? list[j] : j;
++        if (try_cache(c, look, i, hits)) continue;
+         uint8_t *dst = c->out + i * rb;
+         if (row_source(c, i, &fd, &off, NULL) != PLE_OK)
+           memset(dst, 0, rb);
+-        else
+-          read_rest(c, fd, dst, off, 0);
++        else if (read_rest(c, fd, dst, off, 0))
++          cache_put(c, put, i);
+       }
+       return;
+     }
+     int64_t nmiss = 0;
+-    for (int64_t i = a; i < b; i++) {
++    for (int64_t j = a; j < b; j++) {
++      int64_t i = list ? list[j] : j;
++      if (try_cache(c, look, i, hits)) continue;
+       uint8_t *dst = c->out + i * rb;
+       if (row_source(c, i, &fd, &off, NULL) != PLE_OK) {
+         memset(dst, 0, rb);
+@@ -168,17 +264,21 @@ static void ple_rows(ple_ctx *c, int64_t a, int64_t b) {
+       }
+       struct iovec v = {dst, (size_t)rb};
+       ssize_t r = preadv2(fd, &v, 1, off, RWF_NOWAIT);
+-      if (r == rb) continue;
++      if (r == rb) {
++        cache_put(c, put, i);
++        continue;
++      }
+       gots[nmiss] = (int32_t)(r > 0 ? r : 0);
+       miss[nmiss++] = i;
+     }
+-    for (int64_t k = 0; k < nmiss; k++) {
+-      row_source(c, miss[k], &fd, &off, NULL);
+-      posix_fadvise(fd, off + gots[k], rb - gots[k], POSIX_FADV_WILLNEED);
++    for (int64_t q = 0; q < nmiss; q++) {
++      row_source(c, miss[q], &fd, &off, NULL);
++      posix_fadvise(fd, off + gots[q], rb - gots[q], POSIX_FADV_WILLNEED);
+     }
+-    for (int64_t k = 0; k < nmiss; k++) {
+-      row_source(c, miss[k], &fd, &off, NULL);
+-      read_rest(c, fd, c->out + miss[k] * rb, off, gots[k]);
++    for (int64_t q = 0; q < nmiss; q++) {
++      row_source(c, miss[q], &fd, &off, NULL);
++      if (read_rest(c, fd, c->out + miss[q] * rb, off, gots[q]))
++        cache_put(c, put, miss[q]);
+     }
+     atomic_fetch_add(&c->miss_rows, nmiss);
+     if (miss != stack_miss) free(miss);
+@@ -187,7 +287,8 @@ static void ple_rows(ple_ctx *c, int64_t a, int64_t b) {
+   }
+   if (c->fadvise == 1) {
+     /* Queue every read first so a cold step reads at full queue depth. */
+-    for (int64_t i = a; i < b; i++) {
++    for (int64_t j = a; j < b; j++) {
++      int64_t i = list ? list[j] : j;
+       int64_t id = c->ids[i];
+       if (id < 0 || id >= c->vocab) continue;
+       int64_t s = id / c->shard_size;
+@@ -196,20 +297,23 @@ static void ple_rows(ple_ctx *c, int64_t a, int64_t b) {
+                     POSIX_FADV_WILLNEED);
+     }
+   }
+-  for (int64_t i = a; i < b; i++) {
++  for (int64_t j = a; j < b; j++) {
++    int64_t i = list ? list[j] : j;
++    if (try_cache(c, look, i, hits)) continue;
+     uint8_t *dst = c->out + i * rb;
+     if (row_source(c, i, &fd, &off, NULL) != PLE_OK)
+       memset(dst, 0, rb);
+-    else
+-      read_rest(c, fd, dst, off, 0);
++    else if (read_rest(c, fd, dst, off, 0))
++      cache_put(c, put, i);
+   }
+ }
+ 
+ static void ple_chunks(ple_ctx *c, int64_t n) {
++  int64_t hits = 0; /* no lookups here: ple_run did them */
+   for (;;) {
+     int64_t a = atomic_fetch_add(&P.next, P.chunk);
+     if (a >= n) break;
+-    ple_rows(c, a, a + P.chunk < n ? a + P.chunk : n);
++    ple_rows(c, a, a + P.chunk < n ? a + P.chunk : n, P.list, NULL, c->cache, &hits);
+   }
+ }
+ 
+@@ -252,23 +356,44 @@ int ple_pool_init(int nthreads, int64_t par_min, int64_t chunk) {
+ 
+ static void ple_run(ple_ctx *c, int64_t n) {
+   int64_t t0 = now_ns();
+-  if (n >= P.par_min && P.nthreads > 0 &&
++  const int64_t *list = NULL;
++  int64_t m = n;
++  if (c->cache) {
++    /* Cache hits on this thread (a memcpy each: faster than waking the
++     * pool); only the rows it does not hold go to the file read below. */
++    if (n > c->miss_cap) {
++      free(c->miss_list);
++      c->miss_list = malloc(sizeof(int64_t) * (size_t)n);
++      c->miss_cap = c->miss_list ? n : 0;
++    }
++    if (c->miss_list) { /* else (no memory) every row takes the file path */
++      int64_t hits = 0;
++      m = 0;
++      for (int64_t i = 0; i < n; i++)
++        if (!try_cache(c, c->cache, i, &hits)) c->miss_list[m++] = i;
++      if (hits) atomic_fetch_add(&c->cache_hit_rows, hits);
++      list = c->miss_list;
++    }
++  }
++  if (m >= P.par_min && P.nthreads > 0 &&
+       pthread_mutex_trylock(&P.dispatch) == 0) {
+     pthread_mutex_lock(&P.m);
+     P.ctx = c;
+-    P.n = n;
++    P.n = m;
++    P.list = list;
+     atomic_store(&P.next, 0);
+     P.pending = P.nthreads;
+     P.gen++;
+     pthread_cond_broadcast(&P.start);
+     pthread_mutex_unlock(&P.m);
+-    ple_chunks(c, n);
++    ple_chunks(c, m);
+     pthread_mutex_lock(&P.m);
+     while (P.pending) pthread_cond_wait(&P.done, &P.m);
+     pthread_mutex_unlock(&P.m);
+     pthread_mutex_unlock(&P.dispatch);
+-  } else {
+-    ple_rows(c, 0, n);
++  } else if (m > 0) {
++    int64_t unused = 0;
++    ple_rows(c, 0, m, list, NULL, c->cache, &unused);
+   }
+   int64_t dt = now_ns() - t0;
+   if (c->log_fd >= 0 && c->heads > 0) {
+@@ -314,8 +439,9 @@ int ple_error(int ci, int64_t *detail) {
+   return atomic_load(&g_ctx[ci]->error);
+ }
+ 
+-/* out: calls, rows, ns_sum, ns_max, miss_rows, hist[PLE_HIST]; the counters
+- * restart. miss_rows counts only with fadvise policy 2 (page-cache misses). */
++/* out: calls, rows, ns_sum, ns_max, miss_rows, hist[PLE_HIST], cache_hit_rows;
++ * the counters restart. miss_rows counts only with fadvise policy 2 (page-cache
++ * misses among the rows the cache did not hold). */
+ int ple_take_stats(int ci, int64_t *out) {
+   if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return -1;
+   ple_ctx *c = g_ctx[ci];
+@@ -325,6 +451,7 @@ int ple_take_stats(int ci, int64_t *out) {
+   out[3] = atomic_exchange(&c->ns_max, 0);
+   out[4] = atomic_exchange(&c->miss_rows, 0);
+   for (int i = 0; i < PLE_HIST; i++) out[5 + i] = atomic_exchange(&c->hist[i], 0);
++  out[5 + PLE_HIST] = atomic_exchange(&c->cache_hit_rows, 0);
+   return PLE_HIST;
+ }
+ 
+@@ -386,3 +513,77 @@ int ple_ctx_new(int32_t nshards, int64_t shard_size, int64_t vocab,
+   pthread_mutex_unlock(&g_ctx_lock);
+   return ci;
+ }
++
++/* ---- E065 ple2: resident row cache ---- */
++
++/*
++ * Give context ci a row cache of about `bytes` bytes (rows plus index), `ways`
++ * slots per set (1-64). The memory is mapped, prefaulted and, when the
++ * memlock limit allows, locked. Returns 0, or a negative errno-style code.
++ */
++int ple_cache_new(int ci, int64_t bytes, int64_t ways) {
++  if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return -EINVAL;
++  ple_ctx *c = g_ctx[ci];
++  if (c->cache || bytes <= 0 || ways < 1 || ways > 64) return -EINVAL;
++  if (c->vocab > INT32_MAX) return -EOVERFLOW; /* tags are int32 */
++  int64_t per_row = c->row_bytes + (int64_t)sizeof(int32_t);
++  int64_t nsets = bytes / (per_row * ways);
++  if (nsets < 1) return -EINVAL;
++  ple_cache *k = calloc(1, sizeof(ple_cache));
++  if (!k) return -ENOMEM;
++  k->nsets = nsets;
++  k->ways = ways;
++  k->row_bytes = c->row_bytes;
++  k->rows_bytes = (size_t)(nsets * ways * c->row_bytes);
++  k->index_bytes = (size_t)(nsets * ways * sizeof(int32_t) +
++                            nsets * (sizeof(uint32_t) + 1));
++  k->tags = malloc((size_t)(nsets * ways) * sizeof(int32_t));
++  k->seq = calloc((size_t)nsets, sizeof(uint32_t));
++  k->next = calloc((size_t)nsets, 1);
++  void *m = mmap(NULL, k->rows_bytes, PROT_READ | PROT_WRITE,
++                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  if (!k->tags || !k->seq || !k->next || m == MAP_FAILED) {
++    free(k->tags);
++    free((void *)k->seq);
++    free(k->next);
++    if (m != MAP_FAILED) munmap(m, k->rows_bytes);
++    free(k);
++    return -ENOMEM;
++  }
++  madvise(m, k->rows_bytes, MADV_HUGEPAGE); /* fewer TLB misses on random rows */
++  memset(m, 0, k->rows_bytes);              /* take the RAM now */
++  memset(k->tags, 0xff, (size_t)(nsets * ways) * sizeof(int32_t)); /* -1 */
++  k->rows = (uint8_t *)m;
++  k->locked = mlock(m, k->rows_bytes) == 0;
++  c->cache = k; /* published before the first read of this context */
++  return 0;
++}
++
++/* out: nsets, ways, rows_bytes, index_bytes, locked. Returns 1 with a cache. */
++int ple_cache_info(int ci, int64_t *out) {
++  if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return -1;
++  ple_cache *k = g_ctx[ci]->cache;
++  memset(out, 0, 5 * sizeof(int64_t));
++  if (!k) return 0;
++  out[0] = k->nsets;
++  out[1] = k->ways;
++  out[2] = (int64_t)k->rows_bytes;
++  out[3] = (int64_t)k->index_bytes;
++  out[4] = k->locked;
++  return 1;
++}
++
++/* Drop context ci's cache (tests and benches only: no read of this context
++ * may run during or after the call while it still had the cache). */
++int ple_cache_free(int ci) {
++  if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return -1;
++  ple_cache *k = g_ctx[ci]->cache;
++  if (!k) return 0;
++  g_ctx[ci]->cache = NULL;
++  munmap(k->rows, k->rows_bytes);
++  free(k->tags);
++  free((void *)k->seq);
++  free(k->next);
++  free(k);
++  return 1;
++}

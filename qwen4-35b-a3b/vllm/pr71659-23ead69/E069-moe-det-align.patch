@@ -1,0 +1,563 @@
+From 7081d93f8aa5c1d6a1606c66038ab7dac7e223dd Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E069: determinism tools: VLLM_MEOW_MOE_DET_ALIGN and
+ VLLM_MEOW_DET_PROBE
+
+DET_ALIGN sorts every expert segment after Marlin MoE alignment, so repeated identical requests
+give bit-identical outputs (the upstream alignment places routes with an atomic counter).
+DET_PROBE=<dir> writes per-prefill forward records on every TP rank (use with --enforce-eager).
+Test tools; both off when unset.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E069.
+---
+ vllm/envs.py                                  |  15 +
+ vllm/meow_det_probe.py                        | 389 ++++++++++++++++++
+ .../layers/fused_moe/experts/marlin_moe.py    |  13 +
+ .../layers/fused_moe/meow_moe.py              |  44 ++
+ vllm/models/qwen4_exp/nvidia/model.py         |  10 +
+ 5 files changed, 471 insertions(+)
+ create mode 100644 vllm/meow_det_probe.py
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index aa087c9..3db6a2d 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -339,6 +339,10 @@ if TYPE_CHECKING:
+     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
+     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
+     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
++    VLLM_MEOW_DET_PROBE: str | None = None
++    VLLM_MEOW_MOE_DET_ALIGN: bool = False
++    VLLM_MEOW_DET_PROBE_DUMP: str | None = None
++    VLLM_MEOW_DET_PROBE_MAX_TOKENS: int = 16384
+     VLLM_LOG_MODEL_INSPECTION: bool = False
+     VLLM_DEBUG_MFU_METRICS: bool = False
+     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
+@@ -2353,6 +2357,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_COMPILE_CACHE_SAVE_FORMAT": env_with_choices(
+         "VLLM_COMPILE_CACHE_SAVE_FORMAT", "binary", ["binary", "unpacked"]
+     ),
++    # E069 det probe (vllm/meow_det_probe.py): output dir of per-prefill
++    # forward records; unset = no hook. DUMP: regex of record names saved in
++    # full; MAX_TOKENS: larger forwards are not recorded.
++    "VLLM_MEOW_DET_PROBE": lambda: os.getenv("VLLM_MEOW_DET_PROBE", None),
++    # E069 (fused_moe/meow_moe.py canonicalize_alignment):
++    # fixed route order in every Marlin MoE expert segment; unset = upstream.
++    "VLLM_MEOW_MOE_DET_ALIGN": lambda: os.getenv("VLLM_MEOW_MOE_DET_ALIGN", "0") == "1",
++    "VLLM_MEOW_DET_PROBE_DUMP": lambda: os.getenv("VLLM_MEOW_DET_PROBE_DUMP", None),
++    "VLLM_MEOW_DET_PROBE_MAX_TOKENS": lambda: int(
++        os.getenv("VLLM_MEOW_DET_PROBE_MAX_TOKENS", "16384")
++    ),
+     # Log model inspection after loading.
+     # If enabled, logs a transformers-style hierarchical view of the model
+     # with quantization methods and attention backends.
+diff --git a/vllm/meow_det_probe.py b/vllm/meow_det_probe.py
+new file mode 100644
+index 0000000..0ca8d05
+--- /dev/null
++++ b/vllm/meow_det_probe.py
+@@ -0,0 +1,389 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E069 determinism probe.
++
++Switch: VLLM_MEOW_DET_PROBE=<dir>. Unset: this module is never imported and no
++hook exists (vllm/models/qwen4_exp/nvidia/model.py only checks the variable).
++
++Set: on each TP rank, every prefill forward of the Qwen4 target model writes
++<dir>/rank<r>/fwd<n>.jsonl, one record per hooked call, in call order:
++  {"i", "name", "shape", "dtype", "h" (128-bit hash of the raw bytes, hex),
++   "sum", "asum" (float64 sum and abs-sum)}
++and one line per recorded forward to <dir>/rank<r>/index.jsonl.
++
++Hooked: a forward hook on every submodule of Qwen4ExpModel (embedding, PLE,
++hyper-connection norms, GDN/QSA projections and cores, indexer, router gate,
++shared expert, FusedMoE output, final mixer, ...) and the LogitsProcessor of
++Qwen4ExpForCausalLM; method wrappers for calls that are not module calls:
++GatedResidual.mix/combine/combine_and_mix/_down_and_inject/_up_gate_mix, GDN
++_forward_core (in-place core_attn_out), QSA _run_qsa (in-place output) and its
++impl.forward, PLE _short_conv (in-place residual), FusedMoERouter.select_experts
++(topk weights and ids as separate records), the GDN module functions
++causal_conv1d_fn / fused_post_conv_prep / fused_post_conv_gating, and the
++model inputs (input_ids, positions, query_start_loc, ngram_context).
++
++A forward is recorded when the stream is not capturing a CUDA graph, the
++forward context has per-layer attention metadata (profile runs have none) and
++some metadata entry has num_prefills > 0 (pure decode batches are skipped),
++and it has at most VLLM_MEOW_DET_PROBE_MAX_TOKENS tokens (default 16384).
++Records are signatures computed on the GPU without a host sync; the open
++forward is written out (one D2H copy) when the next target forward starts.
++Calls of hooked modules made after a recorded forward and before the next target
++forward (logits, prompt logprobs, a drafter's use of shared modules) belong to the
++recorded forward; an embed_tokens call made outside a target forward (the runner's
++inputs_embeds of the next step) is kept and prepended to the next recorded forward.
++
++VLLM_MEOW_DET_PROBE_DUMP=<regex>: also torch.save the full tensor of each
++record whose name matches, to <dir>/rank<r>/fwd<n>_t/<i>.pt (host sync).
++
++Under CUDA graphs a prefill replays a graph and no Python hook runs: use
++--enforce-eager. Compare the records of two runs file by file.
++"""
++
++from __future__ import annotations
++
++import atexit
++import json
++import os
++import re
++import sys
++import time
++
++import torch
++from torch import nn
++
++DIR = os.environ.get("VLLM_MEOW_DET_PROBE") or None
++_DUMP = os.environ.get("VLLM_MEOW_DET_PROBE_DUMP") or None
++DUMP_RE = re.compile(_DUMP) if _DUMP else None
++MAX_TOKENS = int(os.environ.get("VLLM_MEOW_DET_PROBE_MAX_TOKENS", "16384"))
++
++# 128-bit linear hash over the raw bytes, exact int64 arithmetic modulo 2**64
++# (sum order does not matter, so the hash itself is deterministic).
++_M1 = -7046029254386353131  # 0x9E3779B97F4A7C15
++_M2 = -4658895280553007687  # 0xBF58476D1CE4E5B9
++_A1 = 0x632BE59BD9B4E019
++_A2 = 0x2545F4914F6CDD1D
++_CHUNK = 1 << 20
++_IVIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
++
++
++def _capturing() -> bool:
++    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
++
++
++def _sig(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    x = t.detach()
++    if x.dtype == torch.bool:
++        x = x.view(torch.uint8)
++    x = x.contiguous().reshape(-1)
++    iv = x.view(_IVIEW[x.element_size()])
++    n = iv.numel()
++    dev = x.device
++    h = torch.zeros(2, dtype=torch.int64, device=dev)
++    for s in range(0, n, _CHUNK):
++        v = iv[s : s + _CHUNK].to(torch.int64)
++        idx = torch.arange(s, s + v.numel(), dtype=torch.int64, device=dev)
++        w1 = torch.bitwise_or(idx * _M1 + _A1, 1)
++        w2 = torch.bitwise_or(torch.bitwise_xor(idx, _A2) * _M2, 1)
++        h[0] += (v * w1).sum()
++        h[1] += ((v * v + v) * w2).sum()
++    if x.is_floating_point() and x.element_size() == 1:
++        f = x.float().double()
++    elif x.is_complex():
++        f = torch.view_as_real(x).double().reshape(-1)
++    else:
++        f = x.double()
++    s = torch.stack([f.sum(), f.abs().sum()]) if n else torch.zeros(
++        2, dtype=torch.float64, device=dev
++    )
++    return h, s
++
++
++def _tensors(obj, prefix: str = ""):
++    """(suffix, tensor) pairs of an output, depth first, stable order."""
++    if isinstance(obj, torch.Tensor):
++        yield prefix, obj
++    elif isinstance(obj, (tuple, list)):
++        for i, o in enumerate(obj):
++            yield from _tensors(o, f"{prefix}#{i}")
++    elif isinstance(obj, dict):
++        for k in sorted(obj, key=str):
++            yield from _tensors(obj[k], f"{prefix}#{k}")
++
++
++class _Probe:
++    def __init__(self) -> None:
++        self.installed = False
++        self.rank = 0
++        self.out = ""
++        self.fwd = -1
++        self.cur: list | None = None  # [(meta, h, s)] of the open recorded forward
++        self.cur_meta: dict = {}
++        self.pending: list = []  # records made before a target forward started
++        self.in_fwd = False  # inside the body of a target forward
++        self.warned = False
++        self.early: set[int] = set()  # module ids that may record into pending
++        self.t0 = time.time()
++
++    # ------------------------------------------------------------ recording
++    def record(self, name: str, obj, early: bool = False) -> None:
++        if early and not self.in_fwd:
++            dst = self.pending  # runner-side embedding of the next forward
++        elif self.cur is not None:
++            dst = self.cur
++        else:
++            return
++        if _capturing():
++            return
++        for suffix, t in _tensors(obj):
++            if t.device.type != "cuda":
++                continue
++            try:
++                h, s = _sig(t)
++            except Exception as e:  # keep the engine alive; the record says why
++                if not self.warned:
++                    print(f"[meow-det] signature failed for {name}{suffix}: {e!r}",
++                          file=sys.stderr, flush=True)
++                    self.warned = True
++                h = torch.full((2,), -1, dtype=torch.int64, device=t.device)
++                s = torch.full((2,), float("nan"), dtype=torch.float64, device=t.device)
++            meta = {
++                "name": name + suffix,
++                "shape": list(t.shape),
++                "dtype": str(t.dtype).replace("torch.", ""),
++            }
++            if DUMP_RE is not None and DUMP_RE.search(meta["name"]):
++                meta["dump"] = t.detach().cpu().clone()
++            dst.append((meta, h, s))
++
++    def flush(self) -> None:
++        if self.cur is None:
++            return
++        recs, self.cur = self.cur, None
++        d = os.path.join(self.out, f"rank{self.rank}")
++        hs = torch.stack([r[1] for r in recs]).cpu().tolist() if recs else []
++        ss = torch.stack([r[2] for r in recs]).cpu().tolist() if recs else []
++        path = os.path.join(d, f"fwd{self.fwd}.jsonl")
++        with open(path, "w") as f:
++            for i, ((meta, _, _), h, s) in enumerate(zip(recs, hs, ss)):
++                dump = meta.pop("dump", None)
++                if dump is not None:
++                    td = os.path.join(d, f"fwd{self.fwd}_t")
++                    os.makedirs(td, exist_ok=True)
++                    torch.save(dump, os.path.join(td, f"{i}.pt"))
++                    meta["dumped"] = True
++                hx = "".join(f"{v & 0xFFFFFFFFFFFFFFFF:016x}" for v in h)
++                f.write(
++                    json.dumps({"i": i, **meta, "h": hx, "sum": s[0], "asum": s[1]})
++                    + "\n"
++                )
++        with open(os.path.join(d, "index.jsonl"), "a") as f:
++            f.write(
++                json.dumps(
++                    {"fwd": self.fwd, "records": len(recs), **self.cur_meta}
++                )
++                + "\n"
++            )
++
++    # ------------------------------------------------------------ forward boundary
++    def _prefill_state(self) -> tuple[bool, dict]:
++        from vllm.forward_context import (
++            get_forward_context,
++            is_forward_context_available,
++        )
++
++        if not is_forward_context_available():
++            return False, {"skip": "no forward context"}
++        md = get_forward_context().attn_metadata
++        if isinstance(md, list):
++            md = md[0] if md else None
++        if not isinstance(md, dict) or not md:
++            return False, {"skip": "no attention metadata"}
++        for v in md.values():
++            n = getattr(v, "num_prefills", None)
++            if isinstance(n, int):
++                return n > 0, {
++                    "num_prefills": n,
++                    "num_prefill_tokens": getattr(v, "num_prefill_tokens", None),
++                    "num_decodes": getattr(v, "num_decodes", None),
++                }
++        q = max((getattr(v, "max_query_len", 0) or 0) for v in md.values())
++        return q > 8, {"max_query_len": q}
++
++    def model_pre(self, module, args, kwargs) -> None:
++        try:
++            self._model_pre(module, args, kwargs)
++        except Exception as e:  # never take the engine down; stop recording
++            print(f"[meow-det] probe disabled after error: {e!r}", file=sys.stderr,
++                  flush=True)
++            self.cur = None
++            self.pending = []
++
++    def _model_pre(self, module, args, kwargs) -> None:
++        if not self.installed:
++            self.install(module)
++        self.in_fwd = True
++        if _capturing():
++            return
++        self.flush()
++        pending, self.pending = self.pending, []
++        ok, meta = self._prefill_state()
++        positions = kwargs.get("positions", args[1] if len(args) > 1 else None)
++        tokens = int(positions.shape[-1]) if positions is not None else -1
++        if not ok or tokens > MAX_TOKENS:
++            return
++        self.fwd += 1
++        self.cur = pending
++        self.cur_meta = {"tokens": tokens, "t": round(time.time() - self.t0, 3), **meta}
++        ins = {
++            k: kwargs.get(k)
++            for k in ("input_ids", "positions", "query_start_loc", "ngram_context",
++                      "inputs_embeds")
++        }
++        if args:
++            ins["input_ids"] = ins["input_ids"] if ins["input_ids"] is not None else args[0]
++        for k, v in ins.items():
++            if v is not None:
++                self.record(f"model.in.{k}", v)
++
++    # ------------------------------------------------------------ install
++    def model_post(self, module, args, output) -> None:
++        self.in_fwd = False
++
++    def _module_hook(self, name: str, early: bool):
++        def hook(module, args, output):
++            self.record(name, output, early=early)
++
++        return hook
++
++    def _wrap_method(self, obj, attr: str, name: str, out_args=()) -> None:
++        fn = getattr(obj, attr, None)
++        if fn is None or getattr(fn, "_meow_det", False):
++            return
++        probe = self
++
++        def wrapped(*args, **kwargs):
++            r = fn(*args, **kwargs)
++            if probe.cur is not None:
++                probe.record(f"{name}.{attr}", r)
++                for argname, pos in out_args:
++                    t = kwargs.get(argname, args[pos] if len(args) > pos else None)
++                    if t is not None:
++                        probe.record(f"{name}.{attr}:{argname}", t)
++            return r
++
++        wrapped._meow_det = True
++        setattr(obj, attr, wrapped)
++
++    def _wrap_function(self, mod, fname: str) -> None:
++        fn = getattr(mod, fname, None)
++        if fn is None or getattr(fn, "_meow_det", False):
++            return
++        probe = self
++        short = mod.__name__.rsplit(".", 1)[-1]
++
++        def wrapped(*args, **kwargs):
++            r = fn(*args, **kwargs)
++            if probe.cur is not None:
++                probe.record(f"fn.{short}.{fname}", r)
++            return r
++
++        wrapped._meow_det = True
++        setattr(mod, fname, wrapped)
++
++    def install(self, root: nn.Module) -> None:
++        from vllm.distributed import get_tensor_model_parallel_rank
++
++        self.installed = True
++        try:
++            self.rank = get_tensor_model_parallel_rank()
++        except Exception:
++            self.rank = 0
++        self.out = DIR
++        os.makedirs(os.path.join(self.out, f"rank{self.rank}"), exist_ok=True)
++        n_hooks = n_wraps = 0
++        router_names: dict[int, str] = {}
++        for name, m in root.named_modules(prefix="model"):
++            if m is root:
++                continue
++            early = name.endswith("embed_tokens")
++            m.register_forward_hook(self._module_hook(name, early))
++            n_hooks += 1
++            cls = type(m).__name__
++            if cls == "GatedResidual":
++                for a in ("mix", "combine", "combine_and_mix", "_down_and_inject",
++                          "_up_gate_mix"):
++                    self._wrap_method(m, a, name)
++                    n_wraps += 1
++            elif hasattr(m, "_forward_core") and hasattr(m, "chunk_gated_delta_rule"):
++                self._wrap_method(m, "_forward_core", name, (("core_attn_out", 3),))
++                n_wraps += 1
++            elif hasattr(m, "_run_qsa"):
++                self._wrap_method(m, "_run_qsa", name, (("output", 5),))
++                impl = getattr(m, "impl", None)
++                if impl is not None:
++                    self._wrap_method(impl, "forward", f"{name}.impl", (("output", 4),))
++                n_wraps += 2
++            elif hasattr(m, "_short_conv") and hasattr(m, "ple_embedding"):
++                self._wrap_method(m, "_short_conv", name, (("residual", 1),))
++                n_wraps += 1
++            r = getattr(m, "router", None)
++            if r is not None and hasattr(r, "select_experts"):
++                router_names[id(r)] = f"{name}.router"
++        # Router top-k (ids recorded separately from weights).
++        try:
++            from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
++                FusedMoERouter,
++            )
++
++            orig = FusedMoERouter.select_experts
++            if not getattr(orig, "_meow_det", False):
++                probe = self
++
++                def select_experts(router, *args, **kwargs):
++                    w, ids = orig(router, *args, **kwargs)
++                    if probe.cur is not None:
++                        rn = router_names.get(id(router), f"router@{id(router):x}")
++                        probe.record(f"{rn}.topk_ids", ids)
++                        probe.record(f"{rn}.topk_w", w)
++                    return w, ids
++
++                select_experts._meow_det = True
++                FusedMoERouter.select_experts = select_experts
++                n_wraps += 1
++        except Exception as e:  # pragma: no cover - logged, probe continues
++            print(f"[meow-det] router wrap failed: {e!r}", file=sys.stderr)
++        try:
++            import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as gdn
++
++            for fname in ("causal_conv1d_fn", "fused_post_conv_prep",
++                          "fused_post_conv_gating"):
++                self._wrap_function(gdn, fname)
++                n_wraps += 1
++        except Exception as e:  # pragma: no cover
++            print(f"[meow-det] gdn wrap failed: {e!r}", file=sys.stderr)
++        for lp in self.logits_modules:
++            lp.register_forward_hook(self._module_hook("logits_processor", False))
++            n_hooks += 1
++        print(
++            f"[meow-det] E065 det probe rank{self.rank}: {n_hooks} module hooks, "
++            f"{n_wraps} wrappers, dir {self.out}, dump {_DUMP}, max tokens {MAX_TOKENS}",
++            file=sys.stderr,
++            flush=True,
++        )
++
++    logits_modules: list = []
++
++
++PROBE = _Probe()
++atexit.register(lambda: PROBE.flush())
++
++
++def attach_model(model: nn.Module) -> None:
++    """Qwen4ExpModel: forward boundary; hooks are installed at its first call."""
++    model.register_forward_pre_hook(PROBE.model_pre, with_kwargs=True)
++    model.register_forward_hook(PROBE.model_post)
++
++
++def attach_logits(logits_processor: nn.Module) -> None:
++    """Qwen4ExpForCausalLM.logits_processor: hooked at install."""
++    PROBE.logits_modules = [*PROBE.logits_modules, logits_processor]
+diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+index d2a3b1e..e49e260 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -370,6 +370,19 @@ def fused_marlin_moe(
+             expert_map,
+             ignore_invalid_experts=True,
+         )
++    # meow E069 (VLLM_MEOW_MOE_DET_ALIGN=1): fixed route order inside
++    # every expert segment, so a row's Marlin rounding no longer depends on the
++    # atomic order of moe_align_block_size. Unset = upstream. Skipped for one
++    # token (every expert then holds at most one route: nothing to order).
++    if _meow_moe.DET_ALIGN and expert_map is None and hidden_states.size(0) > 1:
++        sorted_token_ids = sorted_token_ids.clone()
++        _meow_moe.canonicalize_alignment(
++            sorted_token_ids,
++            expert_ids,
++            num_tokens_post_padded,
++            block_size_m,
++            topk_ids.numel(),
++        )
+ 
+     assert activation is not None
+     moe_output = _fused_marlin_moe(
+diff --git a/vllm/model_executor/layers/fused_moe/meow_moe.py b/vllm/model_executor/layers/fused_moe/meow_moe.py
+index 81bdd19..bc35dd4 100644
+--- a/vllm/model_executor/layers/fused_moe/meow_moe.py
++++ b/vllm/model_executor/layers/fused_moe/meow_moe.py
+@@ -36,6 +36,22 @@ VLLM_MEOW_MOE_FUSED_ROUTE=<max tokens, 1..64>   (candidate C3)
+     The alignment rides on the topk_ids tensor (attribute `_meow_align`);
+     fused_marlin_moe uses it only if it finds it with the same block size,
+     else it aligns as upstream.
++
++VLLM_MEOW_MOE_DET_ALIGN=1   (E069)
++    moe_align_block_size places each route into its expert's padded segment
++    with an atomic counter (csrc/moe/moe_align_sum_kernels.cu), so the order
++    inside a segment, and for an expert with more routes than one block which
++    block a route lands in, changes from run to run. Marlin's result for a row
++    depends on the block it sits in (split-K partition per block), so two
++    identical requests differ by bf16 rounding in a few rows of every MoE layer
++    (E069 card). With the switch,
++    fused_marlin_moe sorts every segment by route index after the alignment
++    (canonicalize_alignment): same segments, same routes per segment, same
++    padding; only the order inside each segment becomes fixed. A few torch ops
++    on ~E*block entries, no host sync, CUDA-graph safe. Both the block a route
++    lands in and its position inside the block can change its row
++    (det_moe_breakdown.py: shuffling inside blocks alone changed 1 row in 6 of
++    12 runs at M=37), so it runs for every M > 1 (one token: nothing to order).
+ """
+ 
+ from __future__ import annotations
+@@ -75,6 +91,34 @@ SMALL_M_LAYERS = frozenset(
+     if s.strip()
+ )
+ FUSED_ROUTE_MAX = _int_env("VLLM_MEOW_MOE_FUSED_ROUTE", 1, 64)
++DET_ALIGN = os.environ.get("VLLM_MEOW_MOE_DET_ALIGN", "0").strip() == "1"
++
++
++def canonicalize_alignment(
++    sorted_token_ids: torch.Tensor,
++    expert_ids: torch.Tensor,
++    num_tokens_post_padded: torch.Tensor,
++    block_size: int,
++    sentinel: int,
++) -> None:
++    """In place: sort each expert segment of a moe_align_block_size result by
++    route index (padding entries, value `sentinel` = topk_ids.numel(), stay
++    last). Segments are contiguous, in ascending expert order, and each has a
++    fixed length, so sorting by (expert of the position's block, value) keeps
++    every boundary. Positions at or after num_tokens_post_padded keep their
++    place. Requires all experts local (no expert_map), as fused_marlin_moe's
++    call with ignore_invalid_experts=True and expert_map=None."""
++    n = sorted_token_ids.numel()
++    pos = torch.arange(n, device=sorted_token_ids.device, dtype=torch.int64)
++    blk = torch.div(pos, block_size, rounding_mode="floor").clamp_(
++        max=expert_ids.numel() - 1
++    )
++    exp = expert_ids.to(torch.int64)[blk]
++    val = sorted_token_ids.to(torch.int64)
++    used = pos < num_tokens_post_padded.to(torch.int64)
++    key = torch.where(used, exp * (sentinel + 1) + val, (1 << 40) + pos)
++    order = torch.argsort(key)
++    sorted_token_ids.copy_(val[order].to(sorted_token_ids.dtype))
+ 
+ # Python-side hit counters (count calls and graph captures, not replays):
+ # the GPU checks read them to prove that a switch took its path.
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 7d39201..d03dfa4 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -622,6 +622,11 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+             )
+         else:
+             self._mtp_hidden_buffer = None
++        # E069 det probe (vllm/meow_det_probe.py): nothing unless set.
++        if os.environ.get("VLLM_MEOW_DET_PROBE"):
++            from vllm import meow_det_probe
++
++            meow_det_probe.attach_model(self)
+ 
+     def process_weights_after_loading(self) -> None:
+         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
+@@ -896,6 +901,11 @@ class Qwen4ExpForCausalLM(
+         else:
+             self.lm_head = PPMissingLayer()
+         self.logits_processor = LogitsProcessor(config.vocab_size)
++        # E069 det probe (vllm/meow_det_probe.py): nothing unless set.
++        if os.environ.get("VLLM_MEOW_DET_PROBE"):
++            from vllm import meow_det_probe
++
++            meow_det_probe.attach_logits(self.logits_processor)
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+         )

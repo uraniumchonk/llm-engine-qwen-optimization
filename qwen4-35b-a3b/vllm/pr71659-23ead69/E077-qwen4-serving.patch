@@ -1,0 +1,286 @@
+From 6a360b0370cd0eb7d2a1e8608d543a0e8316d830 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E077: Qwen4 thinking/effort resolution and assistant prefill
+ (VLLM_MEOW_QWEN4_THINK, _EFFORT_MAP, _PREFILL)
+
+Serving parity for an OpenAI-style client: thinking switch and effort map resolved per request,
+and an assistant-message prefill through continue_final_message.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E077.
+---
+ vllm/meow_qwen4.py      | 160 ++++++++++++++++++++++++++++++++++++++++
+ vllm/parser/qwen4.py    |   4 +
+ vllm/renderers/qwen4.py |  44 ++++++++++-
+ 3 files changed, 206 insertions(+), 2 deletions(-)
+ create mode 100644 vllm/meow_qwen4.py
+
+diff --git a/vllm/meow_qwen4.py b/vllm/meow_qwen4.py
+new file mode 100644
+index 0000000..b9ec061
+--- /dev/null
++++ b/vllm/meow_qwen4.py
+@@ -0,0 +1,160 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E077 meow: Qwen4 thinking controls and assistant prefill, behind switches.
++
++Switches (unset or "0" = upstream Qwen4 behaviour, byte for byte):
++
++- ``VLLM_MEOW_QWEN4_THINK=1``: resolve ``enable_thinking`` / ``reasoning_effort``
++  before the native encoder sees them, so callers written for the Qwen3.x
++  Jinja template keep working:
++    * efforts are mapped through ``VLLM_MEOW_QWEN4_EFFORT_MAP``
++      (default ``medium=high,minimal=low,none=off,max=xhigh``; entries
++      ``<from>=<to>``, comma separated; ``<to>`` must be xhigh/high/low/off);
++    * a contradictory pair resolves without an error, and the explicit
++      ``enable_thinking`` flag wins: ``false`` + low/high/xhigh -> off,
++      ``true`` + off -> high (logged once per pair);
++    * ``enable_thinking: true`` with no effort stays high (encoder default).
++  The renderer and the reasoning/tool parser call the same function, so the
++  prompt and the parser always agree on whether the reply starts in a think
++  block.
++- ``VLLM_MEOW_QWEN4_PREFILL=1``: ``continue_final_message`` renders the
++  conversation without a generation prompt and removes the closing
++  ``<|im_end|>\\n`` of the final assistant message, so the model continues
++  it. Without the switch the request is refused with a 400 (upstream).
++"""
++
++from __future__ import annotations
++
++import functools
++import os
++from typing import Any
++
++from vllm.exceptions import VLLMValidationError
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++SUPPORTED_EFFORTS = ("xhigh", "high", "low", "off")
++DEFAULT_EFFORT_MAP = "medium=high,minimal=low,none=off,max=xhigh"
++_THINKING_EFFORTS = ("xhigh", "high", "low")
++
++
++def think_enabled() -> bool:
++    return os.environ.get("VLLM_MEOW_QWEN4_THINK", "0") == "1"
++
++
++def prefill_enabled() -> bool:
++    return os.environ.get("VLLM_MEOW_QWEN4_PREFILL", "0") == "1"
++
++
++@functools.cache
++def _parse_effort_map(spec: str) -> dict[str, str]:
++    mapping: dict[str, str] = {}
++    for entry in spec.split(","):
++        entry = entry.strip()
++        if not entry:
++            continue
++        src, sep, dst = entry.partition("=")
++        src, dst = src.strip().lower(), dst.strip().lower()
++        if not sep or not src or dst not in SUPPORTED_EFFORTS:
++            logger.error(
++                "VLLM_MEOW_QWEN4_EFFORT_MAP: ignoring entry %r (want <from>=<to>, "
++                "<to> one of %s)",
++                entry,
++                SUPPORTED_EFFORTS,
++            )
++            continue
++        mapping[src] = dst
++    logger.info("Qwen4 effort map (E077): %s", mapping)
++    return mapping
++
++
++def effort_map() -> dict[str, str]:
++    return _parse_effort_map(
++        os.environ.get("VLLM_MEOW_QWEN4_EFFORT_MAP", DEFAULT_EFFORT_MAP)
++    )
++
++
++_warned: set[tuple[Any, Any]] = set()
++
++
++def _warn_once(toggle: Any, effort: Any, result: str) -> None:
++    key = (toggle, effort)
++    if key in _warned:
++        return
++    _warned.add(key)
++    logger.warning(
++        "Qwen4 (E077): enable_thinking=%r with reasoning_effort=%r conflict; "
++        "the explicit enable_thinking flag wins -> reasoning_effort=%s "
++        "(logged once per pair)",
++        toggle,
++        effort,
++        result,
++    )
++
++
++def resolve_thinking_kwargs(
++    kwargs: dict[str, Any], *, strict: bool = True
++) -> dict[str, Any]:
++    """Return chat-template kwargs the native encoder accepts.
++
++    Unchanged (same object) when ``VLLM_MEOW_QWEN4_THINK`` is off. Otherwise a
++    new dict where ``thinking`` has been folded into ``enable_thinking`` and
++    ``reasoning_effort`` is None or one of ``SUPPORTED_EFFORTS`` and never
++    contradicts ``enable_thinking``. An effort that is neither supported nor
++    mapped raises a 400 when ``strict``; with ``strict=False`` (parsers) it is
++    left for the renderer to refuse.
++    """
++    if not think_enabled():
++        return kwargs
++    out = dict(kwargs)
++    if "thinking" in out:
++        # Same precedence as the upstream renderer: `thinking` wins.
++        out["enable_thinking"] = out.pop("thinking")
++    toggle = out.get("enable_thinking")
++    effort = out.get("reasoning_effort")
++    if isinstance(effort, str):
++        key = effort.strip().lower()
++        effort = effort_map().get(key, key)
++        if effort == "":
++            effort = None
++    if effort is not None and effort not in SUPPORTED_EFFORTS:
++        if strict:
++            accepted = sorted(set(SUPPORTED_EFFORTS) | set(effort_map()))
++            raise VLLMValidationError(
++                f"Unsupported reasoning_effort {out.get('reasoning_effort')!r} "
++                f"for Qwen4; accepted: {', '.join(accepted)}.",
++                parameter="reasoning_effort",
++            )
++        return out
++    if toggle is False and effort in _THINKING_EFFORTS:
++        _warn_once(toggle, out.get("reasoning_effort"), "off")
++        effort = "off"
++    elif toggle is True and effort == "off":
++        _warn_once(toggle, out.get("reasoning_effort"), "high")
++        effort = "high"
++    if effort is None:
++        out.pop("reasoning_effort", None)
++    else:
++        out["reasoning_effort"] = effort
++    return out
++
++
++def thinking_on(kwargs: dict[str, Any]) -> bool:
++    """Whether the rendered prompt leaves the reply inside a think block."""
++    toggle = kwargs.get("thinking", kwargs.get("enable_thinking"))
++    effort = kwargs.get("reasoning_effort")
++    return toggle is not False and effort not in ("off", "none")
++
++
++def strip_final_turn_end(token_ids: list[int], tokenizer: Any) -> list[int]:
++    """Drop the trailing ``<|im_end|>\\n`` of the final assistant turn."""
++    suffix = list(tokenizer.tokenize_segment("<|im_end|>", allow_special=True))
++    suffix += list(tokenizer.tokenize_segment("\n", allow_special=False))
++    n = len(suffix)
++    if n == 0 or list(token_ids[-n:]) != suffix:
++        raise VLLMValidationError(
++            "Qwen4 assistant prefill: the rendered conversation does not end "
++            "with a closed assistant turn.",
++            parameter="continue_final_message",
++        )
++    return list(token_ids[:-n])
+diff --git a/vllm/parser/qwen4.py b/vllm/parser/qwen4.py
+index b59f023..1e01b9f 100644
+--- a/vllm/parser/qwen4.py
++++ b/vllm/parser/qwen4.py
+@@ -15,6 +15,7 @@ import functools
+ from typing import TYPE_CHECKING
+ 
+ from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
++from vllm.meow_qwen4 import resolve_thinking_kwargs
+ from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
+ 
+ if TYPE_CHECKING:
+@@ -49,6 +50,9 @@ class Qwen4Parser(Qwen3Parser):
+         **kwargs,
+     ) -> None:
+         chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
++        # E077: same resolution as `Qwen4Renderer` (no-op unless
++        # VLLM_MEOW_QWEN4_THINK=1); never raises here, the renderer does.
++        chat_kwargs = dict(resolve_thinking_kwargs(chat_kwargs, strict=False))
+         # Same precedence as `Qwen4Renderer`: `thinking` overrides `enable_thinking`.
+         toggle = chat_kwargs.get("thinking", chat_kwargs.get("enable_thinking"))
+         effort = chat_kwargs.get("reasoning_effort")
+diff --git a/vllm/renderers/qwen4.py b/vllm/renderers/qwen4.py
+index 082d226..ffcdccc 100644
+--- a/vllm/renderers/qwen4.py
++++ b/vllm/renderers/qwen4.py
+@@ -6,6 +6,11 @@ from transformers import PreTrainedTokenizerBase
+ 
+ from vllm.config import VllmConfig
+ from vllm.exceptions import VLLMValidationError
++from vllm.meow_qwen4 import (
++    prefill_enabled,
++    resolve_thinking_kwargs,
++    strip_final_turn_end,
++)
+ from vllm.renderers.chat_utils import (
+     ChatCompletionMessageParam,
+     ConversationMessage,
+@@ -63,6 +68,17 @@ def _reorder_tool_results(
+     return normalized
+ 
+ 
++def _trailing_text(content: object) -> str:
++    """Text at the very end of a message's content ("" if it ends in media)."""
++    if isinstance(content, str):
++        return content
++    if isinstance(content, list) and content:
++        last = content[-1]
++        if isinstance(last, dict) and last.get("type") == "text":
++            return str(last.get("text") or "")
++    return ""
++
++
+ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
+     """Render prompts with the checkpoint's native Qwen4 chat encoder."""
+ 
+@@ -100,12 +116,25 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
+                 "Qwen4 native chat encoding does not accept a Jinja chat template.",
+                 parameter="chat_template",
+             )
+-        if kwargs.pop("continue_final_message", False):
++        continue_final = bool(kwargs.pop("continue_final_message", False))
++        if continue_final and not prefill_enabled():
+             raise VLLMValidationError(
+                 "Qwen4 native chat encoding does not support continuing "
+                 "a final message.",
+                 parameter="continue_final_message",
+             )
++        if continue_final:
++            # E077 (VLLM_MEOW_QWEN4_PREFILL=1): render the final assistant turn
++            # closed, then cut its `<|im_end|>\n` below.
++            if not conversation or conversation[-1].get("role") != "assistant":
++                raise VLLMValidationError(
++                    "continue_final_message needs an assistant message last.",
++                    parameter="continue_final_message",
++                )
++            kwargs["add_generation_prompt"] = False
++        # E077: VLLM_MEOW_QWEN4_THINK=1 maps efforts and resolves conflicts
++        # (same function as the Qwen4 parser); unset returns kwargs unchanged.
++        kwargs = resolve_thinking_kwargs(kwargs)
+         if "thinking" in kwargs:
+             kwargs["enable_thinking"] = kwargs.pop("thinking")
+         if kwargs.get("reasoning_effort") == "none":
+@@ -119,7 +148,18 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
+             )
+         }
+         kwargs["tokenize"] = True
+-        return tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
++        token_ids = tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
++        if continue_final:
++            token_ids = strip_final_turn_end(token_ids, tokenizer)
++            # The encoder trims the outer whitespace of assistant content;
++            # give a prefill's trailing whitespace back as plain text.
++            tail = _trailing_text(conversation[-1].get("content"))
++            pad = tail[len(tail.rstrip()) :]
++            if pad:
++                token_ids = token_ids + list(
++                    tokenizer.tokenize_segment(pad, allow_special=False)
++                )
++        return token_ids
+ 
+     def render_messages(
+         self,

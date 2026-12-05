@@ -1,0 +1,244 @@
+From f456e5cdcd624ca4a3bc9b12551a96bfaa168858 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E043: one-wave split-K and fused Triton reduce for small-M
+ in_proj_ba behind VLLM_E006_FAST=1
+
+Port of E043.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E043.
+---
+ .../layers/mamba/gdn/small_m_bf16_gemm.py     | 206 ++++++++++++++++++
+ 1 file changed, 206 insertions(+)
+
+diff --git a/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py b/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py
+index 1bf9c69..a988ae3 100644
+--- a/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py
++++ b/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py
+@@ -42,6 +42,24 @@ BLOCK_K = 64
+ BLOCK_M = 16
+ MAX_M = 16
+ 
++# meow E043: 1-wave split-K (BLOCK_N=64 loads X once for N<=64) + fused
++# Triton fp32 reduce + bf16 store (replaces PyTorch sum(dim=0) + to(bf16)).
++# Opt-in via VLLM_E006_FAST=1 (default off = exact E006c behaviour).
++# SPLIT_K 80 was chosen for K=5120 (80 x 64 = K, one wave on 82 SMs); it is
++# clamped to cdiv(K, BLOCK_K), so Qwen4 K=2048 gets 32 splits.
++FAST_BLOCK_N = 64
++FAST_BLOCK_K = 64
++FAST_SPLIT_K_DEFAULT = 80
++_E006_FAST = os.environ.get("VLLM_E006_FAST", "0") == "1"
++_E006_FAST_SPLIT_K = int(
++    os.environ.get("VLLM_E006_FAST_SPLIT_K", str(FAST_SPLIT_K_DEFAULT))
++)
++# meow E065 knobs for Qwen4 shapes (defaults = E043 as in vLLM 0.33):
++# BLOCK_K 32 lets K=2048 split 64 ways; MAX_M up to 64 covers 4-6 streams x
++# 4-8 verify positions (BLOCK_M = next power of 2 >= max(16, M)).
++_E006_FAST_BLOCK_K = int(os.environ.get("VLLM_MEOW_E006_FAST_BLOCK_K", "64"))
++_E006_FAST_MAX_M = min(64, int(os.environ.get("VLLM_MEOW_E006_MAX_M", "16")))
++
+ 
+ @triton.jit
+ def _small_m_splitk_kernel(
+@@ -154,6 +172,192 @@ def small_m_bf16_linear(
+     return y.to(x.dtype)
+ 
+ 
++@triton.jit
++def _small_m_splitk_fast_kernel(
++    x_ptr,
++    w_ptr,
++    partial_ptr,
++    M,
++    N,
++    K,
++    stride_xm,
++    stride_xk,
++    stride_wn,
++    stride_wk,
++    stride_ps,
++    stride_pm,
++    stride_pn,
++    k_per,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    EXACT_SINGLE_TILE: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    mask_m = offs_m < M
++    mask_n = offs_n < N
++    if EXACT_SINGLE_TILE:
++        offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
++        x = tl.load(
++            x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
++            mask=mask_m[:, None],
++            other=0,
++        )
++        w = tl.load(
++            w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
++            mask=mask_n[:, None],
++            other=0,
++        )
++        acc = tl.dot(x, tl.trans(w))
++    else:
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++        k_start = pid_k * k_per
++        k_end = tl.minimum(k_start + k_per, K)
++        for k0 in tl.range(k_start, k_end, BLOCK_K):
++            offs_k = k0 + tl.arange(0, BLOCK_K)
++            mask_k = offs_k < k_end
++            x = tl.load(
++                x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
++                mask=mask_m[:, None] & mask_k[None, :],
++                other=0,
++            )
++            w = tl.load(
++                w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
++                mask=mask_n[:, None] & mask_k[None, :],
++                other=0,
++            )
++            acc = tl.dot(x, tl.trans(w), acc)
++    tl.store(
++        partial_ptr
++        + pid_k * stride_ps
++        + offs_m[:, None] * stride_pm
++        + offs_n[None, :] * stride_pn,
++        acc,
++        mask=mask_m[:, None] & mask_n[None, :],
++    )
++
++
++@triton.jit
++def _small_m_splitk_reduce_kernel(
++    partial_ptr,
++    bias_ptr,
++    out_ptr,
++    N,
++    stride_ps,
++    stride_pm,
++    stride_pn,
++    stride_ym,
++    stride_yn,
++    SPLIT_K: tl.constexpr,
++    SPLIT_K_PAD: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    HAS_BIAS: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    mask_n = offs_n < N
++    offs_s = tl.arange(0, SPLIT_K_PAD)
++    mask_s = offs_s < SPLIT_K
++    vals = tl.load(
++        partial_ptr
++        + offs_s[:, None] * stride_ps
++        + pid_m * stride_pm
++        + offs_n[None, :] * stride_pn,
++        mask=mask_s[:, None] & mask_n[None, :],
++        other=0.0,
++    )
++    acc = tl.sum(vals, axis=0)
++    if HAS_BIAS:
++        acc = acc + tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
++    tl.store(
++        out_ptr + pid_m * stride_ym + offs_n * stride_yn,
++        acc.to(out_ptr.dtype.element_ty),
++        mask=mask_n,
++    )
++
++
++def small_m_bf16_linear_fast(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    bias: torch.Tensor | None = None,
++    split_k: int | None = None,
++    num_warps: int = 4,
++    block_k: int | None = None,
++    max_m: int | None = None,
++) -> torch.Tensor:
++    """meow E043: 1-wave split-K (BLOCK_N=64) + fused Triton fp32 reduce + bf16
++    store. `split_k`, `block_k`, `max_m` default to the env knobs above."""
++    max_m = _E006_FAST_MAX_M if max_m is None else min(64, max_m)
++    if (
++        x.dtype != torch.bfloat16
++        or weight.dtype != torch.bfloat16
++        or x.ndim != 2
++        or weight.ndim != 2
++        or x.shape[1] != weight.shape[1]
++        or x.shape[0] > max_m
++        or x.shape[0] == 0
++        or weight.shape[0] == 0
++    ):
++        return torch.nn.functional.linear(x, weight, bias)
++
++    m, k = x.shape
++    n = weight.shape[0]
++    bk = _E006_FAST_BLOCK_K if block_k is None else block_k
++    sk_req = _E006_FAST_SPLIT_K if split_k is None else split_k
++    sk = max(1, min(sk_req, triton.cdiv(k, bk)))
++    k_per = triton.cdiv(k, sk)
++    exact_single = k == sk * bk
++    block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
++    n_pad = triton.cdiv(n, FAST_BLOCK_N) * FAST_BLOCK_N
++    partial = torch.empty((sk, m, n_pad), dtype=torch.float32, device=x.device)
++    grid = (triton.cdiv(n, FAST_BLOCK_N), sk)
++    _small_m_splitk_fast_kernel[grid](
++        x,
++        weight,
++        partial,
++        m,
++        n,
++        k,
++        x.stride(0),
++        x.stride(1),
++        weight.stride(0),
++        weight.stride(1),
++        partial.stride(0),
++        partial.stride(1),
++        partial.stride(2),
++        k_per,
++        BLOCK_M=block_m,
++        BLOCK_N=FAST_BLOCK_N,
++        BLOCK_K=bk,
++        EXACT_SINGLE_TILE=exact_single,
++        num_warps=num_warps,
++    )
++    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
++    sk_pad = triton.next_power_of_2(sk)
++    reduce_grid = (m, triton.cdiv(n, FAST_BLOCK_N))
++    _small_m_splitk_reduce_kernel[reduce_grid](
++        partial,
++        bias if bias is not None else out,
++        out,
++        n,
++        partial.stride(0),
++        partial.stride(1),
++        partial.stride(2),
++        out.stride(0),
++        out.stride(1),
++        SPLIT_K=sk,
++        SPLIT_K_PAD=sk_pad,
++        BLOCK_N=FAST_BLOCK_N,
++        HAS_BIAS=bias is not None,
++        num_warps=4,
++    )
++    return out
++
++
+ # meow E006c: torch.compile traces UnquantizedLinearMethod.apply with a
+ # symbolic M, so a Python `x.shape[0] <= 16` test there is resolved once at
+ # trace time. Registering the call as an opaque custom op moves the
+@@ -168,6 +372,8 @@ _E006_ON = os.environ.get("VLLM_E006_SMALL_M", "0") == "1"
+ def _small_m_bf16_linear_op(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+     if not _E006_ON:
+         return torch.nn.functional.linear(x, weight)
++    if _E006_FAST:
++        return small_m_bf16_linear_fast(x, weight, None)
+     return small_m_bf16_linear(x, weight, None)
+ 
+ 

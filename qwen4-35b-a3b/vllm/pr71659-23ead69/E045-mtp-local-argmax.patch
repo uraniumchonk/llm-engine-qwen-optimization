@@ -1,0 +1,62 @@
+From a274bfac5f07a40cba42b8af8d521df69bdbe647 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E045: vocab-parallel local argmax for the Qwen4 MTP drafter
+
+Port of E045: LocalArgmaxMixin on Qwen4ExpMTP, used with speculative-config
+use_local_argmax_reduction: true.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E045.
+---
+ vllm/models/qwen4_exp/nvidia/mtp.py | 24 ++++++++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index 11cb5fb..068ea19 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -32,7 +32,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.model_loader.utils import configure_quant_config
+-from vllm.model_executor.models.interfaces import SupportsHCSP, SupportsPP
++from vllm.model_executor.models.interfaces import (
++    LocalArgmaxMixin,
++    SupportsHCSP,
++    SupportsPP,
++)
+ from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
+ from vllm.model_executor.models.utils import (
+     AutoWeightsLoader,
+@@ -433,7 +437,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+         return loader.load_weights(weights, mapper=mapper)
+ 
+ 
+-class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
++# E045 (E065 port): LocalArgmaxMixin gives the MTP head
++# get_top_tokens, so --speculative-config use_local_argmax_reduction=true
++# (greedy drafts) takes per-rank argmax over the vocab-parallel shared lm_head
++# instead of all-gathering [num_reqs, 248320] logits. Unused unless that is set.
++class Qwen4ExpMTP(
++    LocalArgmaxMixin,
++    nn.Module,
++    SupportsHCSP,
++    SupportsPP,
++    Qwen4ExpMixtureOfExperts,
++):
+     packed_modules_mapping = {
+         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
+@@ -500,6 +514,12 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+     ) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
++    def get_top_tokens(
++        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
++    ) -> torch.Tensor:
++        # E045 port: one lm_head is shared by every MTP step, as in compute_logits.
++        return super().get_top_tokens(hidden_states)
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         def remap_weight_names():
+             for name, weight in weights:

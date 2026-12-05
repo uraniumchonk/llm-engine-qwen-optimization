@@ -1,0 +1,551 @@
+From 99f3ea3b4a2ac1b4285e3f42e00fb1deb4b1fffa Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E080: decode-step idle parts behind VLLM_MEOW_GFULL (skew,
+ argmax, ple_early)
+
+skew: the E058 compare runs on a schedule; argmax: a Triton row max for the draft head's
+vocab-shard argmax; ple_early: PLE rows are staged right after the input ids, with the n-gram
+context built in one launch. VLLM_MEOW_GFULL=1 turns on all three.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E080.
+---
+ vllm/meow_gfull.py                            |  73 +++++++++
+ .../model_executor/layers/logits_processor.py |  15 +-
+ vllm/model_executor/layers/meow_argmax.py     | 138 ++++++++++++++++++
+ .../models/qwen4_exp/nvidia/meow_ngram_ctx.py |  61 ++++++++
+ vllm/models/qwen4_exp/nvidia/model_state.py   |  60 +++++++-
+ vllm/v1/worker/gpu/meow_tp_bcast.py           |  26 +++-
+ vllm/v1/worker/gpu/model_runner.py            |  14 +-
+ 7 files changed, 378 insertions(+), 9 deletions(-)
+ create mode 100644 vllm/meow_gfull.py
+ create mode 100644 vllm/model_executor/layers/meow_argmax.py
+ create mode 100644 vllm/models/qwen4_exp/nvidia/meow_ngram_ctx.py
+
+diff --git a/vllm/meow_gfull.py b/vllm/meow_gfull.py
+new file mode 100644
+index 0000000..fb0c1df
+--- /dev/null
++++ b/vllm/meow_gfull.py
+@@ -0,0 +1,73 @@
++# E080: decode-step idle parts for Qwen4-35B-A3B on TP2 with MTP.
++#
++# Switch: VLLM_MEOW_GFULL, read once at import. Unset or "0" = upstream behaviour everywhere.
++# "1" = every part below; or a comma list of part names.
++#   skew      ranks != 0 compare their own sampler result and drafts with rank 0's (E058 counters,
++#             vllm/v1/worker/gpu/meow_tp_bcast.py) only on every VLLM_MEOW_GFULL_SKEW_EVERY-th call
++#             (default 256) instead of every step. The broadcast itself is unchanged. The compare is
++#             26 eager ops on rank 1 only, which made rank 0 wait about 100 us per step at the next
++#             all-reduce (profiler traces).
++#   argmax    the draft head's vocab-shard argmax (LogitsProcessor.get_top_tokens) uses a two-launch
++#             Triton row max (vllm/model_executor/layers/meow_argmax.py) instead of one
++#             torch reduce_kernel of about 33 us. Same value and index as torch.max(dim=-1):
++#             ties take the lowest index, NaN counts as the largest value.
++#   ple_early the PLE n-gram context (one Triton launch instead of about ten torch ops), ids,
++#             their D2H and the side-stream row read start right after the step's input ids are
++#             built, before the attention metadata, mamba pre-copy and embedding work, so the read
++#             overlaps that work (only with VLLM_MEOW_PLE_OVERLAP=1; otherwise inactive).
++import os
++
++PART_NAMES = ("skew", "argmax", "ple_early")
++
++
++def _parse(raw: str) -> frozenset[str]:
++    raw = raw.strip()
++    if raw in ("", "0"):
++        return frozenset()
++    if raw == "1":
++        return frozenset(PART_NAMES)
++    parts = frozenset(p.strip() for p in raw.split(",") if p.strip())
++    unknown = parts - set(PART_NAMES)
++    if unknown:
++        raise ValueError(
++            f"VLLM_MEOW_GFULL: unknown part(s) {sorted(unknown)}; known: {PART_NAMES}"
++        )
++    return parts
++
++
++PARTS = _parse(os.environ.get("VLLM_MEOW_GFULL", "0"))
++SKEW = "skew" in PARTS
++ARGMAX = "argmax" in PARTS
++PLE_EARLY = "ple_early" in PARTS
++SKEW_EVERY = max(1, int(os.environ.get("VLLM_MEOW_GFULL_SKEW_EVERY", "256")))
++# Tests only: use the Triton row max in eager calls too (the engine uses it during graph capture).
++ARGMAX_EAGER = os.environ.get("VLLM_MEOW_GFULL_ARGMAX_EAGER", "0") == "1"
++
++
++def describe() -> str:
++    """One startup line (empty when the switch is off)."""
++    if not PARTS:
++        return ""
++    bits = []
++    if SKEW:
++        bcast = os.environ.get("VLLM_MEOW_TP_SAMPLE_BCAST", "0") == "1"
++        bits.append(
++            f"skew (E058 compare every {SKEW_EVERY} calls on ranks != 0"
++            + ("" if bcast else "; no effect: VLLM_MEOW_TP_SAMPLE_BCAST unset")
++            + ")"
++        )
++    if ARGMAX:
++        bits.append("argmax (Triton row max for the draft local argmax)")
++    if PLE_EARLY:
++        overlap = (
++            os.environ.get("VLLM_MEOW_PLE_ASYNC", "0") == "1"
++            and os.environ.get("VLLM_MEOW_PLE_OVERLAP", "0") == "1"
++        )
++        bits.append(
++            "ple_early (n-gram context in one launch, PLE ids/D2H/read right after the "
++            f"input ids; {'active' if overlap else 'INACTIVE: needs VLLM_MEOW_PLE_OVERLAP=1'})"
++        )
++    return (
++        f"meow E080 gfull on (VLLM_MEOW_GFULL={os.environ.get('VLLM_MEOW_GFULL')}): "
++        + "; ".join(bits)
++    )
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 4be952a..34038da 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -25,6 +25,10 @@ from vllm.utils.flashinfer import has_flashinfer
+ 
+ logger = init_logger(__name__)
+ 
++# E080 (VLLM_MEOW_GFULL=argmax): Triton row max for the local-argmax draft path.
++from vllm.meow_gfull import ARGMAX as _MEOW_GFULL_ARGMAX  # noqa: E402
++from vllm.meow_gfull import ARGMAX_EAGER as _MEOW_GFULL_ARGMAX_EAGER  # noqa: E402
++
+ 
+ @cache
+ def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | None:
+@@ -245,7 +249,16 @@ class LogitsProcessor(PluggableLayer):
+ 
+         self._mask_outside_vocab(logits, lm_head)
+ 
+-        local_max_vals, local_max_indices = logits.max(dim=-1)
++        if _MEOW_GFULL_ARGMAX and (
++            _MEOW_GFULL_ARGMAX_EAGER or torch.cuda.is_current_stream_capturing()
++        ):
++            # E080: same indices and values as logits.max(dim=-1) in two short launches;
++            # only inside CUDA graph capture (eager Triton launches cost more CPU time).
++            from vllm.model_executor.layers.meow_argmax import row_max
++
++            local_max_vals, local_max_indices = row_max(logits)
++        else:
++            local_max_vals, local_max_indices = logits.max(dim=-1)
+ 
+         # Convert shard-local indices to global vocab indices.
+         vocab_start = lm_head.shard_indices.org_vocab_start_index
+diff --git a/vllm/model_executor/layers/meow_argmax.py b/vllm/model_executor/layers/meow_argmax.py
+new file mode 100644
+index 0000000..4fc26bb
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_argmax.py
+@@ -0,0 +1,138 @@
++# E080: row max with index for the draft head's vocab-shard argmax.
++#
++# torch.max(x, dim=-1) on a [M, 124160] BF16 shard runs as one reduce_kernel of 33-36 us on an
++# RTX 3090 (profiler traces, M 1-24): it reads at most 6 MB, so it is launch- and latency-bound.
++# This is two launches: stage 1 splits each row into chunks of CHUNK columns (one program per
++# row and chunk), stage 2 reduces a row's chunk results. Semantics follow ATen's MaxOps
++# (GreaterOrNan): the largest value wins, equal values keep the lowest index (so -0.0 and +0.0
++# tie), NaN is larger than any number, and among NaNs the lowest index wins. The value returned
++# is the element at the chosen index, so values and indices are bit-identical to torch.max.
++# Used only under VLLM_MEOW_GFULL=argmax (vllm/meow_gfull.py).
++import torch
++
++from vllm.triton_utils import tl, triton
++
++BLOCK = 1024
++ITERS = 4
++CHUNK = BLOCK * ITERS
++# Stage 2 reduces all chunks of a row in one single-warp program: keep it at 1024 chunks or fewer
++# (4,194,304 columns; the engine's vocab shard is 124,160 = 31 chunks); wider rows use torch.max.
++_MAX_COLS = 1024 * CHUNK
++
++
++@triton.jit
++def _row_max_stage1(
++    x_ptr,
++    stride_row,
++    n_cols,
++    part_val_ptr,
++    part_idx_ptr,
++    part_nan_ptr,
++    n_chunks,
++    BLOCK: tl.constexpr,
++    ITERS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    chunk = tl.program_id(1)
++    big = 2147483647
++    best_v = tl.full((), float("-inf"), tl.float32)
++    best_i = tl.full((), big, tl.int32)
++    nan_i = tl.full((), big, tl.int32)
++    offs0 = tl.arange(0, BLOCK)
++    base = chunk * (BLOCK * ITERS)
++    for it in tl.static_range(ITERS):
++        offs = base + it * BLOCK + offs0
++        mask = offs < n_cols
++        v = tl.load(
++            x_ptr + row.to(tl.int64) * stride_row + offs, mask=mask, other=float("-inf")
++        ).to(tl.float32)
++        isnan = (v != v) & mask
++        nan_i = tl.minimum(nan_i, tl.min(tl.where(isnan, offs, big), axis=0))
++        vv = tl.where(isnan, float("-inf"), v)
++        m = tl.max(vv, axis=0)
++        i = tl.min(tl.where(mask & (vv == m), offs, big), axis=0)
++        upd = (i < big) & ((m > best_v) | (best_i == big))
++        best_v = tl.where(upd, m, best_v)
++        best_i = tl.where(upd, i, best_i)
++    out = row * n_chunks + chunk
++    tl.store(part_val_ptr + out, best_v)
++    tl.store(part_idx_ptr + out, best_i)
++    tl.store(part_nan_ptr + out, nan_i)
++
++
++@triton.jit
++def _row_max_stage2(
++    x_ptr,
++    stride_row,
++    part_val_ptr,
++    part_idx_ptr,
++    part_nan_ptr,
++    n_chunks,
++    out_val_ptr,
++    out_idx_ptr,
++    BLOCK_C: tl.constexpr,
++):
++    row = tl.program_id(0)
++    big = 2147483647
++    c = tl.arange(0, BLOCK_C)
++    cm = c < n_chunks
++    pv = tl.load(part_val_ptr + row * n_chunks + c, mask=cm, other=float("-inf"))
++    pi = tl.load(part_idx_ptr + row * n_chunks + c, mask=cm, other=big)
++    pn = tl.load(part_nan_ptr + row * n_chunks + c, mask=cm, other=big)
++    nan_i = tl.min(pn, axis=0)
++    m = tl.max(pv, axis=0)
++    i = tl.min(tl.where(cm & (pi < big) & (pv == m), pi, big), axis=0)
++    idx = tl.where(nan_i < big, nan_i, i)
++    idx = tl.where(idx < big, idx, 0)
++    val = tl.load(x_ptr + row.to(tl.int64) * stride_row + idx)
++    tl.store(out_val_ptr + row, val)
++    tl.store(out_idx_ptr + row, idx.to(tl.int64))
++
++
++def supported(x: torch.Tensor) -> bool:
++    return (
++        x.is_cuda
++        and x.dim() == 2
++        and x.shape[0] > 0
++        and 0 < x.shape[1] <= _MAX_COLS
++        and x.stride(1) == 1
++        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
++    )
++
++
++def row_max(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """(values, indices) as torch.max(x, dim=-1) for a 2-D tensor with contiguous rows."""
++    if not supported(x):
++        return x.max(dim=-1)
++    m, n = x.shape
++    n_chunks = triton.cdiv(n, CHUNK)
++    part_val = torch.empty((m, n_chunks), dtype=torch.float32, device=x.device)
++    part_idx = torch.empty((m, n_chunks), dtype=torch.int32, device=x.device)
++    part_nan = torch.empty((m, n_chunks), dtype=torch.int32, device=x.device)
++    out_val = torch.empty((m,), dtype=x.dtype, device=x.device)
++    out_idx = torch.empty((m,), dtype=torch.int64, device=x.device)
++    _row_max_stage1[(m, n_chunks)](
++        x,
++        x.stride(0),
++        n,
++        part_val,
++        part_idx,
++        part_nan,
++        n_chunks,
++        BLOCK=BLOCK,
++        ITERS=ITERS,
++        num_warps=4,
++    )
++    _row_max_stage2[(m,)](
++        x,
++        x.stride(0),
++        part_val,
++        part_idx,
++        part_nan,
++        n_chunks,
++        out_val,
++        out_idx,
++        BLOCK_C=max(16, triton.next_power_of_2(n_chunks)),
++        num_warps=1,
++    )
++    return out_val, out_idx
+diff --git a/vllm/models/qwen4_exp/nvidia/meow_ngram_ctx.py b/vllm/models/qwen4_exp/nvidia/meow_ngram_ctx.py
+new file mode 100644
+index 0000000..57e9e8d
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/meow_ngram_ctx.py
+@@ -0,0 +1,61 @@
++# E080 (VLLM_MEOW_GFULL=ple_early): the PLE n-gram context of one step in
++# one launch. Same int32 result as Qwen4ExpModelState._prepare_ngram_context, which runs about
++# ten small torch ops (fill, index, add, compare, clamp, gather, where, copy) every step in front
++# of the PLE ids D2H.
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _ngram_ctx_kernel(
++    ctx_ptr,
++    idx_mapping_ptr,
++    num_computed_ptr,
++    all_tok_ptr,
++    all_tok_stride,
++    num_reqs,
++    eos,
++    L: tl.constexpr,
++    BLOCK_L: tl.constexpr,
++):
++    r = tl.program_id(0)
++    j = tl.arange(0, BLOCK_L)
++    jm = j < L
++    if r < num_reqs:
++        req = tl.load(idx_mapping_ptr + r).to(tl.int64)
++        end = tl.load(num_computed_ptr + req).to(tl.int64)
++        t = end - L + j
++        valid = jm & (t >= 0)
++        tok = tl.load(all_tok_ptr + req * all_tok_stride + tl.maximum(t, 0), mask=valid, other=0)
++        val = tl.where(valid, tok.to(tl.int64), eos)
++    else:
++        val = tl.full((BLOCK_L,), eos, tl.int64)
++    tl.store(ctx_ptr + r * L + j, val.to(tl.int32), mask=jm)
++
++
++def prepare_ngram_context(
++    context: torch.Tensor,
++    idx_mapping: torch.Tensor,
++    num_computed_tokens: torch.Tensor,
++    all_token_ids: torch.Tensor,
++    num_reqs: int,
++    eos: int,
++) -> torch.Tensor:
++    """Fill context [max_reqs, L] (int32, contiguous) in place; rows >= num_reqs get eos."""
++    rows, L = context.shape
++    assert context.is_contiguous() and context.dtype == torch.int32
++    assert all_token_ids.stride(1) == 1
++    _ngram_ctx_kernel[(rows,)](
++        context,
++        idx_mapping,
++        num_computed_tokens,
++        all_token_ids,
++        all_token_ids.stride(0),
++        num_reqs,
++        eos,
++        L=L,
++        BLOCK_L=max(2, triton.next_power_of_2(L)),
++        num_warps=1,
++    )
++    return context
+diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
+index 7c8dbfa..e6d0af9 100644
+--- a/vllm/models/qwen4_exp/nvidia/model_state.py
++++ b/vllm/models/qwen4_exp/nvidia/model_state.py
+@@ -13,6 +13,9 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+ from vllm.v1.worker.gpu.states import RequestState
+ 
++from vllm import meow_gfull as _meow_gfull
++
++from . import ple_meow as _ple_meow
+ from .ngram_embedding import (
+     Qwen4ExpNGramEmbedding,
+     Qwen4ExpPLEHostStagedEmbedding,
+@@ -75,6 +78,18 @@ class Qwen4ExpModelState(MambaHybridModelState):
+     ) -> torch.Tensor:
+         num_reqs = input_batch.num_reqs
+         context = self.ngram_context
++        if _meow_gfull.PLE_EARLY and _ple_meow.OVERLAP and context.is_cuda:
++            # E080 ple_early: the same int32 context in one launch.
++            from .meow_ngram_ctx import prepare_ngram_context
++
++            return prepare_ngram_context(
++                context,
++                input_batch.idx_mapping,
++                req_states.num_computed_tokens.gpu,
++                req_states.all_token_ids.gpu,
++                num_reqs,
++                self.ngram_eos_token_id,
++            )
+         context.fill_(self.ngram_eos_token_id)
+         if num_reqs == 0:
+             return context
+@@ -96,6 +111,24 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         )
+         return context
+ 
++    def meow_stage_early(
++        self,
++        input_batch: InputBatch,
++        req_states: RequestState,
++    ) -> None:
++        """E080 (VLLM_MEOW_GFULL=ple_early): run the PLE part of prepare_inputs right
++        after the runner built the input ids, so the side-stream row read starts before
++        the attention metadata, mamba pre-copy and embedding work. Only with
++        VLLM_MEOW_PLE_OVERLAP=1, where staging never blocks the compute stream or the CPU.
++        prepare_inputs then reuses the result for the same input_batch."""
++        self._meow_early_batch = self._meow_early_out = None
++        if not (
++            self.uses_ngram_embedding and self.host_staged_modules and _ple_meow.OVERLAP
++        ):
++            return
++        self._meow_early_out = self._meow_ple_inputs(input_batch, req_states)
++        self._meow_early_batch = input_batch
++
+     def prepare_inputs(
+         self,
+         input_batch: InputBatch,
+@@ -105,6 +138,27 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         if not self.uses_ngram_embedding:
+             return model_inputs
+ 
++        if getattr(self, "_meow_early_batch", None) is input_batch:
++            # E080 ple_early: staged already for this batch.
++            query_start_loc, ngram_context = self._meow_early_out
++            self._meow_early_batch = self._meow_early_out = None
++        else:
++            self._meow_early_batch = self._meow_early_out = None
++            query_start_loc, ngram_context = self._meow_ple_inputs(
++                input_batch, req_states
++            )
++        model_inputs.update(
++            query_start_loc=query_start_loc,
++            ngram_context=ngram_context,
++        )
++        return model_inputs
++
++    def _meow_ple_inputs(
++        self,
++        input_batch: InputBatch,
++        req_states: RequestState,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """PLE inputs and host-row staging of one step (upstream prepare_inputs body)."""
+         num_reqs_padded = input_batch.num_reqs_after_padding
+         query_start_loc = self.ple_query_start_loc
+         query_start_loc[: num_reqs_padded + 1].copy_(input_batch.query_start_loc)
+@@ -118,11 +172,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
+                 query_start_loc,
+                 ngram_context,
+             )
+-        model_inputs.update(
+-            query_start_loc=query_start_loc,
+-            ngram_context=ngram_context,
+-        )
+-        return model_inputs
++        return query_start_loc, ngram_context
+ 
+     def prepare_dummy_inputs(
+         self,
+diff --git a/vllm/v1/worker/gpu/meow_tp_bcast.py b/vllm/v1/worker/gpu/meow_tp_bcast.py
+index 3012206..62241a1 100644
+--- a/vllm/v1/worker/gpu/meow_tp_bcast.py
++++ b/vllm/v1/worker/gpu/meow_tp_bcast.py
+@@ -10,6 +10,8 @@ import os
+ 
+ import torch
+ 
++from vllm import meow_gfull as _gf
++
+ ON = os.environ.get("VLLM_MEOW_TP_SAMPLE_BCAST", "0") == "1"
+ 
+ 
+@@ -19,6 +21,26 @@ class Counters:
+     def __init__(self):
+         self.t = None
+         self.steps = 0
++        # E080 (VLLM_MEOW_GFULL=skew): calls per kind, to compare only every SKEW_EVERY-th call.
++        self.calls = [0, 0]
++
++    def counting(self, kind):
++        """E080: whether this call compares (kind 0 sampler, 1 drafts). Always True without skew."""
++        if not _gf.SKEW:
++            return True
++        self.calls[kind] += 1
++        return self.calls[kind] % _gf.SKEW_EVERY == 1 or _gf.SKEW_EVERY == 1
++
++    def log_due(self, steps_before):
++        """E080: whether the runner's E058 log line is due after a bcast_sampler call.
++        Only on a call that compared (steps moved). Without skew: every 2000 compares, as before.
++        With skew the compares are SKEW_EVERY calls apart, so every 2000 // SKEW_EVERY compares
++        (about every 2000 calls); before this, steps stayed at 1 for SKEW_EVERY calls and the
++        line (with a .tolist() device sync) was logged on each of them."""
++        if self.steps == steps_before:
++            return False
++        every = max(1, 2000 // _gf.SKEW_EVERY) if _gf.SKEW else 2000
++        return every == 1 or self.steps % every == 1
+ 
+     def add(self, device, i, rows):
+         if self.t is None:
+@@ -36,7 +58,7 @@ def bcast_drafts(tp, draft_tokens, cnt):
+     if tp.world_size == 1:
+         return draft_tokens
+     buf = draft_tokens if draft_tokens.is_contiguous() else draft_tokens.contiguous()
+-    own = buf.clone() if tp.rank_in_group != 0 else None
++    own = buf.clone() if tp.rank_in_group != 0 and cnt.counting(1) else None
+     tp.broadcast(buf, src=0)
+     if own is not None:
+         cnt.add(buf.device, 2, (own != buf).reshape(buf.shape[0], -1).any(dim=1))
+@@ -55,7 +77,7 @@ def bcast_sampler(tp, so, cnt):
+     n, r, q = a * w, ns.numel(), nr.numel()
+     buf = torch.cat([st2.reshape(-1).to(torch.int64), ns.reshape(-1).to(torch.int64),
+                      nr.reshape(-1).to(torch.int64)])
+-    own = buf.clone() if tp.rank_in_group != 0 else None
++    own = buf.clone() if tp.rank_in_group != 0 and cnt.counting(0) else None
+     tp.broadcast(buf, src=0)
+     if own is not None:
+         k = min(a, r)
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 80d7cdd..ffab7a8 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -210,6 +210,9 @@ from vllm.v1.worker.gpu import meow_tp_bcast as _meow_tpb  # noqa: E402
+ 
+ _MEOW_TP_SAMPLE_BCAST = _meow_tpb.ON
+ 
++# E080: decode idle parts (off unless VLLM_MEOW_GFULL is set).
++from vllm import meow_gfull as _meow_gfull  # noqa: E402
++
+ 
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+@@ -256,6 +259,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+         self.output_copy_stream = new_d2h_stream(self.device)
+         self._meow_tp_cnt = _meow_tpb.Counters()  # E058 counters (ranks other than 0)
++        if _meow_gfull.PARTS:
++            logger.info(_meow_gfull.describe())
+         if current_platform.is_confidential_compute():
+             install_conf_compute_copy_patches()
+ 
+@@ -1828,8 +1833,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         ):
+             from vllm.distributed import get_tp_group
+ 
++            steps_before = self._meow_tp_cnt.steps
+             _meow_tpb.bcast_sampler(get_tp_group(), sampler_output, self._meow_tp_cnt)
+-            if self._meow_tp_cnt.steps % 2000 == 1:
++            if self._meow_tp_cnt.log_due(steps_before):
+                 logger.info(
+                     "E058 TP broadcast: steps=%d sample_steps_differed=%d "
+                     "sample_reqs_differed=%d draft_steps_differed=%d "
+@@ -1984,6 +1990,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             input_batch = self.prepare_inputs(
+                 scheduler_output, batch_req_state, batch_desc, num_active_loras
+             )
++            if _meow_gfull.PLE_EARLY:
++                # E080: start the PLE n-gram ids D2H and the side-stream row read now,
++                # before the metadata and embedding work below (model_state skips it later).
++                early = getattr(self.model_state, "meow_stage_early", None)
++                if early is not None:
++                    early(input_batch, self.req_states)
+             block_tables, slot_mappings = self.prepare_attn(input_batch)
+             # Mamba prefix-cache pre-copy: migrate recurrent state across block
+             # boundaries before the forward. Runs only on real batches, and

@@ -1,0 +1,674 @@
+From c7ebafb87469b0ddf2e63107002e39fdafe4543c Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E071: hyper-connection ops fused into the dense GEMM
+ epilogues behind VLLM_MEOW_DENSE_EPI=1
+
+With VLLM_MEOW_DENSE_GEMM=1: HC silu fused into the down GEMM, HC gate-mix into the up GEMM.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E071.
+---
+ vllm/model_executor/layers/meow_dense_epi.py  | 541 ++++++++++++++++++
+ vllm/model_executor/layers/meow_dense_gemm.py |   5 +
+ .../qwen4_exp/nvidia/hyperconnection.py       |  51 +-
+ 3 files changed, 596 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/model_executor/layers/meow_dense_epi.py
+
+diff --git a/vllm/model_executor/layers/meow_dense_epi.py b/vllm/model_executor/layers/meow_dense_epi.py
+new file mode 100644
+index 0000000..7438a40
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_dense_epi.py
+@@ -0,0 +1,541 @@
++# SPDX-License-Identifier: Apache-2.0
++"""meow E071: HyperConnection elementwise ops fused into the
++skinny-M BF16 GEMM epilogue (Qwen4Exp, NVIDIA model variant, SM86).
++
++Switch: VLLM_MEOW_DENSE_EPI=1, only together with VLLM_MEOW_DENSE_GEMM=1 (read
++at import). Unset: nvidia/hyperconnection.py never imports this module and the
++HC pre-mix runs exactly as before (GEMM, then the Triton kernels _hc_silu_kernel
++and _hc_gate_mix_kernel of models/qwen4_exp/nvidia/ops/hc.py).
++
++Two fused ops, both on the planned (N, K, M) of meow_dense_gemm:
++
++  down_silu: Y = X @ W^T  (W = merged [lowrank + inject + pad, H*HC] or the final
++      mixer's [lowrank, H*HC]); columns [0, SILU_N) then get hc_silu:
++          y  = bf16(sum_k x w)                 rounding 1 (as the GEMM's store)
++          t  = f32(y) / HC
++          out = bf16(t * sigmoid(t))           rounding 2 (as _hc_silu_kernel)
++      columns >= SILU_N (injection logits, pad) are stored as y. Replaces the
++      GEMM + _hc_silu_kernel (one launch and one [M, lowrank] round trip less).
++
++  up_mix: G = L @ Wup^T (Wup [HC*H, lowrank]); out[m, j] = mean over the HC
++      streams s of sigmoid(G[m, s*H + j]) * XN[m, s*H + j]:
++          g_s = bf16(sum_k l w)                rounding 1 (as the GEMM's store)
++          acc = 0; for s = 0..HC-1: acc += sigmoid(f32(g_s)) * f32(xn_s)
++          out = bf16(acc / HC)                 rounding 2 (as _hc_gate_mix_kernel)
++      Replaces the GEMM + _hc_gate_mix_kernel; G is never written to memory.
++
++The fp32 code after rounding 1 is the same Triton source as the kernels in
++ops/hc.py (tl.sigmoid, the same operation order, the same HC constexpr), built
++by the same Triton; the GPU check compares bit for bit against GEMM + ops/hc.py.
++The GEMM part uses the meow_dense_gemm plan of the same weight (same BLOCK_K and
++SPLIT_K, so each output element sums its K products in the same order as the
++unfused op: the fused result equals the unfused meow result bit for bit).
++
++up_mix grid: (cdiv(H, BLOCK_N), HC * SPLIT_K): program (n, s*SPLIT_K + ks)
++computes stream s's gate tile over K slice ks and stores the fp32 partial to the
++split-K workspace; the last of the HC*SPLIT_K programs of column block n (ticket
++on a per-block counter, CTA barrier + gpu-scope acq_rel atomic, as in
++meow_dense_gemm) sums each stream's partials in order ks = 0.., rounds, and
++mixes the streams in order s = 0..HC-1. Same CTA count as the unfused up GEMM.
++Deterministic: no order depends on which program finishes first.
++
++Scratch: own per-device pool of _SLOTS slots (one per CUDA stream), allocated
++and zeroed outside graph capture at the first marked HC layer, sized for every
++tagged HC shape's plan; a call that needs more outside capture replaces it with a
++larger pool (the old one stays referenced for graphs captured on it); during
++capture a call that does not fit runs unfused. Otherwise the same rules as
++meow_dense_gemm._Scratch.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++ON = (os.environ.get("VLLM_MEOW_DENSE_EPI", "0") == "1"
++      and os.environ.get("VLLM_MEOW_DENSE_GEMM", "0") == "1")
++_SLOTS = 8
++
++MODE_SILU = 1
++MODE_MIX = 2
++
++
++@triton.jit
++def _meow_dense_epi_kernel(
++    x_ptr,
++    w_ptr,
++    y_ptr,
++    xn_ptr,
++    ws_ptr,
++    cnt_ptr,
++    M,
++    N,
++    stride_xm,
++    stride_wn,
++    stride_ym,
++    stride_xnm,
++    k_per,
++    N_PAD,
++    SILU_N,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++    MODE: tl.constexpr,
++    HC: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_1 = tl.program_id(1)
++    if MODE == 2:
++        stream = pid_1 // SPLIT_K
++        pid_k = pid_1 % SPLIT_K
++        w_row0 = stream * N
++    else:
++        stream = 0
++        pid_k = pid_1
++        w_row0 = 0
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    mask_m = offs_m < M
++    mask_n = offs_n < N
++    k0 = pid_k * k_per
++    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + (k0 + offs_k)[None, :]
++    w_ptrs = w_ptr + (w_row0 + offs_n)[:, None] * stride_wn + (k0 + offs_k)[None, :]
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(0, k_per, BLOCK_K):
++        x = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
++        w = tl.load(w_ptrs, mask=mask_n[:, None], other=0.0)
++        acc = tl.dot(x, tl.trans(w), acc)
++        x_ptrs += BLOCK_K
++        w_ptrs += BLOCK_K
++
++    mask_mn = mask_m[:, None] & mask_n[None, :]
++    y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :]
++    if MODE == 1 and SPLIT_K == 1:
++        # rounding 1 (GEMM store), then _hc_silu_kernel's fp32 code, rounding 2
++        v = acc.to(y_ptr.dtype.element_ty).to(tl.float32)
++        t = v / HC
++        s_val = t * tl.sigmoid(t)
++        out = tl.where((offs_n < SILU_N)[None, :], s_val, v)
++        tl.store(y_ptrs, out.to(y_ptr.dtype.element_ty), mask=mask_mn)
++    else:
++        part = ws_ptr + offs_m[:, None] * N_PAD + offs_n[None, :]
++        tl.store(part + pid_1 * (BLOCK_M * N_PAD), acc, mask=mask_m[:, None])
++        tl.debug_barrier()
++        if MODE == 2:
++            n_arrive = HC * SPLIT_K
++        else:
++            n_arrive = SPLIT_K
++        ticket = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
++        if ticket == n_arrive - 1:
++            if MODE == 1:
++                total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++                for s in range(SPLIT_K):
++                    total += tl.load(part + s * (BLOCK_M * N_PAD), mask=mask_m[:, None],
++                                     other=0.0, cache_modifier=".cg")
++                v = total.to(y_ptr.dtype.element_ty).to(tl.float32)
++                t = v / HC
++                s_val = t * tl.sigmoid(t)
++                out = tl.where((offs_n < SILU_N)[None, :], s_val, v)
++                tl.store(y_ptrs, out.to(y_ptr.dtype.element_ty), mask=mask_mn)
++            else:
++                mix = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++                for hs in tl.static_range(HC):
++                    total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++                    for s in range(SPLIT_K):
++                        total += tl.load(part + (hs * SPLIT_K + s) * (BLOCK_M * N_PAD),
++                                         mask=mask_m[:, None], other=0.0,
++                                         cache_modifier=".cg")
++                    # rounding 1 (the unfused GEMM's bf16 gate), then the code of
++                    # _hc_gate_mix_kernel: acc += sigmoid(g) * x, in stream order
++                    g = total.to(y_ptr.dtype.element_ty)
++                    xv = tl.load(xn_ptr + offs_m[:, None] * stride_xnm
++                                 + (hs * N + offs_n)[None, :], mask=mask_mn, other=0.0)
++                    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++                mix /= HC
++                tl.store(y_ptrs, mix.to(y_ptr.dtype.element_ty), mask=mask_mn)
++            tl.atomic_xchg(cnt_ptr + pid_n, 0, sem="relaxed", scope="gpu")
++
++
++# ---------------------------------------------------------------- plans
++
++
++@triton.jit
++def _meow_hc_upmix4_kernel(
++    x_ptr,
++    w_ptr,
++    y_ptr,
++    xn_ptr,
++    M,
++    N,
++    K,
++    stride_xm,
++    stride_wn,
++    stride_ym,
++    stride_xnm,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    """HC up GEMM + hc_gate_mix for HC = 4 without split-K or ticket: one program
++    owns output columns [pid*BN, pid*BN+BN) and computes the four streams' gate
++    tiles itself (four accumulators, the x tile loaded once per K step). Each gate
++    element sums its K products in the same order as the split-K-1 GEMM (tl.dot
++    from zero over BLOCK_K steps in K order), then rounding 1 (bf16 gate) and the
++    code of _hc_gate_mix_kernel in stream order, rounding 2."""
++    pid_n = tl.program_id(0)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    mask_m = offs_m < M
++    mask_n = offs_n < N
++    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :]
++    w_ptrs = w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :]
++    w_step = N * stride_wn
++    acc0 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    acc1 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    acc2 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    acc3 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(0, K, BLOCK_K):
++        x = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
++        w0 = tl.load(w_ptrs, mask=mask_n[:, None], other=0.0)
++        w1 = tl.load(w_ptrs + w_step, mask=mask_n[:, None], other=0.0)
++        w2 = tl.load(w_ptrs + 2 * w_step, mask=mask_n[:, None], other=0.0)
++        w3 = tl.load(w_ptrs + 3 * w_step, mask=mask_n[:, None], other=0.0)
++        acc0 = tl.dot(x, tl.trans(w0), acc0)
++        acc1 = tl.dot(x, tl.trans(w1), acc1)
++        acc2 = tl.dot(x, tl.trans(w2), acc2)
++        acc3 = tl.dot(x, tl.trans(w3), acc3)
++        x_ptrs += BLOCK_K
++        w_ptrs += BLOCK_K
++    mask_mn = mask_m[:, None] & mask_n[None, :]
++    xb = xn_ptr + offs_m[:, None] * stride_xnm + offs_n[None, :]
++    mix = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    g = acc0.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    g = acc1.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb + N, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    g = acc2.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb + 2 * N, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    g = acc3.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb + 3 * N, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    mix /= 4
++    tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :],
++             mix.to(y_ptr.dtype.element_ty), mask=mask_mn)
++
++
++# Up+gate-mix without split-K (HC = 4): plan BLOCK_M -> (BLOCK_N, BLOCK_K, warps,
++# stages). Used for every M whose GEMM plan has SPLIT_K == 1 (all sm86 up plans).
++# From a bench on one RTX 3090 (sm86, 2026-12-04, 18
++# variants, all bit-identical to round 1): mean us per call over the M of each
++# class, round 1 (GEMM + hc_gate_mix) -> fused: BLOCK_M 16 (M 1-16) 8.19 -> 7.63,
++# 32 (M 17-32) 8.88 -> 8.16, 64 (M 33-64) 10.65 -> 9.49. The split-K ticket kernel
++# (MODE 2) measured 8.3 / 11.1 / 28.9 there. None = keep MODE 2.
++UP4: dict[int, tuple[int, int, int, int] | None] = {16: (32, 64, 4, 4), 32: (16, 32, 2, 3),
++                                                     64: (16, 32, 2, 3)}
++
++
++def _gemm_plan(n: int, k: int, m: int):
++    from vllm.model_executor.layers.meow_dense_gemm import plan_for
++
++    return plan_for(n, k, m)
++
++
++def down_cfg(w: torch.Tensor, m: int):
++    """Config of the fused down+silu at M (the GEMM plan of w), or None."""
++    cfg = _gemm_plan(int(w.shape[0]), int(w.shape[1]), m)
++    if cfg is None or not cfg[6]:
++        return None
++    return cfg
++
++
++def up_cfg(w: torch.Tensor, m: int, hc: int):
++    """Config of the fused up+gate-mix at M, or None. Same BLOCK_M/N/K, SPLIT_K,
++    warps and stages as the GEMM plan of w (CTA count = the unfused GEMM's)."""
++    n, k = int(w.shape[0]), int(w.shape[1])
++    cfg = _gemm_plan(n, k, m)
++    if cfg is None or not cfg[6] or n % hc:
++        return None
++    bn = cfg[1]
++    if (n // hc) % bn:
++        return None
++    return cfg
++
++
++def up4_cfg(w: torch.Tensor, m: int, hc: int):
++    """(BLOCK_M, BLOCK_N, BLOCK_K, warps, stages) of the ticket-free up kernel at M,
++    or None (HC != 4, no plan, plan with split-K > 1, no UP4 entry, shape not tiled)."""
++    n, k = int(w.shape[0]), int(w.shape[1])
++    cfg = _gemm_plan(n, k, m)
++    if hc != 4 or cfg is None or not cfg[6] or cfg[3] != 1 or n % hc:
++        return None
++    c = UP4.get(cfg[0])
++    if c is None:
++        return None
++    bn, bk, nw, ns = c
++    if (n // hc) % bn or k % bk:
++        return None
++    return cfg[0], bn, bk, nw, ns
++
++
++# ---------------------------------------------------------------- scratch
++
++
++class _Scratch:
++    def __init__(self, device: torch.device, ws: int, cnt: int) -> None:
++        ws = triton.cdiv(ws, 64) * 64
++        cnt = triton.cdiv(cnt, 64) * 64
++        self.ws = torch.empty((_SLOTS, ws), dtype=torch.float32, device=device)
++        self.cnt = torch.zeros((_SLOTS, cnt), dtype=torch.int32, device=device)
++        self.by_stream: dict[int, int] = {}
++        self.full_logged = False
++
++    def slot(self, stream: int) -> int | None:
++        s = self.by_stream.get(stream)
++        if s is None and len(self.by_stream) < _SLOTS:
++            s = len(self.by_stream)
++            self.by_stream[stream] = s
++        return s
++
++
++_scratch: dict[int, _Scratch] = {}
++
++
++# [N, K] -> (kind, hc) of every HC linear tagged by register(); sizes the pool.
++_REG: dict[tuple[int, int], tuple[str, int]] = {}
++
++
++def _scratch_sizes() -> tuple[int, int]:
++    """Largest workspace / counter use of the tagged HC shapes over their plans."""
++    from vllm.model_executor.layers.meow_dense_gemm import _load_plans
++
++    ws, cnt = 1, 1
++    plans = _load_plans()
++    for (n, k), (kind, hc) in _REG.items():
++        for bm, bn, _bk, sk, _w, _s, _dot in plans.get((n, k), {}).values():
++            if kind == "up" and hc == 4 and sk == 1 and UP4.get(bm) is not None:
++                continue  # ticket-free kernel, no workspace
++            if kind == "down" and sk > 1:
++                nb = triton.cdiv(n, bn)
++                ws = max(ws, sk * bm * nb * bn)
++                cnt = max(cnt, nb)
++            elif kind == "up" and n % hc == 0:
++                nb = triton.cdiv(n // hc, bn)
++                ws = max(ws, hc * sk * bm * nb * bn)
++                cnt = max(cnt, nb)
++    return ws, cnt
++
++
++# Pools replaced by a larger one stay referenced: graphs captured earlier keep
++# their pointers into them.
++_retired: list[_Scratch] = []
++
++
++def _scratch_for(device: torch.device, need: tuple[int, int] = (0, 0)) -> _Scratch | None:
++    """The device's pool, (re)allocated outside capture so that it fits `need`
++    and every tagged shape's plan (a shape tagged after the first allocation,
++    e.g. the up linear warmed after the down one, grows the pool)."""
++    sc = _scratch.get(device.index)
++    if sc is not None and need[0] <= sc.ws.shape[1] and need[1] <= sc.cnt.shape[1]:
++        return sc
++    if torch.cuda.is_current_stream_capturing():
++        return sc
++    ws, cnt = _scratch_sizes()
++    ws, cnt = max(ws, need[0]), max(cnt, need[1])
++    if sc is not None:
++        ws, cnt = max(ws, sc.ws.shape[1]), max(cnt, sc.cnt.shape[1])
++    new = _Scratch(device, ws, cnt)
++    if sc is not None:
++        new.by_stream = dict(sc.by_stream)
++        new.full_logged = sc.full_logged
++        _retired.append(sc)
++    _scratch[device.index] = new
++    return new
++
++
++def _need(kind: str, n: int, hc: int, cfg) -> tuple[int, int]:
++    bm, bn, _bk, sk, _w, _s, _dot = cfg
++    if kind == "down":
++        nb = triton.cdiv(n, bn)
++        return (sk * bm * nb * bn, nb) if sk > 1 else (0, 0)
++    nb = triton.cdiv(n // hc, bn)
++    return hc * sk * bm * nb * bn, nb
++
++
++def _slot(x: torch.Tensor, need: tuple[int, int] = (0, 0)):
++    sc = _scratch_for(x.device, need)
++    if sc is None or need[0] > sc.ws.shape[1] or need[1] > sc.cnt.shape[1]:
++        return None  # only during capture, before a pool that fits exists
++    s = sc.slot(torch._C._cuda_getCurrentRawStream(x.device.index))
++    if s is None:
++        if not sc.full_logged:
++            sc.full_logged = True
++            logger.warning("meow E065 dense EPI: more than %d CUDA streams; HC ops on "
++                           "the extra streams run unfused", _SLOTS)
++        return None
++    return sc.ws[s], sc.cnt[s]
++
++
++# ---------------------------------------------------------------- launch
++
++
++def _ok2d(t: torch.Tensor) -> bool:
++    return (t.dim() == 2 and t.is_cuda and t.dtype == torch.bfloat16
++            and t.stride(1) == 1 and t.stride(0) % 16 == 0 and t.data_ptr() % 16 == 0)
++
++
++def _launch_down(x, w, cfg, silu_n: int, hc: int, ws, cnt) -> torch.Tensor:
++    m, k = x.shape
++    n = w.shape[0]
++    bm, bn, bk, sk, nw, ns, _dot = cfg
++    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
++    nb = triton.cdiv(n, bn)
++    _meow_dense_epi_kernel[(nb, sk)](
++        x, w, y, x, ws, cnt, m, n, x.stride(0), w.stride(0), y.stride(0), 0,
++        k // sk, nb * bn, silu_n,
++        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=sk, MODE=MODE_SILU, HC=hc,
++        num_warps=nw, num_stages=ns,
++    )
++    return y
++
++
++def _launch_up4(lr, xn, w, c4) -> torch.Tensor:
++    m, k = lr.shape
++    n = w.shape[0] // 4
++    bm, bn, bk, nw, ns = c4
++    y = torch.empty((m, n), dtype=xn.dtype, device=xn.device)
++    _meow_hc_upmix4_kernel[(n // bn,)](
++        lr, w, y, xn, m, n, k, lr.stride(0), w.stride(0), y.stride(0), xn.stride(0),
++        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=ns,
++    )
++    return y
++
++
++def _launch_up(lr, xn, w, cfg, hc: int, ws, cnt) -> torch.Tensor:
++    m, k = lr.shape
++    n_all = w.shape[0]
++    n = n_all // hc
++    bm, bn, bk, sk, nw, ns, _dot = cfg
++    y = torch.empty((m, n), dtype=xn.dtype, device=xn.device)
++    nb = triton.cdiv(n, bn)
++    _meow_dense_epi_kernel[(nb, hc * sk)](
++        lr, w, y, xn, ws, cnt, m, n, lr.stride(0), w.stride(0), y.stride(0), xn.stride(0),
++        k // sk, nb * bn, 0,
++        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=sk, MODE=MODE_MIX, HC=hc,
++        num_warps=nw, num_stages=ns,
++    )
++    return y
++
++
++_stats = {"down": 0, "up": 0, "logged": -1, "fallback": 0}
++
++
++def _log_summary() -> None:
++    _stats["logged"] = _stats["down"] + _stats["up"]
++    logger.info(
++        "meow E065 dense EPI on (VLLM_MEOW_DENSE_EPI=1): HC down+silu fused on %d "
++        "layers, HC up+gate-mix fused on %d layers (M of the dense GEMM plan; other M "
++        "unfused)", _stats["down"], _stats["up"])
++
++
++def down_silu(x: torch.Tensor, w: torch.Tensor, silu_n: int, hc: int) -> torch.Tensor | None:
++    """Fused HC down GEMM + hc_silu on columns [0, silu_n); None = run unfused."""
++    if _stats["logged"] != _stats["down"] + _stats["up"]:
++        _log_summary()
++    cfg = down_cfg(w, x.shape[0]) if x.dim() == 2 else None
++    if cfg is None or not _ok2d(x) or not w.is_contiguous() or x.shape[1] != w.shape[1]:
++        return None
++    sl = _slot(x, _need("down", w.shape[0], hc, cfg))
++    if sl is None:
++        _stats["fallback"] += 1
++        return None
++    return _launch_down(x, w, cfg, silu_n, hc, *sl)
++
++
++def up_mix(lr: torch.Tensor, xn: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor | None:
++    """Fused HC up GEMM + hc_gate_mix; None = run unfused."""
++    if _stats["logged"] != _stats["down"] + _stats["up"]:
++        _log_summary()
++    m = lr.shape[0]
++    cfg = up_cfg(w, m, hc) if lr.dim() == 2 else None
++    if (cfg is None or not _ok2d(lr) or not _ok2d(xn) or not w.is_contiguous()
++            or lr.shape[1] != w.shape[1] or tuple(xn.shape) != (m, w.shape[0])):
++        return None
++    c4 = up4_cfg(w, m, hc)
++    if c4 is not None:
++        return _launch_up4(lr, xn, w, c4)
++    sl = _slot(lr, _need("up", w.shape[0], hc, cfg))
++    if sl is None:
++        _stats["fallback"] += 1
++        return None
++    return _launch_up(lr, xn, w, cfg, hc, *sl)
++
++
++# ---------------------------------------------------------------- marking
++
++
++def register(layer: torch.nn.Module, kind: str, silu_n: int = 0, hc: int = 0) -> None:
++    """Called by GatedResidual.__init__ (before weights load): tag the linear."""
++    layer.meow_epi = (kind, silu_n, hc)
++    w = getattr(layer, "weight", None)
++    if w is not None and w.dim() == 2:
++        _REG[(int(w.shape[0]), int(w.shape[1]))] = (kind, hc)
++
++
++_warmed: set = set()
++
++
++def warmup(layer: torch.nn.Module) -> None:
++    """Compile and run every planned M of a tagged HC linear once, outside
++    capture (called by meow_dense_gemm.maybe_mark_meow_dense for each marked
++    layer; compiles once per (kind, shape, hc, silu_n))."""
++    tag = getattr(layer, "meow_epi", None)
++    w = getattr(layer, "weight", None)
++    if not ON or tag is None or w is None or not w.is_cuda:
++        return
++    kind, silu_n, hc = tag
++    _stats[kind] += 1
++    key = (kind, tuple(w.shape), hc, silu_n)
++    if key in _warmed:
++        return
++    _warmed.add(key)
++    _REG.setdefault((int(w.shape[0]), int(w.shape[1])), (kind, hc))
++    from vllm.model_executor.layers.meow_dense_gemm import _load_plans
++
++    per_m = _load_plans().get(tuple(w.shape), {})
++    if not per_m:
++        return
++    mmax = max(per_m)
++    if kind == "down":
++        x = torch.zeros((mmax, w.shape[1]), dtype=torch.bfloat16, device=w.device)
++        for m in sorted(per_m):
++            cfg = down_cfg(w, m)
++            sl = None if cfg is None else _slot(w, _need("down", w.shape[0], hc, cfg))
++            if sl is not None:
++                _launch_down(x[:m], w, cfg, silu_n, hc, *sl)
++    elif kind == "up":
++        # lowrank rows come from the merged down output (row stride lowrank +
++        # inject + pad) or the final mixer's down (row stride lowrank): both
++        # multiples of 16 elements, the one specialization warmed up here.
++        lr = torch.zeros((mmax, w.shape[1]), dtype=torch.bfloat16, device=w.device)
++        xn = torch.zeros((mmax, w.shape[0]), dtype=torch.bfloat16, device=w.device)
++        for m in sorted(per_m):
++            c4 = up4_cfg(w, m, hc)
++            if c4 is not None:
++                _launch_up4(lr[:m], xn[:m], w, c4)
++                continue
++            cfg = up_cfg(w, m, hc)
++            sl = None if cfg is None else _slot(w, _need("up", w.shape[0], hc, cfg))
++            if sl is not None:
++                _launch_up(lr[:m], xn[:m], w, cfg, hc, *sl)
+diff --git a/vllm/model_executor/layers/meow_dense_gemm.py b/vllm/model_executor/layers/meow_dense_gemm.py
+index dcb4e9d..4879bf3 100644
+--- a/vllm/model_executor/layers/meow_dense_gemm.py
++++ b/vllm/model_executor/layers/meow_dense_gemm.py
+@@ -344,3 +344,8 @@ def maybe_mark_meow_dense(layer: torch.nn.Module) -> None:
+     layer.meow_dense_gemm = True
+     _stats["layers"] += 1
+     _stats["shapes"][nk] = _stats["shapes"].get(nk, 0) + 1
++    if weight.is_cuda and getattr(layer, "meow_epi", None) is not None:
++        # round 2 (VLLM_MEOW_DENSE_EPI=1): HC linears tagged by GatedResidual
++        from vllm.model_executor.layers import meow_dense_epi
++
++        meow_dense_epi.warmup(layer)
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index f34e618..e59d2e2 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -22,6 +22,8 @@ Typical usage inside a transformer decoder layer::
+     )
+ """
+ 
++import os
++
+ import torch
+ from torch import nn
+ 
+@@ -57,6 +59,16 @@ from .ops.hc import (
+ )
+ 
+ 
++# meow E071: VLLM_MEOW_DENSE_EPI=1 (with VLLM_MEOW_DENSE_GEMM=1)
++# fuses hc_silu into the down GEMM and hc_gate_mix into the up GEMM epilogue
++# (vllm/model_executor/layers/meow_dense_epi.py). Unset: module not imported.
++if os.environ.get("VLLM_MEOW_DENSE_EPI", "0") == "1" and os.environ.get(
++    "VLLM_MEOW_DENSE_GEMM", "0"
++) == "1":
++    from vllm.model_executor.layers import meow_dense_epi as _meow_epi
++else:
++    _meow_epi = None
++
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+ # ---------------------------------------------------------------------------
+@@ -149,6 +161,16 @@ class GatedResidual(nn.Module):
+             return_bias=False,
+         )
+         w_up = self.input_mix_weight_up.weight
++        if _meow_epi is not None:
++            _meow_epi.register(
++                self.input_mix_weight_down_block_inject
++                if use_combine
++                else self.input_mix_weight_down,
++                "down",
++                silu_n=self.hc_lowrank,
++                hc=self.hc_count,
++            )
++            _meow_epi.register(self.input_mix_weight_up, "up", hc=self.hc_count)
+         batch_invariant = envs.VLLM_BATCH_INVARIANT
+         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
+             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
+@@ -184,6 +206,15 @@ class GatedResidual(nn.Module):
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Down projection + SiLU; also returns injection logits if combined."""
+         if not self.use_combine:
++            if _meow_epi is not None and getattr(
++                self.input_mix_weight_down, "meow_dense_gemm", False
++            ):
++                y = _meow_epi.down_silu(
++                    xn, self.input_mix_weight_down.weight, self.hc_lowrank,
++                    self.hc_count,
++                )
++                if y is not None:
++                    return y, None
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
+         num_tokens = xn.shape[0]
+@@ -206,8 +237,18 @@ class GatedResidual(nn.Module):
+                 self.hc_lowrank,
+                 self.hc_count,
+             )
+-        down_and_injection = self.input_mix_weight_down_block_inject(xn)
+         split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
++        if _meow_epi is not None and getattr(
++            self.input_mix_weight_down_block_inject, "meow_dense_gemm", False
++        ):
++            y = _meow_epi.down_silu(
++                xn, self.input_mix_weight_down_block_inject.weight, self.hc_lowrank,
++                self.hc_count,
++            )
++            if y is not None:
++                lowrank, injection, _ = y.split(split_sizes, dim=-1)
++                return lowrank, injection
++        down_and_injection = self.input_mix_weight_down_block_inject(xn)
+         lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+         return hc_silu(lowrank, self.hc_count), injection
+ 
+@@ -236,6 +277,14 @@ class GatedResidual(nn.Module):
+             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
+                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
+ 
++        if (
++            _meow_epi is not None
++            and not lora
++            and getattr(self.input_mix_weight_up, "meow_dense_gemm", False)
++        ):
++            out = _meow_epi.up_mix(lowrank, xn, w_up, self.hc_count)
++            if out is not None:
++                return out
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+         return hc_gate_mix(xn, gate, self.hc_count)
+ 

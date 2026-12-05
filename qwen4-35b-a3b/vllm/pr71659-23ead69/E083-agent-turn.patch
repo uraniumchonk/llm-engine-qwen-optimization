@@ -1,0 +1,788 @@
+From 141ce0b54012b6168beeeec2ccb4998da28a1a0b Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E083: agent-turn latency parts behind VLLM_MEOW_TURN
+ (tokmemo, inblock, lmcgate, steplog)
+
+tokmemo: memo of tokenized prompt segments; inblock: a short turn on a cached history runs in one
+step; lmcgate: skip the LMCache lookup when the local hit covers every full chunk; steplog: one
+log line per prompt step. All off when unset.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E083.
+---
+ .../kv_connector/v1/lmcache_mp_connector.py   |   5 +
+ vllm/meow_lmcgate.py                          | 167 +++++++++
+ vllm/meow_turn.py                             | 335 ++++++++++++++++++
+ vllm/tokenizers/hf.py                         |   3 +
+ vllm/v1/core/sched/scheduler.py               |  14 +
+ vllm/v1/core/single_type_kv_cache_manager.py  |  40 ++-
+ vllm/v1/kv_cache_interface.py                 |  10 +-
+ vllm/v1/worker/gpu/model_runner.py            |  21 ++
+ 8 files changed, 593 insertions(+), 2 deletions(-)
+ create mode 100644 vllm/meow_lmcgate.py
+ create mode 100644 vllm/meow_turn.py
+
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py
+index 96b39ae..52e3814 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py
+@@ -1250,3 +1250,8 @@ def _resolve_lmcache_mp_connector() -> type[KVConnectorBase_V1]:
+ 
+ 
+ LMCacheMPConnector = _resolve_lmcache_mp_connector()
++
++# E083 lmcgate (VLLM_MEOW_TURN): unset = the resolved class unchanged.
++from vllm import meow_lmcgate as _meow_lmcgate  # noqa: E402
++
++LMCacheMPConnector = _meow_lmcgate.maybe_gate(LMCacheMPConnector)
+diff --git a/vllm/meow_lmcgate.py b/vllm/meow_lmcgate.py
+new file mode 100644
+index 0000000..51fa629
+--- /dev/null
++++ b/vllm/meow_lmcgate.py
+@@ -0,0 +1,167 @@
++# E083: LMCache lookup gate, VLLM_MEOW_TURN part "lmcgate".
++#
++# Wraps the external lmcache.integration.vllm.lmcache_mp_connector.LMCacheMPConnector (lmc-q4)
++# with a subclass whose scheduler-side get_num_new_matched_tokens skips the LMCache lookup when it
++# cannot load anything:
++#   the scheduler presents the local hit floored to the 1088 block (scheduler.py ~1185), and the
++#   lookup covers [0, floor((len(token_ids) - reserve_last_token) / chunk) * chunk)
++#   (vllm_multi_process_adapter.maybe_submit_lookup_request). When the presented local hit is at
++#   or past that end, every possible LMCache hit is <= the local hit, the connector would answer
++#   need_to_load = 0, and the request is scheduled from the local hit either way.
++# Gated, the connector answers (0, False) without a lookup and sets the tracker as the lookup
++# would have: num_vllm_hit_tokens = aligned local hit, num_stored_tokens = the LMCache hit H the
++# lookup would have returned, estimated from the chunks this connector has itself stored (the STORE
++# ops of build_connector_meta, keyed by vLLM's chained block hash at each chunk end, at most 131,072
++# chunk ends kept). So the STORE ranges stay the same: a chunk that the last turn could not store
++# (its store bound is scheduled tokens + aligned local hit, so stores lag by up to one chunk) is
++# stored by the gated turn as it would be after a lookup. They differ only when the LMCache server
++# lost a chunk this connector stored (eviction, failed store, restart): the gated turn does not
++# re-store it. Chunks an ungated lookup reported as hits are counted too, so after a vLLM restart
++# the first (looked-up) turn of a conversation seeds them and later gated turns do not re-store. num_lmcache_hit_tokens stays 0 (no lookup locks to free); state stays PREFETCHING, so
++# update_state_after_alloc moves it to READY.
++# If the request is not admitted in that step and its local hit shrinks, the next poll is not
++# gated, the stored-token count is reset to 0 (as for a fresh tracker) and a normal lookup is sent
++# with the current local hit: the gate never leaves an E033 skip floor behind (E085).
++# Not gated: a request with a lookup in flight or past PREFETCHING, and BYPASS/failed-load states
++# (the base class handles those).
++# Unset switch: this module returns the class unchanged.
++from vllm import meow_turn as _meow_turn
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++
++def gate_end(num_tokens: int, chunk: int, reserve_last_token: bool) -> int:
++    """End of the LMCache lookup range: the last full chunk of the token ids."""
++    return max(0, num_tokens - int(reserve_last_token)) // chunk * chunk
++
++
++def maybe_gate(base):
++    if not _meow_turn.LMCGATE:
++        return base
++    if base.__module__ != "lmcache.integration.vllm.lmcache_mp_connector":
++        logger.warning("E083 lmcgate: %s.%s is not the external LMCacheMPConnector; gate off",
++                       base.__module__, base.__name__)
++        return base
++    from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPRequestState
++
++    from collections import OrderedDict
++
++    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
++
++    class MeowGatedLMCacheMPConnector(base):
++        _MEOW_KEYS_MAX = 1 << 17
++
++        def _meow_init(self):
++            self._meow_gated: set[str] = set()
++            self._meow_reqs: dict = {}
++            self._meow_keys: OrderedDict = OrderedDict()
++            self._meow_gate_stats = {"gated": 0, "looked_up": 0, "ungated_after_gate": 0}
++            hbs = resolve_kv_cache_block_sizes(self._kv_cache_config, self._vllm_config)[1]
++            chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
++            self._meow_hbs = hbs if hbs and chunk % hbs == 0 else 0
++            if not self._meow_hbs:
++                logger.warning("E083 lmcgate: hash block %s does not divide chunk %s; gate off",
++                               hbs, chunk)
++
++        def _meow_key(self, request, end: int):
++            idx = end // self._meow_hbs - 1
++            hashes = request.block_hashes
++            return hashes[idx] if 0 <= idx < len(hashes) else None
++
++        def _meow_stored_prefix(self, request, limit: int, chunk: int) -> int:
++            """Contiguous chunks from 0 that this connector stored, up to `limit`."""
++            hit = 0
++            while hit + chunk <= limit:
++                key = self._meow_key(request, hit + chunk)
++                if key is None or key not in self._meow_keys:
++                    break
++                hit += chunk
++            return hit
++
++        def get_num_new_matched_tokens(self, request, num_computed_tokens):
++            if not hasattr(self, "_meow_gated"):
++                self._meow_init()
++            rid = request.request_id
++            self._meow_reqs[rid] = request
++            tracker = self._get_or_create_request_tracker(request)
++            adapter = self.scheduler_adapter
++            chunk = adapter.lmcache_tokens_per_chunk
++            end = gate_end(len(tracker.get_token_ids()), chunk, self._reserve_last_token_for_lookup)
++            if (
++                self._meow_hbs
++                and tracker.state == LMCacheMPRequestState.PREFETCHING
++                and tracker.lookup_started_at is None
++                and rid not in getattr(adapter, "_pending_lookups", {})
++                and num_computed_tokens >= end
++            ):
++                align = self._hit_alignment_tokens
++                tracker.num_vllm_hit_tokens = num_computed_tokens // align * align
++                tracker.num_stored_tokens = self._meow_stored_prefix(request, end, chunk)
++                self._meow_gated.add(rid)
++                st = self._meow_gate_stats
++                st["gated"] += 1
++                if st["gated"] in (1, 10, 100) or st["gated"] % 500 == 0:
++                    logger.info("E083 lmcgate: gated %d, looked up %d, ungated after gate %d, "
++                                "stored chunk ends known %d", st["gated"], st["looked_up"],
++                                st["ungated_after_gate"], len(self._meow_keys))
++                return 0, False
++            if rid in self._meow_gated:
++                # Gated earlier, not admitted, and the local hit no longer covers the range.
++                self._meow_gated.discard(rid)
++                tracker.num_stored_tokens = 0
++                tracker.num_vllm_hit_tokens = 0
++                self._meow_gate_stats["ungated_after_gate"] += 1
++            if tracker.lookup_started_at is None:
++                self._meow_gate_stats["looked_up"] += 1
++            result = super().get_num_new_matched_tokens(request, num_computed_tokens)
++            if self._meow_hbs and result[0] is not None and tracker.num_lmcache_hit_tokens > 0:
++                # A lookup hit says these chunks are in LMCache (also after a vLLM restart,
++                # when this connector stored none of them): later gated turns count them.
++                self._meow_record(request, 0, tracker.num_lmcache_hit_tokens, chunk)
++            return result
++
++        def _meow_record(self, request, start: int, end: int, chunk: int) -> None:
++            keys = self._meow_keys
++            for e in range(start + chunk, end + 1, chunk):
++                key = self._meow_key(request, e)
++                if key is not None:
++                    keys[key] = None
++                    keys.move_to_end(key)
++            while len(keys) > self._MEOW_KEYS_MAX:
++                keys.popitem(last=False)
++
++        def build_connector_meta(self, scheduler_output):
++            meta = super().build_connector_meta(scheduler_output)
++            if not getattr(self, "_meow_hbs", 0):
++                return meta
++            chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
++            for r in getattr(meta, "requests", ()) or ():
++                if r.direction != "STORE":
++                    continue
++                request = self._meow_reqs.get(r.request_id)
++                if request is not None:
++                    self._meow_record(request, r.op.start, r.op.end, chunk)
++            return meta
++
++        def update_state_after_alloc(self, request, blocks, num_external_tokens):
++            if hasattr(self, "_meow_gated"):
++                self._meow_gated.discard(request.request_id)
++            return super().update_state_after_alloc(request, blocks, num_external_tokens)
++
++        def _meow_forget(self, request):
++            if hasattr(self, "_meow_gated"):
++                self._meow_gated.discard(request.request_id)
++                self._meow_reqs.pop(request.request_id, None)
++
++        def request_finished(self, request, block_ids):
++            self._meow_forget(request)
++            return super().request_finished(request, block_ids)
++
++        def request_finished_all_groups(self, request, block_ids):
++            self._meow_forget(request)
++            return super().request_finished_all_groups(request, block_ids)
++
++    MeowGatedLMCacheMPConnector.__qualname__ = "MeowGatedLMCacheMPConnector"
++    logger.info("E083 lmcgate: LMCache lookups skipped when the local hit covers every full chunk")
++    return MeowGatedLMCacheMPConnector
+diff --git a/vllm/meow_turn.py b/vllm/meow_turn.py
+new file mode 100644
+index 0000000..cdf2184
+--- /dev/null
++++ b/vllm/meow_turn.py
+@@ -0,0 +1,335 @@
++# E083: agent-turn floor for Qwen4-35B-A3B (a long cached history plus a
++# small new piece each turn).
++#
++# Switch: VLLM_MEOW_TURN, read once at import. Unset or "0" = upstream behaviour everywhere.
++# "1" = every part below; or a comma list of part names (unknown names raise at import).
++#   tokmemo   memo of the tokenizer's `tokenize_segment(text, allow_special)` for segments of at
++#             least VLLM_MEOW_TURN_TOKMEMO_MIN characters (default 2048), LRU bounded by
++#             VLLM_MEOW_TURN_TOKMEMO_MB (default 256). The Qwen4 renderer re-tokenizes the whole
++#             conversation every turn (vllm/renderers/qwen4.py:152 -> encoding_qwen4.py:324, one
++#             tiktoken call per segment); the old messages are the same strings, so their ids come
++#             from the memo. `tokenize_segment` is a pure function of (text, allow_special) for one
++#             tokenizer, so the ids are the same by construction.
++#   inblock   an agent turn whose new tokens sit inside one 1088-token Mamba block runs as ONE
++#             forward step instead of two. Upstream, Scheduler._mamba_block_aligned_split stops the
++#             chunk at the prompt's tail checkpoint (floor((P-1)/64)*64) because
++#             is_mamba_prefill_checkpoint_valid needs the checkpoint column cdiv(end, B) - 2 to be at
++#             or after the query's first column, which fails when start and end share block k.
++#             With inblock, a query that starts mid-block (a fresh prefix hit) and ends strictly inside
++#             the same block exports the checkpoint into column k - 1, which the hit leaves null; MambaManager
++#             puts a fresh block there for the request (one more block per such turn). Scheduler,
++#             MambaManager and the GDN / short-conv checkpoint builders all read the same rule
++#             (vllm/v1/kv_cache_interface.py), so they decide in lockstep. The null column is
++#             replaced before the request's first step reaches the worker (the worker's block table of
++#             a running request is append-only): on its first allocation. With LMCacheMPConnector
++#             (allowed since E083) a request that loads starts on a block boundary (LMCache hits
++#             are whole 1088 chunks), so inblock never fires after a load. The scheduler raises if a
++#             running request ever needs the column. The engine refuses inblock together with
++#             --enable-mamba-shared-prefix-checkpoint (junction stops start running chunks mid-block)
++#             or with any other KV connector (a sub-block async load would need the column on the
++#             allocation after the load).
++#             A turn that starts exactly on a block boundary still runs as two steps.
++#   lmcgate   LMCache lookup gate (vllm/meow_lmcgate.py, wraps the external LMCacheMPConnector):
++#             a request whose local prefix hit (as the scheduler presents it, floored to 1088)
++#             already covers every full LMCache chunk of its lookup range sends no lookup; the
++#             connector answers (0, False) at once. An ungated lookup could only return a hit at or
++#             below the local one there, which loads nothing, so scheduling is unchanged; the
++#             lookup's 6-21 ms queue wait (measured) and its E033 skip-floor lock release go away.
++#             Stores start at the local hit's chunk floor, as after a lookup that hit up to it.
++#   steplog   one log line per engine step that carries prompt tokens (TP rank 0 only):
++#             tokens, requests, CUDA graph mode, per request (computed, scheduled) tokens, host ms
++#             from step start to forward start / forward return / sample end, the GPU ms of the same
++#             spans (CUDA events, read without a sync once the step is done), and the host gap since
++#             the previous step's sample end. Logging only; outputs unchanged.
++import functools
++import os
++import sys
++import threading
++import time
++from array import array
++from collections import OrderedDict, deque
++
++PART_NAMES = ("tokmemo", "steplog", "inblock", "lmcgate")
++
++
++def _parse(raw: str) -> frozenset[str]:
++    raw = raw.strip()
++    if raw in ("", "0"):
++        return frozenset()
++    if raw == "1":
++        return frozenset(PART_NAMES)
++    parts = frozenset(p.strip() for p in raw.split(",") if p.strip())
++    unknown = parts - set(PART_NAMES)
++    if unknown:
++        raise ValueError(
++            f"VLLM_MEOW_TURN: unknown part(s) {sorted(unknown)}; known: {PART_NAMES}"
++        )
++    return parts
++
++
++PARTS = _parse(os.environ.get("VLLM_MEOW_TURN", "0"))
++TOKMEMO = "tokmemo" in PARTS
++STEPLOG = "steplog" in PARTS
++INBLOCK = "inblock" in PARTS
++LMCGATE = "lmcgate" in PARTS
++TOKMEMO_MIN = max(1, int(os.environ.get("VLLM_MEOW_TURN_TOKMEMO_MIN", "2048")))
++TOKMEMO_BYTES = max(1, int(os.environ.get("VLLM_MEOW_TURN_TOKMEMO_MB", "256"))) << 20
++
++from vllm.logger import init_logger  # noqa: E402
++
++logger = init_logger(__name__)
++
++
++def describe() -> str:
++    """One startup line (empty when the switch is off)."""
++    if not PARTS:
++        return ""
++    bits = []
++    if TOKMEMO:
++        bits.append(
++            f"tokmemo (tokenize_segment memo, segments >= {TOKMEMO_MIN} chars, "
++            f"{TOKMEMO_BYTES >> 20} MiB)"
++        )
++    if STEPLOG:
++        bits.append("steplog (one line per prompt step, rank 0)")
++    if INBLOCK:
++        bits.append("inblock (in-block turn checkpoint into the null column before it: one step)")
++    if LMCGATE:
++        bits.append("lmcgate (no LMCache lookup when the local hit covers every full chunk)")
++    return (
++        f"meow E083 turn on (VLLM_MEOW_TURN={os.environ.get('VLLM_MEOW_TURN')}): "
++        + "; ".join(bits)
++    )
++
++
++def inblock_column_ok(
++    query_start: int, query_end: int, checkpoint_col: int, mamba_block_size: int
++) -> bool:
++    """inblock: the extra checkpoint column allowed by is_mamba_prefill_checkpoint_valid.
++
++    A query that starts mid-block (a fresh prefix hit) and ends strictly inside the same block k
++    has checkpoint_col = k - 1; the hit left that column null. A query ending exactly on the
++    block boundary is excluded: every non-final prompt chunk ends there, and MambaManager reserves
++    the column only for the chunk that ends the prompt (sparse retention), so such a chunk must
++    keep the upstream answer (no checkpoint).
++    """
++    return (
++        INBLOCK
++        and query_start % mamba_block_size != 0
++        and query_end % mamba_block_size != 0
++        and checkpoint_col == query_start // mamba_block_size - 1
++        and checkpoint_col >= 0
++    )
++
++
++def check_inblock_config(cache_config, connector=None) -> None:
++    """Refuse inblock with the shared-prefix junction checkpoint, whose junction stops can make a
++    running request start a prompt chunk mid-block (see the header), and with any KV connector
++    other than LMCacheMPConnector. LMCache is allowed (E083): its external hits are whole 1088
++    chunks, so a request that loaded from it starts its first step on a block boundary and never
++    needs the column; a request without a load fills it on its first allocation as without a
++    connector. A connector that can load a sub-block hit would need the column on the allocation
++    after its load (blocks already allocated), which is not built; the scheduler refuses running
++    requests (inblock_running_guard)."""
++    if not INBLOCK:
++        return
++    if getattr(cache_config, "enable_mamba_shared_prefix_checkpoint", False):
++        raise ValueError(
++            "VLLM_MEOW_TURN=inblock does not support --enable-mamba-shared-prefix-checkpoint"
++        )
++    if connector is not None:
++        names = [c.__name__ for c in type(connector).__mro__]
++        if "LMCacheMPConnector" not in names:
++            raise ValueError(
++                "VLLM_MEOW_TURN=inblock supports no KV connector but LMCacheMPConnector "
++                f"(got {type(connector).__name__})"
++            )
++        logger.info("E083 inblock with LMCacheMPConnector: whole-chunk loads, column filled "
++                    "on the first allocation of requests without a load")
++
++
++def inblock_running_guard(request, query_start: int, query_end: int, block_size: int) -> None:
++    """Scheduler side: a running request's block table on the worker is append-only, so its
++    chunk must never need the inblock column. Running requests resume at block boundaries or at
++    the prompt tail stop (checkpoint == start), so this does not happen; fail loudly if it does."""
++    col = -(-query_end // block_size) - 2
++    if inblock_column_ok(query_start, query_end, col, block_size):
++        raise RuntimeError(
++            f"E083 inblock: running request {request.request_id} chunk [{query_start}, "
++            f"{query_end}) needs the checkpoint column {col} it cannot get"
++        )
++
++
++# ----------------------------------------------------------------------------- tokmemo
++class SegmentMemo:
++    """LRU of token ids per (tokenizer path, allow_special, segment text)."""
++
++    def __init__(self, min_chars: int, max_bytes: int):
++        self.min_chars = min_chars
++        self.max_bytes = max_bytes
++        self._d: OrderedDict[tuple, tuple[array, int]] = OrderedDict()
++        self._bytes = 0
++        self._lock = threading.Lock()
++        self.hits = 0
++        self.misses = 0
++
++    def get(self, key: tuple) -> list[int] | None:
++        with self._lock:
++            entry = self._d.get(key)
++            if entry is None:
++                return None
++            self._d.move_to_end(key)
++            self.hits += 1
++        return entry[0].tolist()
++
++    def put(self, key: tuple, ids: list[int]) -> None:
++        try:
++            arr = array("i", ids)
++        except (OverflowError, TypeError):
++            return  # not plain int32 ids: never memoize
++        size = sys.getsizeof(key[2]) + arr.buffer_info()[1] * arr.itemsize + 64
++        if size > self.max_bytes:
++            return
++        with self._lock:
++            self.misses += 1
++            old = self._d.pop(key, None)
++            if old is not None:
++                self._bytes -= old[1]
++            self._d[key] = (arr, size)
++            self._bytes += size
++            while self._bytes > self.max_bytes and self._d:
++                _, (_, s) = self._d.popitem(last=False)
++                self._bytes -= s
++
++
++_MEMO = SegmentMemo(TOKMEMO_MIN, TOKMEMO_BYTES)
++
++
++def memo_tokenize_segment(orig, memo: SegmentMemo | None = None):
++    """Wrap a tokenizer class's `tokenize_segment` with the segment memo."""
++    memo = _MEMO if memo is None else memo
++
++    @functools.wraps(orig)
++    def tokenize_segment(self, text, *, allow_special: bool = False):
++        if type(text) is not str or len(text) < memo.min_chars:
++            return orig(self, text, allow_special=allow_special)
++        key = (getattr(self, "name_or_path", ""), bool(allow_special), text)
++        ids = memo.get(key)
++        if ids is not None:
++            return ids
++        ids = orig(self, text, allow_special=allow_special)
++        memo.put(key, ids)
++        return ids
++
++    tokenize_segment._meow_turn_memo = memo  # type: ignore[attr-defined]
++    return tokenize_segment
++
++
++def maybe_wrap_tokenizer_class(cls) -> None:
++    """Called by vllm/tokenizers/hf.py get_cached_tokenizer on its proxy class."""
++    if not TOKMEMO:
++        return
++    orig = getattr(cls, "tokenize_segment", None)
++    if orig is None or getattr(orig, "_meow_turn_memo", None) is not None:
++        return
++    cls.tokenize_segment = memo_tokenize_segment(orig)
++
++
++# ----------------------------------------------------------------------------- steplog
++class _StepRec:
++    __slots__ = ("ts", "t0", "t1", "t2", "t3", "ev", "ntok", "nreq", "cg", "reqs", "gap")
++
++
++class StepLog:
++    """Per-step host and GPU times for steps that carry prompt tokens (rank 0)."""
++
++    def __init__(self, decode_query_len: int):
++        self.decode_query_len = decode_query_len
++        self._pending: deque[_StepRec] = deque()
++        self._prev_end: float | None = None
++        self._enabled: bool | None = None
++
++    def _rank0(self) -> bool:
++        if self._enabled is None:
++            try:
++                from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
++
++                self._enabled = get_tensor_model_parallel_rank() == 0
++            except Exception:
++                self._enabled = True
++        return self._enabled
++
++    def begin(self, scheduler_output) -> "_StepRec | None":
++        """At the start of a real execute_model; returns a record for prompt steps."""
++        import torch
++
++        self.poll()
++        if not self._rank0():
++            return None
++        now = time.perf_counter()
++        nst = scheduler_output.num_scheduled_tokens
++        new = scheduler_output.scheduled_new_reqs
++        if not new and (not nst or max(nst.values()) <= self.decode_query_len):
++            self._prev_end = None  # decode step: the next gap is not a prompt gap
++            return None
++        rec = _StepRec()
++        rec.ts = time.time()
++        rec.t0 = now
++        rec.gap = (now - self._prev_end) * 1000 if self._prev_end is not None else -1.0
++        reqs = []
++        for r in new:
++            reqs.append(
++                (r.req_id[-6:], r.num_computed_tokens, nst.get(r.req_id, 0),
++                 len(r.prompt_token_ids or ()))
++            )
++        cached = scheduler_output.scheduled_cached_reqs
++        for rid, comp in zip(cached.req_ids, cached.num_computed_tokens):
++            n = nst.get(rid, 0)
++            if n > self.decode_query_len:
++                reqs.append((rid[-6:], comp, n, -1))
++        rec.reqs = reqs
++        rec.nreq = len(nst)
++        rec.ntok = sum(nst.values())
++        rec.cg = "?"
++        rec.t1 = rec.t2 = rec.t3 = now
++        rec.ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
++        rec.ev[0].record()
++        return rec
++
++    @staticmethod
++    def forward_start(rec: "_StepRec | None", cg_mode) -> None:
++        if rec is None:
++            return
++        rec.t1 = time.perf_counter()
++        rec.cg = getattr(cg_mode, "name", str(cg_mode))
++        rec.ev[1].record()
++
++    @staticmethod
++    def forward_end(rec: "_StepRec | None") -> None:
++        if rec is None:
++            return
++        rec.t2 = time.perf_counter()
++        rec.ev[2].record()
++
++    def sample_end(self, rec: "_StepRec | None") -> None:
++        if rec is None:
++            return
++        rec.t3 = time.perf_counter()
++        rec.ev[3].record()
++        self._prev_end = rec.t3
++        self._pending.append(rec)
++        self.poll()
++
++    def poll(self) -> None:
++        while self._pending and self._pending[0].ev[3].query():
++            rec = self._pending.popleft()
++            e = rec.ev
++            reqs = " ".join(f"{r[0]}:{r[1]}+{r[2]}/{r[3]}" for r in rec.reqs)
++            logger.info(
++                "meow E083 step ts=%.3f tok=%d reqs=%d cg=%s [%s] host_ms prep=%.2f fwd=%.2f "
++                "sample=%.2f gap=%.2f gpu_ms prep=%.2f fwd=%.2f sample=%.2f",
++                rec.ts, rec.ntok, rec.nreq, rec.cg, reqs,
++                (rec.t1 - rec.t0) * 1000, (rec.t2 - rec.t1) * 1000, (rec.t3 - rec.t2) * 1000,
++                rec.gap, e[0].elapsed_time(e[1]), e[1].elapsed_time(e[2]),
++                e[2].elapsed_time(e[3]),
++            )
+diff --git a/vllm/tokenizers/hf.py b/vllm/tokenizers/hf.py
+index 45dde22..4f9ff50 100644
+--- a/vllm/tokenizers/hf.py
++++ b/vllm/tokenizers/hf.py
+@@ -9,6 +9,7 @@ from typing import TypeAlias, TypeVar
+ from transformers import AutoTokenizer, BatchEncoding, PythonBackend, TokenizersBackend
+ 
+ from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
++from vllm import meow_turn as _meow_turn  # E083
+ 
+ from .protocol import TokenizerLike
+ 
+@@ -175,6 +176,8 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+             return get_cached_tokenizer, (tokenizer,)
+ 
+     CachedTokenizer.__name__ = f"Cached{tokenizer.__class__.__name__}"
++    # E083 (VLLM_MEOW_TURN=tokmemo): memo of tokenize_segment for long segments; unset = no-op.
++    _meow_turn.maybe_wrap_tokenizer_class(CachedTokenizer)
+ 
+     cached_tokenizer.__class__ = CachedTokenizer
+     return cached_tokenizer
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index aeae0a5..10b038f 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -69,6 +69,7 @@ from vllm.v1.engine import (
+     EngineCoreOutputs,
+     FinishReason,
+ )
++from vllm import meow_turn as _meow_turn  # E083
+ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+     get_reusable_prefix_length,
+@@ -444,6 +445,10 @@ class Scheduler(SchedulerInterface):
+         )
+ 
+         self.has_mamba_layers = kv_cache_config.has_mamba_layers
++        if self.has_mamba_layers:
++            _meow_turn.check_inblock_config(  # E083 inblock
++                self.cache_config, self.connector
++            )
+         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
+         self.need_mamba_block_aligned_split = (
+             self.has_mamba_layers and self.cache_config.enable_prefix_caching
+@@ -691,6 +696,15 @@ class Scheduler(SchedulerInterface):
+         )
+         # Stop at the earliest mandatory position strictly inside the chunk.
+         end = min((s for s in stops if start < s < end), default=end)
++        if _meow_turn.INBLOCK and request.status == RequestStatus.RUNNING and end > start:
++            # E083 inblock: a running request can never get the extra checkpoint column.
++            pos = get_reusable_prefix_length(
++                end,
++                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
++                alignment_tokens=ckpt_block_size,
++            )
++            if start < pos < end:
++                _meow_turn.inblock_running_guard(request, start, end, block_size)
+         return max(end - start, 0)
+ 
+     def _get_local_prefix_cache_hit(
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 0894214..055ba5a 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_utils import (
+     trim_null_head,
+ )
+ from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
++from vllm import meow_turn as _meow_turn  # E083
+ from vllm.v1.kv_cache_interface import (
+     KVCacheGroup,
+     KVCacheLayerConfig,
+@@ -2326,6 +2327,18 @@ class MambaManager(SingleTypeKVCacheManager):
+             ):
+                 checkpoint_position = 0
+             checkpoint_block = int(checkpoint_position > 0)
++            # E083 inblock: the checkpoint column (k - 1) already exists as the hit's
++            # null column, so it is not in num_required_blocks; it needs one block more.
++            inblock_block = int(
++                checkpoint_position > 0
++                and _meow_turn.inblock_column_ok(
++                    total_computed_tokens,
++                    num_tokens,
++                    cdiv(num_tokens, self.block_size) - 2,
++                    self.block_size,
++                )
++            )
++            num_new_blocks += inblock_block
+             if not apply_admission_cap:
+                 self._req_chunk_ranges[request_id] = (total_computed_tokens, num_tokens)
+                 if checkpoint_position > 0:
+@@ -2338,7 +2351,9 @@ class MambaManager(SingleTypeKVCacheManager):
+                     self._checkpoints.pop(request_id, None)
+             if num_new_blocks > 0:
+                 blocks_allocated = request_id in self._allocated_block_reqs
+-                physical_block_cap = 1 + int(has_partial_hit) + checkpoint_block
++                physical_block_cap = (
++                    1 + int(has_partial_hit) + checkpoint_block + inblock_block
++                )
+                 if not blocks_allocated:
+                     physical_block_cap += self.num_speculative_blocks
+                 num_new_blocks = min(num_new_blocks, physical_block_cap)
+@@ -2428,9 +2443,32 @@ class MambaManager(SingleTypeKVCacheManager):
+                 max_new_blocks = 1 + int(has_partial_hit) + checkpoint_block
+                 if not blocks_allocated:
+                     max_new_blocks += self.num_speculative_blocks
++                # E083 inblock: the checkpoint column is an existing column (the hit's
++                # null column k - 1); give it a fresh block. Only a request's first
++                # allocation can need this (its block table is sent whole); a running
++                # request's table is append-only (the scheduler raises first, see
++                # meow_turn.inblock_running_guard), and with LMCache a request that
++                # loaded starts on a block boundary.
++                inblock_idx = -1
++                if _meow_turn.INBLOCK and checkpoint_block:
++                    ckpt_idx = self._checkpoints[request_id][1]
++                    q_start, q_end = self._req_chunk_ranges.get(request_id, (0, 0))
++                    if _meow_turn.inblock_column_ok(
++                        q_start, q_end, ckpt_idx, self.block_size
++                    ):
++                        assert not blocks_allocated and req_blocks[ckpt_idx].is_null, (
++                            "E083 inblock: checkpoint column after the first allocation"
++                        )
++                        inblock_idx = ckpt_idx
++                        num_new_blocks += 1
++                        max_new_blocks += 1
+                 assert num_new_blocks <= max_new_blocks
+                 new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+                 returned_blocks = req_blocks[prev_block_len:]
++                if inblock_idx >= 0:
++                    inblock_ckpt_block = new_blocks.pop()
++                    req_blocks[inblock_idx] = inblock_ckpt_block
++                    returned_blocks.append(inblock_ckpt_block)
+                 if partial_hit is not None:
+                     block_idx, source_block = partial_hit
+                     cow_block = new_blocks[0]
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
+index 41df4d1..f6d496a 100644
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -18,6 +18,7 @@ from vllm.utils.math_utils import cdiv, round_up
+ from vllm.utils.torch_utils import get_dtype_size
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.kv_cache_layout import _DIM_B, _DIM_L, KVCacheLayout
++from vllm import meow_turn as _meow_turn  # E083
+ 
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+@@ -607,7 +608,14 @@ def is_mamba_prefill_checkpoint_valid(
+     return (
+         query_start % hash_block_size == 0
+         # A mid-block query may export into its first column (private copy).
+-        and checkpoint_col >= query_start // mamba_block_size
++        and (
++            checkpoint_col >= query_start // mamba_block_size
++            # E083 inblock (VLLM_MEOW_TURN): a mid-block query ending in the same block
++            # exports into the null column before it; unset = never.
++            or _meow_turn.inblock_column_ok(
++                query_start, query_end, checkpoint_col, mamba_block_size
++            )
++        )
+         and query_start + hash_block_size <= checkpoint_position
+         and query_start < checkpoint_position < query_end
+         and (checkpoint_position - query_start) % checkpoint_alignment == 0
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index ffab7a8..ec9c14d 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -212,6 +212,7 @@ _MEOW_TP_SAMPLE_BCAST = _meow_tpb.ON
+ 
+ # E080: decode idle parts (off unless VLLM_MEOW_GFULL is set).
+ from vllm import meow_gfull as _meow_gfull  # noqa: E402
++from vllm import meow_turn as _meow_turn  # noqa: E402  # E083
+ 
+ 
+ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -261,6 +262,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self._meow_tp_cnt = _meow_tpb.Counters()  # E058 counters (ranks other than 0)
+         if _meow_gfull.PARTS:
+             logger.info(_meow_gfull.describe())
++        if _meow_turn.PARTS:
++            logger.info(_meow_turn.describe())
+         if current_platform.is_confidential_compute():
+             install_conf_compute_copy_patches()
+ 
+@@ -487,6 +490,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.num_speculative_steps
+             + self.model_state.num_new_sampled_tokens_per_step
+         )
++        # E083 (VLLM_MEOW_TURN=steplog): per prompt step host/GPU times, rank 0; None = off.
++        self._meow_steplog = (
++            _meow_turn.StepLog(self.decode_query_len) if _meow_turn.STEPLOG else None
++        )
++        self._meow_step_rec = None
+ 
+         draft_logits = (
+             self.speculator.draft_logits
+@@ -1925,6 +1933,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     scheduler_output, empty_output
+                 )
+ 
++        _mt_rec = (
++            self._meow_steplog.begin(scheduler_output)
++            if self._meow_steplog is not None and not dummy_run
++            else None
++        )
+         # Get batch descriptor and sync across DP ranks.
+         num_reqs = len(scheduler_output.num_scheduled_tokens)
+         num_toks = scheduler_output.total_num_scheduled_tokens
+@@ -2209,6 +2222,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+         )
+         self.step_timing.forward_start()
++        _meow_turn.StepLog.forward_start(_mt_rec, batch_desc.cg_mode)
+ 
+         # Run model.
+         if batch_desc.cg_mode == CUDAGraphMode.FULL:
+@@ -2261,6 +2275,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     model_output = self.model(**model_inputs)
+ 
+         self.kv_connector.finish_forward()
++        if _mt_rec is not None:
++            _meow_turn.StepLog.forward_end(_mt_rec)
++            self._meow_step_rec = _mt_rec
+ 
+         if self.is_last_pp_rank:
+             if self.use_aux_hidden_state_outputs:
+@@ -2525,6 +2542,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.kv_connector.finalize_step()
+         model_runner_output.ec_connector_output = ec_connector_output
+ 
++        if self._meow_step_rec is not None:
++            assert self._meow_steplog is not None
++            self._meow_steplog.sample_end(self._meow_step_rec)
++            self._meow_step_rec = None
+         return async_output
+ 
+     def _get_num_drafted_and_verified(

@@ -1,0 +1,142 @@
+From 92d2476d28a88a8a656d047406e9b027cf7a51ee Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E065b: DFlash2 drafter taps for Qwen4-35B-A3B (third-party,
+ Tech2wild)
+
+Allows the dflash speculative method for Qwen4Exp and adds the aux hidden-state taps the DFlash2
+drafter reads (QWEN4_DFLASH_TAP, default "mix"). Taken unchanged from
+github.com/tonyd2wild/Qwen4-35B-A3B-RTX3090 patches/qwen4_dflash2_taps.diff (offered under
+Apache-2.0 like vLLM; repository MIT, Copyright (c) 2026 Tech2wild); see THIRD-PARTY-LICENSES.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E065b.
+---
+ vllm/model_executor/models/config.py  |  1 +
+ vllm/models/qwen4_exp/nvidia/model.py | 39 ++++++++++++++++++++++++++-
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index 8504abc..e488634 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1670,6 +1670,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+             "mtp",
+             "ngram",
+             "ngram_gpu",
++            "dflash",  # [t2w-dflash-taps]
+         }:
+             raise NotImplementedError(
+                 "Qwen4Exp speculative decoding supports only its native MTP "
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 3e11c99..17c4e41 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -5,6 +5,7 @@
+ from collections.abc import Iterable
+ from itertools import islice
+ 
++import os
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+@@ -45,6 +46,10 @@ from vllm.model_executor.models.interfaces import (
+     SupportsReplaySSM,
+     _require_is_multimodal,
+ )
++from vllm.model_executor.models.interfaces import (  # [t2w-dflash-taps]
++    EagleModelMixin,
++    SupportsEagle3,
++)
+ from vllm.model_executor.models.qwen3_5 import (
+     Qwen3_5ForConditionalGeneration,
+     Qwen3_5Model,
+@@ -266,6 +271,24 @@ def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
+     return config.indexer_budget // config.indexer_compress_ratio
+ 
+ 
++# [t2w-dflash-taps] DFlash/EAGLE3 aux hidden-state tap
++_T2W_TAP_MODE = os.environ.get("QWEN4_DFLASH_TAP", "mix")
++
++
++def _t2w_aux_tap(
++    block_input: torch.Tensor, hyper_hidden: torch.Tensor, hc_count: int
++) -> torch.Tensor:
++    if _T2W_TAP_MODE == "streams_mean":
++        return (
++            hyper_hidden.unflatten(-1, (hc_count, -1))
++            .float()
++            .mean(dim=-2)
++            .to(block_input.dtype)
++        )
++    # clone: block_input can live in a fused-kernel workspace reused later.
++    return block_input.clone()
++
++
+ class Qwen4ExpDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -375,6 +398,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        aux_out: list[torch.Tensor] | None = None,  # [t2w-dflash-taps]
+     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -408,6 +432,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if aux_out is not None:  # [t2w-dflash-taps]
++            aux_out.append(
++                _t2w_aux_tap(block_input, hidden_states, self.config.hc_count)
++            )
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -491,7 +519,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -671,6 +699,7 @@ class Qwen4ExpModel(nn.Module):
+                 query_start_loc,
+                 ngram_context,
+             )
++        aux_hidden_states: list[torch.Tensor] = []  # [t2w-dflash-taps]
+         for layer_idx, layer in islice(
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
+@@ -690,6 +719,11 @@ class Qwen4ExpModel(nn.Module):
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                aux_out=(  # [t2w-dflash-taps]
++                    aux_hidden_states
++                    if layer_idx in self.aux_hidden_state_layers
++                    else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -757,6 +791,8 @@ class Qwen4ExpModel(nn.Module):
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:  # [t2w-dflash-taps]
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -813,6 +849,7 @@ class Qwen4ExpForCausalLM(
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+     SupportsReplaySSM,
++    SupportsEagle3,  # [t2w-dflash-taps]
+ ):
+     # The QSA indexer is not listed: quant configs read this mapping before the
+     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`

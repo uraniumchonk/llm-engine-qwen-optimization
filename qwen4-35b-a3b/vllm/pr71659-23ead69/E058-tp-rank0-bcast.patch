@@ -1,0 +1,153 @@
+From ef80b58fc27ad56471881919d2b4727290c67142 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E058: TP ranks use rank 0's drafts and sampler results behind
+ VLLM_MEOW_TP_SAMPLE_BCAST=1
+
+Port of E058 to the PR #71659 model runner (https://github.com/vllm-project/vllm/issues/70528).
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E058.
+---
+ vllm/v1/worker/gpu/meow_tp_bcast.py | 72 +++++++++++++++++++++++++++++
+ vllm/v1/worker/gpu/model_runner.py  | 28 +++++++++++
+ 2 files changed, 100 insertions(+)
+ create mode 100644 vllm/v1/worker/gpu/meow_tp_bcast.py
+
+diff --git a/vllm/v1/worker/gpu/meow_tp_bcast.py b/vllm/v1/worker/gpu/meow_tp_bcast.py
+new file mode 100644
+index 0000000..3012206
+--- /dev/null
++++ b/vllm/v1/worker/gpu/meow_tp_bcast.py
+@@ -0,0 +1,72 @@
++# E058 (E065 port to the PR #71659 tree): TP ranks use TP rank 0's draft
++# tokens and sampler results.
++#
++# With TP > 1 every rank keeps its own drafts on the GPU and runs the sampler on its own; the scheduler
++# follows rank 0. A rank whose drafts or sampled result differ from rank 0's feeds other input ids and,
++# when the accepted count differs, another KV length into the following steps (https://github.com/vllm-project/vllm/issues/70528). One broadcast from rank 0 after propose() and one after sample()
++# make the ranks agree. Ranks other than 0 count how often their own values differed.
++# Switch: VLLM_MEOW_TP_SAMPLE_BCAST=1 (read once at import).
++import os
++
++import torch
++
++ON = os.environ.get("VLLM_MEOW_TP_SAMPLE_BCAST", "0") == "1"
++
++
++class Counters:
++    """[0] sample steps whose own result differed, [1] requests, [2] draft steps, [3] draft requests."""
++
++    def __init__(self):
++        self.t = None
++        self.steps = 0
++
++    def add(self, device, i, rows):
++        if self.t is None:
++            self.t = torch.zeros(4, dtype=torch.int64, device=device)
++        if rows.numel():
++            self.t[i] += rows.any().to(torch.int64)
++            self.t[i + 1] += rows.to(torch.int64).sum()
++
++    def values(self):
++        return [0, 0, 0, 0] if self.t is None else self.t.tolist()
++
++
++def bcast_drafts(tp, draft_tokens, cnt):
++    """In place: draft_tokens [num_reqs, K] becomes rank 0's. Returns draft_tokens."""
++    if tp.world_size == 1:
++        return draft_tokens
++    buf = draft_tokens if draft_tokens.is_contiguous() else draft_tokens.contiguous()
++    own = buf.clone() if tp.rank_in_group != 0 else None
++    tp.broadcast(buf, src=0)
++    if own is not None:
++        cnt.add(buf.device, 2, (own != buf).reshape(buf.shape[0], -1).any(dim=1))
++    if buf is not draft_tokens:
++        draft_tokens.copy_(buf)
++    return draft_tokens
++
++
++def bcast_sampler(tp, so, cnt):
++    """In place: so.sampled_token_ids, so.num_sampled, so.num_rejected become rank 0's."""
++    if tp.world_size == 1:
++        return
++    st, ns, nr = so.sampled_token_ids, so.num_sampled, so.num_rejected
++    st2 = st.reshape(st.shape[0], -1)
++    a, w = st2.shape
++    n, r, q = a * w, ns.numel(), nr.numel()
++    buf = torch.cat([st2.reshape(-1).to(torch.int64), ns.reshape(-1).to(torch.int64),
++                     nr.reshape(-1).to(torch.int64)])
++    own = buf.clone() if tp.rank_in_group != 0 else None
++    tp.broadcast(buf, src=0)
++    if own is not None:
++        k = min(a, r)
++        ns_own, ns_b = own[n:n + k], buf[n:n + k]
++        ar = torch.arange(w, device=buf.device)[None, :]
++        valid = ar < torch.maximum(ns_own, ns_b)[:, None]
++        row = ((own[:n].view(a, w)[:k] != buf[:n].view(a, w)[:k]) & valid).any(dim=1) | (ns_own != ns_b)
++        if q >= k:
++            row = row | (own[n + r:n + r + k] != buf[n + r:n + r + k])
++        cnt.add(buf.device, 0, row)
++        cnt.steps += 1
++    st.copy_(buf[:n].view_as(st).to(st.dtype))
++    ns.copy_(buf[n:n + r].view_as(ns).to(ns.dtype))
++    nr.copy_(buf[n + r:].view_as(nr).to(nr.dtype))
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 0f344b0..80d7cdd 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -205,6 +205,11 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+ 
+ logger = init_logger(__name__)
+ 
++# E058: TP ranks use rank 0's drafts and sampler results (off unless =1).
++from vllm.v1.worker.gpu import meow_tp_bcast as _meow_tpb  # noqa: E402
++
++_MEOW_TP_SAMPLE_BCAST = _meow_tpb.ON
++
+ 
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+@@ -250,6 +255,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self.is_encoder_decoder = self.model_config.is_encoder_decoder
+ 
+         self.output_copy_stream = new_d2h_stream(self.device)
++        self._meow_tp_cnt = _meow_tpb.Counters()  # E058 counters (ranks other than 0)
+         if current_platform.is_confidential_compute():
+             install_conf_compute_copy_patches()
+ 
+@@ -1815,6 +1821,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             )
+ 
+         assert sampler_output is not None
++        if (
++            _MEOW_TP_SAMPLE_BCAST
++            and shard_metadata is None
++            and input_batch.num_reqs > 0
++        ):
++            from vllm.distributed import get_tp_group
++
++            _meow_tpb.bcast_sampler(get_tp_group(), sampler_output, self._meow_tp_cnt)
++            if self._meow_tp_cnt.steps % 2000 == 1:
++                logger.info(
++                    "E058 TP broadcast: steps=%d sample_steps_differed=%d "
++                    "sample_reqs_differed=%d draft_steps_differed=%d "
++                    "draft_reqs_differed=%d",
++                    self._meow_tp_cnt.steps,
++                    *self._meow_tp_cnt.values(),
++                )
+         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+ 
+     def postprocess_sampled(
+@@ -2458,6 +2480,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
++            if _MEOW_TP_SAMPLE_BCAST and input_batch.num_reqs > 0:
++                from vllm.distributed import get_tp_group
++
++                draft_tokens = _meow_tpb.bcast_drafts(
++                    get_tp_group(), draft_tokens, self._meow_tp_cnt
++                )
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits

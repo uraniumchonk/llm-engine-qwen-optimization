@@ -1,0 +1,96 @@
+From d85f879babe32dab35b1017f420e1e9a02ad7b92 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E046: text-only fast path in prepare_inputs_embeds behind
+ VLLM_FAST_TEXT_EMBEDS=1
+
+Port of E046.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E046.
+---
+ vllm/v1/worker/gpu/mm/encoder_runner.py    |  8 +++++
+ vllm/v1/worker/gpu/model_states/default.py | 35 ++++++++++++++++++++--
+ 2 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/v1/worker/gpu/mm/encoder_runner.py b/vllm/v1/worker/gpu/mm/encoder_runner.py
+index 73ad28c..17fdfbd 100644
+--- a/vllm/v1/worker/gpu/mm/encoder_runner.py
++++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
+@@ -347,3 +347,11 @@ class EncoderRunner:
+         # Copy to the pre-allocated buffer for CUDA graphs.
+         self.inputs_embeds[: x.shape[0]] = x
+         return self.inputs_embeds
++
++    @torch.inference_mode()
++    def get_text_only_inputs_embeds(self, input_ids: torch.Tensor) -> torch.Tensor:
++        # E046: text-only step; skips the pinned is_mm_embed mask, its H2D
++        # copy and the multimodal merge branches of embed_input_ids.
++        x = self.model.embed_input_ids(input_ids)
++        self.inputs_embeds[: x.shape[0]] = x
++        return self.inputs_embeds
+diff --git a/vllm/v1/worker/gpu/model_states/default.py b/vllm/v1/worker/gpu/model_states/default.py
+index 2291ccb..ff45f5d 100644
+--- a/vllm/v1/worker/gpu/model_states/default.py
++++ b/vllm/v1/worker/gpu/model_states/default.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from typing import Any
+ 
+ import torch
+@@ -29,6 +30,9 @@ from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
+ from vllm.v1.worker.gpu.states import RequestState
+ from vllm.v1.worker.utils import AttentionGroup
+ 
++# E046 (meow): text-only fast path in prepare_inputs_embeds. Unset = upstream.
++_FAST_TEXT_EMBEDS = os.environ.get("VLLM_FAST_TEXT_EMBEDS", "0") == "1"
++
+ 
+ class DefaultModelState(ModelState):
+     supports_prompt_embeds = True
+@@ -154,7 +158,30 @@ class DefaultModelState(ModelState):
+         input_batch: InputBatch,
+         req_states: RequestState,
+     ) -> torch.Tensor:
+-        if self.supports_mm_inputs:
++        # E046: no encoder work this step and no request needs a media
++        # embedding (all past their prompt on a non-realtime model, or no
++        # request has media), so skip the mask build and multimodal merge.
++        fast_text = (
++            _FAST_TEXT_EMBEDS
++            and self.supports_mm_inputs
++            and not scheduled_encoder_inputs
++            and (
++                (
++                    not self.encoder_runner.is_realtime
++                    and bool(
++                        (
++                            input_batch.num_computed_tokens_np
++                            >= input_batch.prefill_len_np
++                        ).all()
++                    )
++                )
++                or all(
++                    not self.encoder_cache.mm_features.get(rid)
++                    for rid in input_batch.req_ids
++                )
++            )
++        )
++        if self.supports_mm_inputs and not fast_text:
+             self.execute_mm_encoder(scheduled_encoder_inputs)
+ 
+         if input_batch.num_tokens == 0:
+@@ -168,7 +195,11 @@ class DefaultModelState(ModelState):
+         # input_batch.input_ids may be padded for CUDA graphs.
+         input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
+ 
+-        if self.supports_mm_inputs:
++        if fast_text:
++            inputs_embeds = self.encoder_runner.get_text_only_inputs_embeds(
++                input_ids_unpadded
++            )
++        elif self.supports_mm_inputs:
+             mm_embeds, is_mm_embed = super().gather_mm_embeddings(input_batch)
+             if self.mm_pruner is not None and mm_embeds:
+                 # EVS: recompute mrope positions for pruned media.

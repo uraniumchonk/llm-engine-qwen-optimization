@@ -1,0 +1,113 @@
+From b77bdbb6a35d9a90318e00e7b4200b7f25f460a2 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E006c: small-M in_proj_ba dispatch as custom op
+ vllm.small_m_bf16_linear (run-time M test)
+
+Port of E006c: the M test runs inside a custom op, so torch.compile cannot fix the branch at trace time.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E006c.
+---
+ vllm/model_executor/layers/linear.py          | 11 +++---
+ .../layers/mamba/gdn/qwen_gdn_linear_attn.py  |  3 ++
+ .../layers/mamba/gdn/small_m_bf16_gemm.py     | 34 ++++++++++++++++++-
+ 3 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index bf73cf2..c615a61 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -235,18 +235,17 @@ class UnquantizedLinearMethod(LinearMethodBase):
+             return linear_batch_invariant(x, layer.weight, bias)
+         # meow E006a: GDN in_proj_ba sets this only with VLLM_E006_SMALL_M=1.
+         # M<=16, N narrow, K long: F.linear picks a 16x16 WMMA tile on SM86.
++        # meow E006c: the M test runs inside the custom op at run time; a
++        # Python shape test here is fixed once by torch.compile tracing.
+         if (
+             getattr(layer, "small_m_bf16_gemm", False)
++            and bias is None
++            and x.is_cuda
+             and x.dtype == torch.bfloat16
+             and layer.weight.dtype == torch.bfloat16
+             and x.ndim == 2
+-            and 0 < x.shape[0] <= 16
+         ):
+-            from vllm.model_executor.layers.mamba.gdn.small_m_bf16_gemm import (
+-                small_m_bf16_linear,
+-            )
+-
+-            return small_m_bf16_linear(x, layer.weight, bias)
++            return torch.ops.vllm.small_m_bf16_linear(x, layer.weight)
+         return self._gemm_impl(layer, x, layer.weight, bias)
+ 
+ 
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index f872e7b..132718c 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -1328,6 +1328,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         if _E006_SMALL_M:
+             # meow E006a: read by UnquantizedLinearMethod.apply; quantized
+             # methods ignore it. Unset switch: no attribute, upstream path.
++            # meow E006c: importing registers torch.ops.vllm.small_m_bf16_linear.
++            import vllm.model_executor.layers.mamba.gdn.small_m_bf16_gemm  # noqa: F401
++
+             linear.small_m_bf16_gemm = True
+         return linear
+ 
+diff --git a/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py b/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py
+index 1102f24..1bf9c69 100644
+--- a/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py
++++ b/vllm/model_executor/layers/mamba/gdn/small_m_bf16_gemm.py
+@@ -23,14 +23,18 @@ Indexing contract:
+     W index: n * stride_wn + k * stride_wk
+ 
+ Switch: in_proj_ba is marked for this path only when VLLM_E006_SMALL_M=1
+-(read in qwen_gdn_linear_attn.create_ba_proj). Unset: upstream F.linear.
++(read in qwen_gdn_linear_attn.create_ba_proj); the custom op below also
++reads it at run time. Unset: upstream F.linear.
+ """
+ 
+ from __future__ import annotations
+ 
++import os
++
+ import torch
+ 
+ from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ SPLIT_K = 32
+ BLOCK_N = 16
+@@ -148,3 +152,31 @@ def small_m_bf16_linear(
+     if bias is not None:
+         y = y + bias.float()
+     return y.to(x.dtype)
++
++
++# meow E006c: torch.compile traces UnquantizedLinearMethod.apply with a
++# symbolic M, so a Python `x.shape[0] <= 16` test there is resolved once at
++# trace time. Registering the call as an opaque custom op moves the
++# M <= MAX_M dispatch to run time, including CUDA-graph capture per size.
++# (The NVIDIA Qwen4Exp model is not torch.compiled; Qwen3.5/3.6 models are.)
++# The switch is read here too: an unregistered env var is not part of the
++# compile cache key (vllm/envs.py compile_factors), so a graph traced with
++# the switch on and reused with it off still runs F.linear.
++_E006_ON = os.environ.get("VLLM_E006_SMALL_M", "0") == "1"
++
++
++def _small_m_bf16_linear_op(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    if not _E006_ON:
++        return torch.nn.functional.linear(x, weight)
++    return small_m_bf16_linear(x, weight, None)
++
++
++def _small_m_bf16_linear_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++direct_register_custom_op(
++    op_name="small_m_bf16_linear",
++    op_func=_small_m_bf16_linear_op,
++    fake_impl=_small_m_bf16_linear_fake,
++)

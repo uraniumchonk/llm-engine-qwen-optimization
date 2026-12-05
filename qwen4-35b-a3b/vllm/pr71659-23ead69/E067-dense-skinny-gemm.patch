@@ -1,0 +1,670 @@
+From b7fc289f903ac13ae0957505d3cad98eaf23ae0d Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E067: skinny-M BF16 GEMM for planned dense layers and lm_head
+ behind VLLM_MEOW_DENSE_GEMM=1
+
+A Triton GEMM with per-(N, K, M) plans measured on one RTX 3090 for this model's BF16 layers
+(GDN, QSA, hyper-connection, shared expert, lm_head); F.linear where nothing is planned.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E067.
+---
+ vllm/model_executor/layers/linear.py          |  21 ++
+ vllm/model_executor/layers/meow_dense_gemm.py | 346 ++++++++++++++++++
+ .../layers/meow_dense_gemm_plans.py           | 189 ++++++++++
+ .../layers/vocab_parallel_embedding.py        |  19 +
+ 4 files changed, 575 insertions(+)
+ create mode 100644 vllm/model_executor/layers/meow_dense_gemm.py
+ create mode 100644 vllm/model_executor/layers/meow_dense_gemm_plans.py
+
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index c615a61..fb0d357 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from abc import abstractmethod
+ from collections.abc import Callable, Iterable
+ from functools import partial
+@@ -50,6 +51,11 @@ from vllm.platforms import current_platform
+ 
+ logger = init_logger(__name__)
+ 
++# meow E067: VLLM_MEOW_DENSE_GEMM=1 routes planned BF16 layers (per-rank
++# [N, K] and M in meow_dense_gemm_plans.py) to torch.ops.vllm.meow_dense_gemm.
++# Unset or other: the module is never imported and apply() is upstream.
++_MEOW_DENSE_GEMM = os.environ.get("VLLM_MEOW_DENSE_GEMM", "0") == "1"
++
+ WEIGHT_LOADER_V2_SUPPORTED = [
+     "UnquantizedLinearMethod",
+     "CompressedTensorsLinearMethod",
+@@ -222,6 +228,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
+             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
+         elif self._gemm_impl is cuda_unquantized_gemm:
+             maybe_use_skinny_gemm(layer)
++            if _MEOW_DENSE_GEMM:
++                from vllm.model_executor.layers.meow_dense_gemm import (
++                    maybe_mark_meow_dense,
++                )
++
++                maybe_mark_meow_dense(layer)
+ 
+     def apply(
+         self,
+@@ -246,6 +258,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
+             and x.ndim == 2
+         ):
+             return torch.ops.vllm.small_m_bf16_linear(x, layer.weight)
++        # meow E067: set only with VLLM_MEOW_DENSE_GEMM=1; the op picks
++        # the plan from M at run time (F.linear where nothing is planned).
++        if (
++            getattr(layer, "meow_dense_gemm", False)
++            and bias is None
++            and x.dtype == torch.bfloat16
++        ):
++            y = torch.ops.vllm.meow_dense_gemm(x.reshape(-1, x.shape[-1]), layer.weight)
++            return y.view(*x.shape[:-1], y.shape[-1])
+         return self._gemm_impl(layer, x, layer.weight, bias)
+ 
+ 
+diff --git a/vllm/model_executor/layers/meow_dense_gemm.py b/vllm/model_executor/layers/meow_dense_gemm.py
+new file mode 100644
+index 0000000..dcb4e9d
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_dense_gemm.py
+@@ -0,0 +1,346 @@
++# SPDX-License-Identifier: Apache-2.0
++"""meow E067: skinny-M BF16 GEMM for unquantized linear layers and lm_head.
++
++Switch: VLLM_MEOW_DENSE_GEMM=1 (read at import). Unset or other: this module is
++not imported by linear.py or vocab_parallel_embedding.py, and every layer runs
++upstream F.linear.
++
++    Y[m, n] = sum_k X[m, k] * W[n, k]      (= F.linear(X, W), W is [N, K] bf16)
++
++Weights are not changed (BF16, bit-exact); only the fp32 summation order differs
++from cuBLAS. One launch per call. Grid (cdiv(N, BLOCK_N), SPLIT_K): each program
++streams its W rows [BLOCK_N, K / SPLIT_K] once and accumulates in fp32 (tl.dot).
++SPLIT_K == 1 rounds to bf16 and stores. SPLIT_K > 1: each program stores its
++fp32 partial to a workspace, then takes a ticket on a per-N-block counter (CTA
++barrier, then one gpu-scope acq_rel atomic, as in CUTLASS's serial split-K
++semaphore); the program that draws the last ticket adds the SPLIT_K partials in
++the fixed order s = 0..SPLIT_K-1 (deterministic), rounds once to bf16, stores,
++and resets the counter to 0 for the next call.
++
++Plans: meow_dense_gemm_plans.PLANS[capability][(N, K)] gives a config per M
++(generated from a bench on one RTX 3090 by a script of ours, not in this repo).
++An unplanned (N, K, M), a non-bf16 or misaligned input, or bias: F.linear.
++
++Marking: UnquantizedLinearMethod / UnquantizedEmbeddingMethod
++.process_weights_after_loading call maybe_mark_meow_dense(layer), which sets
++layer.meow_dense_gemm = True when the per-rank weight shape has a plan. apply()
++then calls torch.ops.vllm.meow_dense_gemm(x, weight): an opaque custom op, so
++the M lookup happens at run time (including each CUDA-graph capture size), not
++once at torch.compile trace time.
++
++Split-K scratch (workspace + counters) is per CUDA stream: a pool of _SLOTS
++slots allocated and zeroed once outside graph capture (at the first marked
++layer); a stream takes a free slot on its first call. Calls on one stream are
++serialized; calls on two streams (GDN in_proj_ba on the aux stream next to
++in_proj_qkvz; any other concurrent stream) never share scratch. A stream that
++finds no free slot runs F.linear for split-K plans.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_MEOW_DENSE_GEMM", "0") == "1"
++_SLOTS = 8
++
++
++@triton.jit
++def _meow_dense_gemm_kernel(
++    x_ptr,
++    w_ptr,
++    y_ptr,
++    ws_ptr,
++    cnt_ptr,
++    M,
++    N,
++    stride_xm,
++    stride_wn,
++    stride_ym,
++    k_per,
++    N_PAD,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++    USE_DOT: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    mask_m = offs_m < M
++    mask_n = offs_n < N
++    k0 = pid_k * k_per
++    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + (k0 + offs_k)[None, :]
++    w_ptrs = w_ptr + offs_n[:, None] * stride_wn + (k0 + offs_k)[None, :]
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(0, k_per, BLOCK_K):
++        x = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
++        w = tl.load(w_ptrs, mask=mask_n[:, None], other=0.0)
++        if USE_DOT:
++            acc = tl.dot(x, tl.trans(w), acc)
++        else:
++            prod = x.to(tl.float32)[:, None, :] * w.to(tl.float32)[None, :, :]
++            acc += tl.sum(prod, axis=2)
++        x_ptrs += BLOCK_K
++        w_ptrs += BLOCK_K
++
++    mask_mn = mask_m[:, None] & mask_n[None, :]
++    y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :]
++    if SPLIT_K == 1:
++        tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=mask_mn)
++    else:
++        part = ws_ptr + offs_m[:, None] * N_PAD + offs_n[None, :]
++        tl.store(part + pid_k * (BLOCK_M * N_PAD), acc, mask=mask_m[:, None])
++        # All threads' partial stores precede the ticket (CTA barrier, then a
++        # gpu-scope acq_rel atomic by one thread).
++        tl.debug_barrier()
++        ticket = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
++        if ticket == SPLIT_K - 1:
++            total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++            for s in range(SPLIT_K):
++                total += tl.load(part + s * (BLOCK_M * N_PAD), mask=mask_m[:, None],
++                                 other=0.0, cache_modifier=".cg")
++            tl.store(y_ptrs, total.to(y_ptr.dtype.element_ty), mask=mask_mn)
++            tl.atomic_xchg(cnt_ptr + pid_n, 0, sem="relaxed", scope="gpu")
++
++
++# ---------------------------------------------------------------- plans
++
++# (block_m, block_n, block_k, split_k, num_warps, num_stages, use_dot)
++Config = tuple[int, int, int, int, int, int, bool]
++
++_plans: dict[tuple[int, int], dict[int, Config]] | None = None
++_plan_capability: tuple[int, int] | None = None
++
++
++def _load_plans() -> dict[tuple[int, int], dict[int, Config]]:
++    global _plans, _plan_capability
++    if _plans is None:
++        from vllm.model_executor.layers.meow_dense_gemm_plans import PLANS
++        from vllm.platforms import current_platform
++
++        cap = current_platform.get_device_capability()
++        _plan_capability = None if cap is None else (cap.major, cap.minor)
++        table = PLANS.get(_plan_capability, {})
++        _plans = {
++            nk: {m: cfg for lo, hi, cfg in rng for m in range(lo, hi + 1)}
++            for nk, rng in table.items()
++        }
++    return _plans
++
++
++def plan_for(n: int, k: int, m: int) -> Config | None:
++    per_m = _load_plans().get((n, k))
++    return None if per_m is None else per_m.get(m)
++
++
++def _scratch_sizes(plans: dict[tuple[int, int], dict[int, Config]]) -> tuple[int, int]:
++    """(fp32 workspace elements, int32 counters) one call can need at most."""
++    ws, cnt = 1, 1
++    for (n, _k), per_m in plans.items():
++        for bm, bn, _bk, sk, _w, _s, _dot in per_m.values():
++            if sk > 1:
++                nb = triton.cdiv(n, bn)
++                ws = max(ws, sk * bm * nb * bn)
++                cnt = max(cnt, nb)
++    # Rows of the slot pool start 256-byte aligned: Triton specializes kernels
++    # on 16-byte pointer alignment, so every slot must match the warmed-up one.
++    return triton.cdiv(ws, 64) * 64, triton.cdiv(cnt, 64) * 64
++
++
++# ---------------------------------------------------------------- scratch
++
++
++class _Scratch:
++    """Per-device pool of split-K slots; one slot per CUDA stream."""
++
++    def __init__(self, device: torch.device) -> None:
++        ws, cnt = _scratch_sizes(_load_plans())
++        self.ws = torch.empty((_SLOTS, ws), dtype=torch.float32, device=device)
++        self.cnt = torch.zeros((_SLOTS, cnt), dtype=torch.int32, device=device)
++        self.by_stream: dict[int, int] = {}
++        self.ws_bytes = ws * 4
++        self.full_logged = False
++
++    def slot(self, stream: int) -> int | None:
++        s = self.by_stream.get(stream)
++        if s is None and len(self.by_stream) < _SLOTS:
++            s = len(self.by_stream)
++            self.by_stream[stream] = s
++        return s
++
++
++_scratch: dict[int, _Scratch] = {}
++
++
++def _scratch_for(device: torch.device) -> _Scratch | None:
++    sc = _scratch.get(device.index)
++    if sc is None:
++        if torch.cuda.is_current_stream_capturing():
++            # Zeroed counters cannot be made inside a capture (the memset would
++            # only run on replay of this one graph).
++            return None
++        sc = _Scratch(device)
++        _scratch[device.index] = sc
++    return sc
++
++
++# ---------------------------------------------------------------- launch
++
++
++def _launch(x: torch.Tensor, w: torch.Tensor, cfg: Config,
++            ws: torch.Tensor, cnt: torch.Tensor) -> torch.Tensor:
++    m, k = x.shape
++    n = w.shape[0]
++    bm, bn, bk, sk, nw, ns, use_dot = cfg
++    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
++    nb = triton.cdiv(n, bn)
++    _meow_dense_gemm_kernel[(nb, sk)](
++        x, w, y, ws, cnt, m, n, x.stride(0), w.stride(0), y.stride(0),
++        k // sk, nb * bn,
++        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=sk, USE_DOT=use_dot,
++        num_warps=nw, num_stages=ns,
++    )
++    return y
++
++
++def _usable(x: torch.Tensor, w: torch.Tensor) -> bool:
++    # Inputs the kernel was compiled and checked for: 2-D bf16 CUDA, unit
++    # inner stride, 16-byte aligned rows (keeps Triton's specialization set to
++    # the one warmed up at load).
++    return (
++        x.dim() == 2
++        and x.is_cuda
++        and w.device == x.device
++        and x.dtype == torch.bfloat16
++        and w.dtype == torch.bfloat16
++        and x.shape[1] == w.shape[1]
++        and x.stride(1) == 1
++        and x.stride(0) % 16 == 0
++        and x.data_ptr() % 16 == 0
++        and w.is_contiguous()
++    )
++
++
++# "logged": the layer count last logged (the summary is logged again if more
++# layers are marked after the first call, e.g. a drafter loaded later).
++_stats = {"layers": 0, "shapes": {}, "logged": -1, "fallback_layout": 0,
++          "fallback_slot": 0}
++
++
++def meow_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    """F.linear(x, weight) through the plan; F.linear where nothing is planned."""
++    if not ON:
++        return torch.nn.functional.linear(x, weight)
++    if _stats["logged"] != _stats["layers"]:
++        _log_summary()
++    cfg = plan_for(weight.shape[0], weight.shape[1], x.shape[0]) if x.dim() == 2 else None
++    if cfg is None:
++        return torch.nn.functional.linear(x, weight)
++    if not _usable(x, weight):
++        _stats["fallback_layout"] += 1
++        return torch.nn.functional.linear(x, weight)
++    sc = _scratch_for(x.device)
++    if sc is None:
++        _stats["fallback_slot"] += 1
++        return torch.nn.functional.linear(x, weight)
++    slot = 0
++    if cfg[3] > 1:
++        s = sc.slot(torch._C._cuda_getCurrentRawStream(x.device.index))
++        if s is None:
++            if not sc.full_logged:
++                sc.full_logged = True
++                logger.warning("meow E065 dense GEMM: more than %d CUDA streams; "
++                               "split-K plans on the extra streams run F.linear", _SLOTS)
++            _stats["fallback_slot"] += 1
++            return torch.nn.functional.linear(x, weight)
++        slot = s
++    return _launch(x, weight, cfg, sc.ws[slot], sc.cnt[slot])
++
++
++def _meow_dense_gemm_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++direct_register_custom_op(
++    op_name="meow_dense_gemm",
++    op_func=meow_dense_linear,
++    fake_impl=_meow_dense_gemm_fake,
++)
++
++
++# ---------------------------------------------------------------- marking
++
++
++def _log_summary() -> None:
++    _stats["logged"] = _stats["layers"]
++    shapes = _stats["shapes"]
++    sc = next(iter(_scratch.values()), None)
++    logger.info(
++        "meow E065 dense GEMM on (VLLM_MEOW_DENSE_GEMM=1): %d layers planned on "
++        "sm%s in %d shapes [%s]; M outside the plan runs F.linear; split-K "
++        "scratch %d slots x %.2f MiB",
++        _stats["layers"],
++        "".join(map(str, _plan_capability or ("?",))),
++        len(shapes),
++        ", ".join(f"{n}x{k}:{c}" for (n, k), c in sorted(shapes.items())),
++        _SLOTS,
++        (sc.ws_bytes / 2**20) if sc is not None else 0.0,
++    )
++
++
++def _warmup(weight: torch.Tensor) -> None:
++    """Compile and run every planned M of this [N, K] once, outside capture."""
++    n, k = weight.shape
++    per_m = _load_plans()[(n, k)]
++    sc = _scratch_for(weight.device)
++    if sc is None:
++        return
++    slot = sc.slot(torch._C._cuda_getCurrentRawStream(weight.device.index))
++    if slot is None:
++        return
++    x = torch.zeros((max(per_m), k), dtype=torch.bfloat16, device=weight.device)
++    for m, cfg in sorted(per_m.items()):
++        _launch(x[:m], weight, cfg, sc.ws[slot], sc.cnt[slot])
++
++
++def maybe_mark_meow_dense(layer: torch.nn.Module) -> None:
++    """Mark `layer` for torch.ops.vllm.meow_dense_gemm if its weight has a plan."""
++    if not ON:
++        return
++    import vllm.envs as envs
++
++    weight = getattr(layer, "weight", None)
++    plans = _load_plans()
++    if not plans:
++        logger.warning_once(
++            "meow E065 dense GEMM: VLLM_MEOW_DENSE_GEMM=1 but no plan for device "
++            "capability %s; every layer runs F.linear", _plan_capability)
++        return
++    if (
++        envs.VLLM_BATCH_INVARIANT
++        or weight is None
++        or weight.dim() != 2
++        or weight.dtype != torch.bfloat16
++        or not weight.is_contiguous()
++        or getattr(layer, "bias", None) is not None
++        or getattr(layer, "use_skinny_gemm", False)
++        or tuple(weight.shape) not in plans
++    ):
++        return
++    nk = (int(weight.shape[0]), int(weight.shape[1]))
++    if weight.is_cuda and nk not in _stats["shapes"]:
++        _warmup(weight)
++    layer.meow_dense_gemm = True
++    _stats["layers"] += 1
++    _stats["shapes"][nk] = _stats["shapes"].get(nk, 0) + 1
+diff --git a/vllm/model_executor/layers/meow_dense_gemm_plans.py b/vllm/model_executor/layers/meow_dense_gemm_plans.py
+new file mode 100644
+index 0000000..64285ed
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_dense_gemm_plans.py
+@@ -0,0 +1,189 @@
++# SPDX-License-Identifier: Apache-2.0
++# Generated by a bench script of ours (not in this repo); do not edit by hand.
++"""meow E067: per-(N, K, M) plans for VLLM_MEOW_DENSE_GEMM=1.
++
++Source: bench_dense.json (one RTX 3090, 2026-12-04),
++real Qwen4-35B-A3B rank-0 TP2 weights; fusions not used.
++Rule: meow where its correct bench row beats F.linear by more than 3%;
++between benchmarked M only if both neighbours do (config of the upper one).
++M not listed for an [N, K]: F.linear.
++
++PLANS[capability][(N, K)] = [(m_first, m_last,
++    (block_m, block_n, block_k, split_k, num_warps, num_stages, use_dot)), ...]
++"""
++
++PLANS: dict[tuple[int, int], dict[tuple[int, int], list[tuple]]] = {
++    (8, 6): {
++        (32, 2048): [
++            (2, 16, (16, 16, 128, 1, 4, 3, True)),
++        ],
++        (256, 2048): [
++            (2, 16, (16, 16, 64, 8, 4, 3, True)),
++            (17, 32, (32, 16, 64, 8, 4, 3, True)),
++            (33, 64, (64, 16, 128, 8, 4, 3, True)),
++        ],
++        (256, 8192): [
++            (1, 16, (16, 16, 128, 8, 4, 3, True)),
++            (17, 32, (32, 16, 128, 8, 4, 3, True)),
++        ],
++        (272, 8192): [
++            (1, 1, (16, 16, 64, 16, 4, 3, True)),
++            (2, 16, (16, 16, 128, 8, 4, 3, True)),
++            (17, 32, (32, 16, 64, 8, 4, 3, True)),
++            (33, 64, (64, 16, 64, 8, 4, 3, True)),
++        ],
++        (512, 2048): [
++            (2, 4, (16, 16, 64, 8, 4, 3, True)),
++            (5, 16, (16, 16, 64, 4, 4, 3, True)),
++            (17, 32, (32, 16, 64, 4, 4, 3, True)),
++            (33, 64, (64, 16, 64, 4, 4, 3, True)),
++        ],
++        (1024, 2048): [
++            (2, 4, (16, 32, 64, 4, 4, 3, True)),
++            (5, 16, (16, 16, 128, 1, 4, 3, True)),
++            (17, 32, (32, 16, 128, 1, 4, 3, True)),
++            (33, 64, (64, 32, 64, 4, 4, 3, True)),
++        ],
++        (2048, 256): [
++            (1, 16, (16, 32, 64, 1, 4, 3, True)),
++            (17, 32, (32, 32, 64, 1, 4, 3, True)),
++            (33, 64, (64, 32, 64, 1, 4, 3, True)),
++        ],
++        (2048, 2048): [
++            (1, 16, (16, 32, 128, 1, 4, 3, True)),
++            (17, 32, (32, 32, 128, 1, 4, 3, True)),
++            (33, 64, (64, 32, 128, 1, 4, 3, True)),
++        ],
++        (5248, 2048): [
++            (1, 16, (16, 32, 128, 1, 4, 3, True)),
++            (17, 32, (32, 32, 128, 1, 4, 3, True)),
++            (33, 64, (64, 64, 128, 1, 4, 3, True)),
++        ],
++        (6144, 2048): [
++            (1, 16, (16, 32, 128, 1, 4, 3, True)),
++            (17, 32, (32, 32, 128, 1, 4, 3, True)),
++            (33, 64, (64, 32, 64, 1, 4, 3, True)),
++        ],
++        (8192, 256): [
++            (1, 4, (16, 32, 64, 1, 4, 3, True)),
++            (5, 8, (16, 64, 64, 1, 4, 3, True)),
++            (9, 16, (16, 32, 64, 1, 4, 3, True)),
++            (17, 32, (32, 64, 64, 1, 4, 3, True)),
++            (33, 64, (64, 128, 64, 1, 4, 3, True)),
++        ],
++        (10240, 2048): [
++            (4, 16, (16, 32, 128, 1, 4, 3, True)),
++            (17, 32, (32, 32, 64, 1, 4, 3, True)),
++            (33, 64, (64, 128, 128, 1, 4, 3, True)),
++        ],
++        (124160, 2048): [
++            (1, 1, (16, 16, 128, 1, 4, 3, True)),
++            (2, 16, (16, 128, 128, 1, 4, 3, True)),
++            (17, 32, (32, 128, 128, 1, 4, 3, True)),
++            (33, 64, (64, 128, 64, 1, 4, 3, True)),
++        ],
++    },
++}
++
++# Bench evidence per benchmarked (N, K, M): meow us / F.linear us.
++# Shapes: 32x2048; 256x2048; 256x8192; 272x8192; 512x2048; 1024x2048; 2048x256; 2048x2048; 5248x2048; 6144x2048; 8192x256; 10240x2048; 124160x2048
++
++# 1x2048 M=1: F.linear; shared_expert_gate 5.29/2.92
++# 1x2048 M=2: F.linear; shared_expert_gate 5.23/2.92
++# 1x2048 M=4: F.linear; shared_expert_gate 4.72/2.93
++# 1x2048 M=8: F.linear; shared_expert_gate 4.72/2.74
++# 1x2048 M=16: F.linear; shared_expert_gate 4.73/2.92
++# 1x2048 M=32: F.linear; shared_expert_gate 5.96/2.96
++# 1x2048 M=64: F.linear; shared_expert_gate 10.04/3.53
++# 32x2048 M=1: F.linear; gdn_ba 5.58/3.16
++# 32x2048 M=2: meow; gdn_ba 5.73/13.92
++# 32x2048 M=4: meow; gdn_ba 5.72/13.84
++# 32x2048 M=8: meow; gdn_ba 5.72/13.88
++# 32x2048 M=16: meow; gdn_ba 5.63/13.93
++# 32x2048 M=32: F.linear; gdn_ba 5.99/3.95
++# 32x2048 M=64: F.linear; gdn_ba 9.18/3.96
++# 256x2048 M=1: F.linear; router 4.01/3.36
++# 256x2048 M=2: meow; router 4.02/5.07
++# 256x2048 M=4: meow; router 3.77/5.10
++# 256x2048 M=8: meow; router 3.82/4.78
++# 256x2048 M=16: meow; router 3.95/4.89
++# 256x2048 M=32: meow; router 4.78/6.50
++# 256x2048 M=64: meow; router 6.62/7.19
++# 256x8192 M=1: meow; hc_final_down 7.59/10.50
++# 256x8192 M=2: meow; hc_final_down 7.59/9.90
++# 256x8192 M=4: meow; hc_final_down 7.59/9.90
++# 256x8192 M=8: meow; hc_final_down 7.68/10.03
++# 256x8192 M=16: meow; hc_final_down 7.77/10.15
++# 256x8192 M=32: meow; hc_final_down 8.45/11.26
++# 256x8192 M=64: F.linear; hc_final_down 12.67/11.90
++# 272x8192 M=1: meow; hc_down_inject 8.28/10.28
++# 272x8192 M=2: meow; hc_down_inject 8.19/10.92
++# 272x8192 M=4: meow; hc_down_inject 8.36/11.09
++# 272x8192 M=8: meow; hc_down_inject 7.94/11.26
++# 272x8192 M=16: meow; hc_down_inject 8.40/10.50
++# 272x8192 M=32: meow; hc_down_inject 9.73/24.75
++# 272x8192 M=64: meow; hc_down_inject 14.68/25.17
++# 512x2048 M=1: F.linear; shared_gate_up 5.35/4.65
++# 512x2048 M=2: meow; shared_gate_up 5.27/7.94
++# 512x2048 M=4: meow; shared_gate_up 4.99/7.85
++# 512x2048 M=8: meow; shared_gate_up 5.12/7.21
++# 512x2048 M=16: meow; shared_gate_up 5.16/7.25
++# 512x2048 M=32: meow; shared_gate_up 5.97/6.76
++# 512x2048 M=64: meow; shared_gate_up 8.62/9.05
++# 1024x2048 M=1: F.linear; mtp_fc_embedding 7.42/7.17, mtp_fc_hidden 7.34/7.17
++# 1024x2048 M=2: meow; mtp_fc_embedding 7.42/9.89, mtp_fc_hidden 7.42/9.90
++# 1024x2048 M=4: meow; mtp_fc_embedding 7.51/9.90, mtp_fc_hidden 7.42/9.90
++# 1024x2048 M=8: meow; mtp_fc_embedding 7.51/9.90, mtp_fc_hidden 7.42/9.86
++# 1024x2048 M=16: meow; mtp_fc_embedding 7.51/9.90, mtp_fc_hidden 7.51/9.90
++# 1024x2048 M=32: meow; mtp_fc_embedding 7.94/12.54, mtp_fc_hidden 7.85/12.63
++# 1024x2048 M=64: meow; mtp_fc_embedding 10.62/16.04, mtp_fc_hidden 10.67/16.04
++# 1024x2048 M=128: F.linear; mtp_fc_embedding meow - / None, mtp_fc_hidden 21.50/16.73
++# 2048x256 M=1: meow; shared_down 2.86/3.78
++# 2048x256 M=2: meow; shared_down 3.03/4.29
++# 2048x256 M=4: meow; shared_down 3.07/4.22
++# 2048x256 M=8: meow; shared_down 3.05/4.22
++# 2048x256 M=16: meow; shared_down 3.22/4.31
++# 2048x256 M=32: meow; shared_down 3.39/4.42
++# 2048x256 M=64: meow; shared_down 4.52/8.41
++# 2048x2048 M=1: meow; gdn_out 12.16/12.80, qsa_o 11.90/12.93
++# 2048x2048 M=2: meow; gdn_out 12.16/17.66, qsa_o 11.90/16.25
++# 2048x2048 M=4: meow; gdn_out 12.03/17.92, qsa_o 11.90/16.26
++# 2048x2048 M=8: meow; gdn_out 12.16/17.60, qsa_o 11.90/16.38
++# 2048x2048 M=16: meow; gdn_out 12.16/17.79, qsa_o 12.03/16.38
++# 2048x2048 M=32: meow; gdn_out 12.80/23.55, qsa_o 12.54/21.25
++# 2048x2048 M=64: meow; gdn_out 17.22/18.43, qsa_o 15.36/17.79
++# 5248x2048 M=1: meow; qsa_qkv_idx 26.75/28.03
++# 5248x2048 M=2: meow; qsa_qkv_idx 26.75/30.34
++# 5248x2048 M=4: meow; qsa_qkv_idx 26.75/30.34
++# 5248x2048 M=8: meow; qsa_qkv_idx 26.88/30.46
++# 5248x2048 M=16: meow; qsa_qkv_idx 27.01/30.34
++# 5248x2048 M=32: meow; qsa_qkv_idx 27.90/30.91
++# 5248x2048 M=64: meow; qsa_qkv_idx 29.82/31.74
++# 6144x2048 M=1: meow; gdn_qkvz 31.10/32.25
++# 6144x2048 M=2: meow; gdn_qkvz 31.23/32.77
++# 6144x2048 M=4: meow; gdn_qkvz 31.23/32.90
++# 6144x2048 M=8: meow; gdn_qkvz 31.36/33.09
++# 6144x2048 M=16: meow; gdn_qkvz 31.62/33.15
++# 6144x2048 M=32: meow; gdn_qkvz 32.64/43.65
++# 6144x2048 M=64: meow; gdn_qkvz 41.86/43.52
++# 8192x256 M=1: meow; hc_up 6.91/7.85
++# 8192x256 M=2: meow; hc_up 6.91/7.85
++# 8192x256 M=4: meow; hc_up 6.91/7.85
++# 8192x256 M=8: meow; hc_up 7.00/7.85
++# 8192x256 M=16: meow; hc_up 7.08/7.85
++# 8192x256 M=32: meow; hc_up 7.77/9.86
++# 8192x256 M=64: meow; hc_up 9.30/10.41
++# 10240x2048 M=1: F.linear; ple_kv 49.92/51.07
++# 10240x2048 M=2: F.linear; ple_kv 50.05/51.01
++# 10240x2048 M=4: meow; ple_kv 50.05/57.54
++# 10240x2048 M=8: meow; ple_kv 50.18/57.34
++# 10240x2048 M=16: meow; ple_kv 50.69/57.60
++# 10240x2048 M=32: meow; ple_kv 52.35/58.50
++# 10240x2048 M=64: meow; ple_kv 56.58/59.13
++# 124160x2048 M=1: meow; lm_head 575.55/672.90
++# 124160x2048 M=2: meow; lm_head 576.90/609.54
++# 124160x2048 M=4: meow; lm_head 578.75/605.57
++# 124160x2048 M=8: meow; lm_head 581.63/608.83
++# 124160x2048 M=16: meow; lm_head 586.75/619.26
++# 124160x2048 M=32: meow; lm_head 597.50/635.33
++# 124160x2048 M=64: meow; lm_head 641.54/668.29
+diff --git a/vllm/model_executor/layers/vocab_parallel_embedding.py b/vllm/model_executor/layers/vocab_parallel_embedding.py
+index 29adf74..19e76d0 100644
+--- a/vllm/model_executor/layers/vocab_parallel_embedding.py
++++ b/vllm/model_executor/layers/vocab_parallel_embedding.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ 
+@@ -39,6 +40,10 @@ from vllm.platforms import current_platform
+ 
+ DEFAULT_VOCAB_PADDING_SIZE = 64
+ 
++# meow E067: VLLM_MEOW_DENSE_GEMM=1 routes a planned BF16 lm_head to
++# torch.ops.vllm.meow_dense_gemm (meow_dense_gemm.py). Unset: upstream.
++_MEOW_DENSE_GEMM = os.environ.get("VLLM_MEOW_DENSE_GEMM", "0") == "1"
++
+ 
+ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
+     """Unquantized method for embeddings."""
+@@ -74,6 +79,12 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
+             layer.cpu_linear = None
+         elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
+             maybe_use_skinny_gemm(layer)
++            if _MEOW_DENSE_GEMM:
++                from vllm.model_executor.layers.meow_dense_gemm import (
++                    maybe_mark_meow_dense,
++                )
++
++                maybe_mark_meow_dense(layer)
+ 
+     def apply(
+         self,
+@@ -87,6 +98,14 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
+             return linear_batch_invariant(x, layer.weight, bias)
+         if current_platform.is_cpu() and getattr(layer, "cpu_linear", None) is None:
+             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
++        # meow E067 (lm_head): see linear.py _MEOW_DENSE_GEMM.
++        if (
++            getattr(layer, "meow_dense_gemm", False)
++            and bias is None
++            and x.dtype == torch.bfloat16
++        ):
++            y = torch.ops.vllm.meow_dense_gemm(x.reshape(-1, x.shape[-1]), layer.weight)
++            return y.view(*x.shape[:-1], y.shape[-1])
+         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
+ 
+     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:

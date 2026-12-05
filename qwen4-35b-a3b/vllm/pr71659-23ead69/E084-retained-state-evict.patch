@@ -1,0 +1,1214 @@
+From 66a52fed4c63dc94ab1bc35fc0df9d38e59000bd Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E084: evict LMCache-stored retained GDN states first (B3) and
+ store the last boundary state (B4)
+
+B3 VLLM_MEOW_KV_EVICT_STORED=1 (with LMCache's LMCACHE_MEOW_EVICT_STORED=1): retained Mamba states
+that LMCache has stored are evicted first. B4 VLLM_MEOW_KV_B4=1: the prompt's last block-boundary
+state reaches the KV connector under --prefix-match-unit 64. Both off when unset.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E084.
+---
+ vllm/meow_b4.py                               |  90 +++++++++++
+ .../model_executor/layers/mamba/checkpoint.py |   3 +
+ .../layers/mamba/gdn/qwen_gdn_linear_attn.py  |  43 +++++
+ vllm/models/qwen4_exp/amd/ple_layer.py        |   9 ++
+ vllm/models/qwen4_exp/nvidia/ple_layer.py     |   9 ++
+ .../flash_linear_attention/ops/chunk.py       |  39 +++--
+ .../ops/chunk_delta_h.py                      |  35 +++-
+ vllm/v1/attention/backends/gdn_attn.py        |   3 +
+ vllm/v1/attention/backends/short_conv_attn.py |   2 +
+ vllm/v1/core/block_pool.py                    |  56 +++++++
+ vllm/v1/core/kv_cache_manager.py              |  45 +++++-
+ vllm/v1/core/sched/output.py                  |   5 +
+ vllm/v1/core/sched/scheduler.py               |  64 ++++++++
+ vllm/v1/core/single_type_kv_cache_manager.py  | 152 +++++++++++++++++-
+ vllm/v1/worker/gpu/model_runner.py            |   8 +
+ .../worker/gpu/model_states/mamba_hybrid.py   |  87 +++++++++-
+ 16 files changed, 636 insertions(+), 14 deletions(-)
+ create mode 100644 vllm/meow_b4.py
+
+diff --git a/vllm/meow_b4.py b/vllm/meow_b4.py
+new file mode 100644
+index 0000000..fa8e848
+--- /dev/null
++++ b/vllm/meow_b4.py
+@@ -0,0 +1,90 @@
++"""E084 B4: the prompt's last block-boundary Mamba state reaches the
++KV connector under a sub-block prefix match unit, in the same forward step.
++
++Off unless VLLM_MEOW_KV_B4=1. Needs a KV connector (the scheduler turns it off without one).
++
++Why: with --prefix-match-unit 64 the prompt's final chunk exports its internal checkpoint
++T = floor64(P - 1) into column E / block - 1, the column whose block ends at
++E = floor(T / block) * block. That column then holds a mid-block state, so the state after E
++tokens never exists: vLLM keeps T for local hits, but LMCache stores only block-end states, so
++its last stored state falls back to the previous retained boundary (E084 card: tail_load
++cached 13056 vs want 15232).
++
++What: when the final chunk starts before E (query_start < E < T), MambaManager allocates one
++private side block per Mamba group, offers (group, side block, E) to the connector, and the
++worker exports the state after E tokens into it from the same forward (a second checkpoint in
++the FLA kernel, the conv window from the chunk input). T stays in its column, so local hits are
++unchanged. The side block is never hashed and is freed with the request (after the connector's
++delayed free), so nothing local can hit it.
++
++The scheduler and the worker decide with the same rule, `boundary`, from the chunk's query
++range and its internal checkpoint; the worker checks that the scheduler's E matches its own.
++"""
++from __future__ import annotations
++
++import os
++
++ON = os.environ.get("VLLM_MEOW_KV_B4", "0") == "1"
++
++# FLA's chunked GDN kernel stores states on its 64-token chunk grid.
++FLA_CHUNK = 64
++
++
++def boundary(
++    query_start: int, query_end: int, checkpoint_position: int, block_size: int
++) -> int:
++    """The block boundary E whose state B4 exports for a chunk [query_start, query_end) with
++    an internal checkpoint at `checkpoint_position` (0 = none); 0 = no export.
++
++    E = floor(T / block) * block, strictly after the chunk start and before T, on the FLA chunk
++    grid counted from the chunk start.
++    """
++    if checkpoint_position <= 0 or checkpoint_position % block_size == 0:
++        return 0
++    e = checkpoint_position // block_size * block_size
++    if not query_start < e < checkpoint_position < query_end:
++        return 0
++    if (e - query_start) % FLA_CHUNK:
++        return 0
++    return e
++
++
++def side_rows(
++    seq_lens: list[int],
++    query_lens: list[int],
++    checkpoint_offsets: list[int],
++    side: list[tuple[int, dict[int, int]] | None],
++    block_size: int,
++    group_id: int,
++) -> tuple[list[int], list[int]]:
++    """Per checkpoint row: the offset of E into the row's query (0 = none) and the side block
++    id of `group_id` (0 = none). `side[i]` is what the scheduler sent for row i:
++    (E, {group id: side block id}) or None.
++
++    Raises if the scheduler's E differs from this rule's: the connector would store a block
++    nobody wrote.
++    """
++    offsets, ids = [], []
++    for seq_len, query_len, off, s in zip(
++        seq_lens, query_lens, checkpoint_offsets, side, strict=True
++    ):
++        if s is None:
++            offsets.append(0)
++            ids.append(0)
++            continue
++        e_sched, by_group = s
++        query_start = seq_len - query_len
++        e = boundary(query_start, seq_len, query_start + off if off else 0, block_size)
++        if e != e_sched:
++            raise RuntimeError(
++                f"E084 B4: scheduler sent boundary {e_sched} for a row the worker rule "
++                f"gives {e} (query [{query_start}, {seq_len}), checkpoint offset {off})"
++            )
++        block_id = by_group.get(group_id, 0)
++        offsets.append(e - query_start if block_id else 0)
++        ids.append(block_id)
++    return offsets, ids
++
++
++def describe() -> str:
++    return "E084 B4 (VLLM_MEOW_KV_B4=1): prompt's last block-boundary state to the connector"
+diff --git a/vllm/model_executor/layers/mamba/checkpoint.py b/vllm/model_executor/layers/mamba/checkpoint.py
+index 01bcde0..2373b14 100644
+--- a/vllm/model_executor/layers/mamba/checkpoint.py
++++ b/vllm/model_executor/layers/mamba/checkpoint.py
+@@ -82,6 +82,8 @@ class MambaPrefillCheckpointMetadata:
+     # with the same spec can re-derive its own ``state_indices``.
+     request_rows: torch.Tensor | None = None
+     block_cols: torch.Tensor | None = None
++    # E084 B4: host copy of ``request_rows`` (batch rows of the checkpoint rows).
++    rows: list[int] | None = None
+ 
+     def regather_state_indices(
+         self, block_table: torch.Tensor
+@@ -159,6 +161,7 @@ class MambaPrefillCheckpointBuilder:
+             query_lens=query_lens,
+             request_rows=request_rows_tensor,
+             block_cols=checkpoint_cols_tensor,
++            rows=list(request_rows),
+         )
+ 
+ 
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 4074cdf..956a34f 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -14,6 +14,7 @@ from einops import rearrange
+ from torch import nn
+ from transformers import Qwen3NextConfig
+ 
++from vllm import meow_b4 as _meow_b4  # E084 B4
+ from vllm import _custom_ops as ops
+ from vllm import envs
+ from vllm._aiter_ops import rocm_aiter_ops
+@@ -2004,6 +2005,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     checkpoint_state=checkpoint_state[:1],
+                     checkpoint_offsets=torch.zeros(1, device=device, dtype=torch.int32),
+                 )
++                if _meow_b4.ON:
++                    # E084 B4: the two-checkpoint variant compiles here, not mid-serving.
++                    b4_state = checkpoint_state[:1].clone()
++                    fla_chunk_gated_delta_rule(
++                        q=q,
++                        k=k,
++                        v=v,
++                        g=g,
++                        beta=beta,
++                        initial_state=state,
++                        output_final_state=True,
++                        cu_seqlens=cu_seqlens,
++                        use_qk_l2norm_in_kernel=False,
++                        checkpoint_state=checkpoint_state[:1],
++                        checkpoint_offsets=torch.zeros(
++                            1, device=device, dtype=torch.int32
++                        ),
++                        checkpoint_state2=b4_state,
++                        checkpoint_offsets2=torch.zeros(
++                            1, device=device, dtype=torch.int32
++                        ),
++                    )
+         except Exception:
+             logger.warning(
+                 "GDN prefill kernel warmup (T=%d) failed for "
+@@ -2858,6 +2881,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         batch's internal prefill checkpoints. Returns the output and the
+         rows' final states.
+         """
++        if attn_metadata.meow_b4 is not None:
++            raise NotImplementedError(
++                "E084 B4 (VLLM_MEOW_KV_B4) exports through the Triton/FLA GDN prefill"
++            )
+         has_initial_state = attn_metadata.prefill_has_initial_state
+         state_indices = attn_metadata.prefill_state_indices
+         assert has_initial_state is not None
+@@ -2961,6 +2988,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         checkpoint_state = checkpoint_state[:num_rows]
+         # The prefill kernel runs the trailing checkpoint rows.
+         first = num_rows - initial_state.shape[0]
++        # E084 B4 (vllm/meow_b4.py): the state after E tokens, into a side block.
++        b4 = attn_metadata.meow_b4
++        b4_state = (
++            checkpoint_state.new_empty(checkpoint_state.shape) if b4 is not None else None
++        )
+         core_out, final_state = fla_chunk_gated_delta_rule(
+             q=q,
+             k=k,
+@@ -2975,6 +3007,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             use_qk_l2norm_in_kernel=False,
+             checkpoint_state=checkpoint_state[first:],
+             checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
++            checkpoint_state2=None if b4_state is None else b4_state[first:],
++            checkpoint_offsets2=None if b4 is None else b4.checkpoint_offsets[first:],
+         )
+         self._checkpoint_exporter.export(
+             checkpoint,
+@@ -2984,6 +3018,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             recurrent_state=ssm_state,
+             cu_seqlens=attn_metadata.non_spec_query_start_loc,
+         )
++        if b4 is not None:
++            self._checkpoint_exporter.export(
++                b4,
++                raw_qkv=conv_input,
++                conv_state=conv_state,
++                recurrent_checkpoint=b4_state,
++                recurrent_state=ssm_state,
++                cu_seqlens=attn_metadata.non_spec_query_start_loc,
++            )
+         return core_out, final_state
+ 
+     def _forward_core_decode_aiter(
+diff --git a/vllm/models/qwen4_exp/amd/ple_layer.py b/vllm/models/qwen4_exp/amd/ple_layer.py
+index 205b60d..f939abd 100644
+--- a/vllm/models/qwen4_exp/amd/ple_layer.py
++++ b/vllm/models/qwen4_exp/amd/ple_layer.py
+@@ -664,6 +664,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+                     cu_seqlens=metadata.non_spec_query_start_loc,
+                     token_indices=non_spec_token_indices,
+                 )
++                if metadata.meow_b4 is not None:
++                    # E084 B4 (vllm/meow_b4.py): the conv window after E tokens.
++                    self._checkpoint_exporter.export(
++                        metadata.meow_b4,
++                        raw_qkv=inputs,
++                        conv_state=conv_state,
++                        cu_seqlens=metadata.non_spec_query_start_loc,
++                        token_indices=non_spec_token_indices,
++                    )
+         else:
+             num_decode_rows = (
+                 non_spec_token_indices.numel()
+diff --git a/vllm/models/qwen4_exp/nvidia/ple_layer.py b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+index a6898dc..b12949e 100644
+--- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
++++ b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+@@ -332,6 +332,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+                     cu_seqlens=metadata.non_spec_query_start_loc,
+                     token_indices=non_spec_token_indices,
+                 )
++                if metadata.meow_b4 is not None:
++                    # E084 B4 (vllm/meow_b4.py): the conv window after E tokens.
++                    self._checkpoint_exporter.export(
++                        metadata.meow_b4,
++                        raw_qkv=inputs,
++                        conv_state=conv_state,
++                        cu_seqlens=metadata.non_spec_query_start_loc,
++                        token_indices=non_spec_token_indices,
++                    )
+         else:
+             num_decode_rows = (
+                 non_spec_token_indices.numel()
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk.py b/vllm/third_party/flash_linear_attention/ops/chunk.py
+index cc7d78e..877e770 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk.py
+@@ -35,6 +35,8 @@ def chunk_gated_delta_rule_fwd(
+     core_attn_out: torch.Tensor | None = None,
+     checkpoint_state: torch.Tensor | None = None,
+     checkpoint_offsets: torch.Tensor | None = None,
++    checkpoint_state2: torch.Tensor | None = None,
++    checkpoint_offsets2: torch.Tensor | None = None,
+ ):
+     g = chunk_local_cumsum(
+         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+@@ -72,6 +74,8 @@ def chunk_gated_delta_rule_fwd(
+         chunk_offsets=chunk_offsets,
+         checkpoint_state=checkpoint_state,
+         checkpoint_offsets=checkpoint_offsets,
++        checkpoint_state2=checkpoint_state2,
++        checkpoint_offsets2=checkpoint_offsets2,
+     )
+     o = chunk_fwd_o(
+         q=q,
+@@ -111,6 +115,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+         core_attn_out: torch.Tensor | None = None,
+         checkpoint_state: torch.Tensor | None = None,
+         checkpoint_offsets: torch.Tensor | None = None,
++        checkpoint_state2: torch.Tensor | None = None,
++        checkpoint_offsets2: torch.Tensor | None = None,
+     ):
+         if use_qk_l2norm_in_kernel:
+             q = l2norm_fwd(q)
+@@ -131,6 +137,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+             core_attn_out=core_attn_out,
+             checkpoint_state=checkpoint_state,
+             checkpoint_offsets=checkpoint_offsets,
++            checkpoint_state2=checkpoint_state2,
++            checkpoint_offsets2=checkpoint_offsets2,
+         )
+         ctx.scale = scale
+         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+@@ -159,6 +167,8 @@ def chunk_gated_delta_rule(
+     core_attn_out: torch.Tensor | None = None,
+     checkpoint_state: torch.Tensor | None = None,
+     checkpoint_offsets: torch.Tensor | None = None,
++    checkpoint_state2: torch.Tensor | None = None,
++    checkpoint_offsets2: torch.Tensor | None = None,
+ ):
+     r"""
+     Args:
+@@ -190,6 +200,8 @@ def chunk_gated_delta_rule(
+         checkpoint_offsets (Optional[torch.Tensor]):
+             Token offsets of shape `[N]`, `0` for none. Only multiples of the 64-token
+             chunk below the sequence length are stored.
++        checkpoint_state2, checkpoint_offsets2 (Optional[torch.Tensor]):
++            A second checkpoint per sequence, same rules (E084 B4, vllm/meow_b4.py).
+     Returns:
+         o (torch.Tensor):
+             Outputs of shape `[B, T, H, V]`.
+@@ -241,23 +253,30 @@ def chunk_gated_delta_rule(
+                 f"The number of initial states is expected to be equal to the number of input sequences, "
+                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}."
+             )
+-    if (checkpoint_state is None) != (checkpoint_offsets is None):
+-        raise ValueError("checkpoint_state and checkpoint_offsets go together")
+-    if checkpoint_state is not None:
++    if checkpoint_state2 is not None and checkpoint_state is None:
++        raise ValueError("checkpoint_state2 needs checkpoint_state")
++    for state_buf, offsets_buf in (
++        (checkpoint_state, checkpoint_offsets),
++        (checkpoint_state2, checkpoint_offsets2),
++    ):
++        if (state_buf is None) != (offsets_buf is None):
++            raise ValueError("checkpoint_state and checkpoint_offsets go together")
++        if state_buf is None:
++            continue
+         N = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
+         # Checked here: input_guard would write into a contiguous copy.
+-        if checkpoint_state.shape != (N, *v.shape[-2:], k.shape[-1]) or not (
+-            checkpoint_state.is_contiguous()
++        if state_buf.shape != (N, *v.shape[-2:], k.shape[-1]) or not (
++            state_buf.is_contiguous()
+         ):
+             raise ValueError(
+                 f"checkpoint_state must be a contiguous [N, H, V, K] buffer for "
+-                f"{N} sequences, got shape {tuple(checkpoint_state.shape)} and "
+-                f"strides {checkpoint_state.stride()}"
++                f"{N} sequences, got shape {tuple(state_buf.shape)} and "
++                f"strides {state_buf.stride()}"
+             )
+-        if checkpoint_offsets.shape != (N,):
++        if offsets_buf.shape != (N,):
+             raise ValueError(
+                 f"checkpoint_offsets must have shape [{N}], got "
+-                f"{tuple(checkpoint_offsets.shape)}"
++                f"{tuple(offsets_buf.shape)}"
+             )
+     if scale is None:
+         scale = k.shape[-1] ** -0.5
+@@ -277,5 +296,7 @@ def chunk_gated_delta_rule(
+         core_attn_out,
+         checkpoint_state,
+         checkpoint_offsets,
++        checkpoint_state2,
++        checkpoint_offsets2,
+     )
+     return o, final_state
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
+index 9695565..1e5a5d7 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
+@@ -30,6 +30,8 @@ _CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
+         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
+         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+         "STORE_CHECKPOINT": lambda args: args["checkpoint_offsets"] is not None,
++        # E084 B4 (vllm/meow_b4.py): a second checkpoint per sequence; None = off.
++        "STORE_CHECKPOINT2": lambda args: args["checkpoint_offsets2"] is not None,
+     }
+ )
+ @triton.autotune(
+@@ -44,7 +46,12 @@ _CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
+ )
+ @triton.jit(
+     do_not_specialize=["T"],
+-    do_not_specialize_on_alignment=["cu_seqlens", "chunk_offsets", "checkpoint_offsets"],
++    do_not_specialize_on_alignment=[
++        "cu_seqlens",
++        "chunk_offsets",
++        "checkpoint_offsets",
++        "checkpoint_offsets2",
++    ],
+ )
+ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
+     k,
+@@ -60,6 +67,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
+     chunk_offsets,
+     checkpoint_state,
+     checkpoint_offsets,
++    checkpoint_state2,
++    checkpoint_offsets2,
+     T,
+     H: tl.constexpr,
+     Hg: tl.constexpr,
+@@ -74,6 +83,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
+     SAVE_NEW_VALUE: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
+     STORE_CHECKPOINT: tl.constexpr,
++    STORE_CHECKPOINT2: tl.constexpr,
+     USE_EXP2: tl.constexpr,
+ ):
+     i_v, i_nh = tl.program_id(0), tl.program_id(1)
+@@ -122,6 +132,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
+         o_c = tl.load(checkpoint_offsets + i_n).to(tl.int32)
+         i_c = tl.where((o_c > 0) & (o_c % BT == 0) & (o_c < T), o_c // BT, -1)
+         checkpoint_state = checkpoint_state + i_nh.to(tl.int64) * V * K
++    if STORE_CHECKPOINT2:
++        o_c2 = tl.load(checkpoint_offsets2 + i_n).to(tl.int32)
++        i_c2 = tl.where((o_c2 > 0) & (o_c2 % BT == 0) & (o_c2 < T), o_c2 // BT, -1)
++        checkpoint_state2 = checkpoint_state2 + i_nh.to(tl.int64) * V * K
+ 
+     # load initial state
+     o_v = i_v * BV + tl.arange(0, BV)
+@@ -184,6 +198,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
+                 if K > 192:
+                     p_c = checkpoint_state + o_v[:, None] * K + o_k4[None, :]
+                     tl.store(p_c, b_h4.to(p_c.dtype.element_ty), mask=m_h4)
++        if STORE_CHECKPOINT2:
++            if i_t == i_c2:
++                p_c = checkpoint_state2 + o_v[:, None] * K + o_k1[None, :]
++                tl.store(p_c, b_h1.to(p_c.dtype.element_ty), mask=m_h1)
++                if K > 64:
++                    p_c = checkpoint_state2 + o_v[:, None] * K + o_k2[None, :]
++                    tl.store(p_c, b_h2.to(p_c.dtype.element_ty), mask=m_h2)
++                if K > 128:
++                    p_c = checkpoint_state2 + o_v[:, None] * K + o_k3[None, :]
++                    tl.store(p_c, b_h3.to(p_c.dtype.element_ty), mask=m_h3)
++                if K > 192:
++                    p_c = checkpoint_state2 + o_v[:, None] * K + o_k4[None, :]
++                    tl.store(p_c, b_h4.to(p_c.dtype.element_ty), mask=m_h4)
+ 
+         p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
+         b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+@@ -321,6 +348,8 @@ def chunk_gated_delta_rule_fwd_h(
+     use_exp2: bool = False,
+     checkpoint_state: torch.Tensor | None = None,
+     checkpoint_offsets: torch.Tensor | None = None,
++    checkpoint_state2: torch.Tensor | None = None,
++    checkpoint_offsets2: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+     """Run the chunk-state recurrence.
+ 
+@@ -330,6 +359,8 @@ def chunk_gated_delta_rule_fwd_h(
+         checkpoint_offsets: `[N]` token offset into each sequence; `0` for
+             none. Only multiples of `chunk_size` below the sequence length are
+             stored, and other rows are left untouched.
++        checkpoint_state2, checkpoint_offsets2: a second checkpoint per
++            sequence, same rules (E084 B4, vllm/meow_b4.py); None = none.
+ 
+     Returns:
+         The per-chunk states, the new values if `save_new_value`, and the final
+@@ -376,6 +407,8 @@ def chunk_gated_delta_rule_fwd_h(
+         chunk_offsets=chunk_offsets,
+         checkpoint_state=checkpoint_state,
+         checkpoint_offsets=checkpoint_offsets,
++        checkpoint_state2=checkpoint_state2,
++        checkpoint_offsets2=checkpoint_offsets2,
+         T=T,
+         H=H,
+         Hg=Hg,
+diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
+index 30f54ab..e668358 100644
+--- a/vllm/v1/attention/backends/gdn_attn.py
++++ b/vllm/v1/attention/backends/gdn_attn.py
+@@ -158,6 +158,9 @@ class GDNAttentionMetadata:
+     num_actual_tokens: int
+ 
+     checkpoint: MambaPrefillCheckpointMetadata | None = None
++    # E084 B4 (vllm/meow_b4.py): the second checkpoint (the prompt's last block
++    # boundary into a side block); set by MambaHybridModelState.prepare_attn.
++    meow_b4: MambaPrefillCheckpointMetadata | None = None
+     flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
+     has_initial_state: torch.Tensor | None = None
+ 
+diff --git a/vllm/v1/attention/backends/short_conv_attn.py b/vllm/v1/attention/backends/short_conv_attn.py
+index 2998fd6..a92c575 100644
+--- a/vllm/v1/attention/backends/short_conv_attn.py
++++ b/vllm/v1/attention/backends/short_conv_attn.py
+@@ -49,6 +49,8 @@ class ShortConvAttentionBackend(AttentionBackend):
+ @dataclass
+ class ShortConvAttentionMetadata(BaseMambaAttentionMetadata):
+     checkpoint: MambaPrefillCheckpointMetadata | None = None
++    # E084 B4 (vllm/meow_b4.py): see GDNAttentionMetadata.meow_b4.
++    meow_b4: MambaPrefillCheckpointMetadata | None = None
+ 
+ 
+ class ShortConvAttentionMetadataBuilder(
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 9fb11b8..10a7f79 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -171,6 +171,12 @@ class BlockPool:
+         # Callbacks for blocks released with ``unpin_blocks`` whose contents
+         # are still being read until the pool reuses them.
+         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
++        # E084 (VLLM_MEOW_KV_EVICT_STORED): block id -> the hash the block had
++        # when another tier reported it stored while it was still referenced.
++        # When its last reference goes, it joins the deprioritized zone instead
++        # of the LRU tail, if it still holds that hash. Empty unless the switch
++        # is on, so `free_blocks` pays one dict truth test.
++        self._deprioritize_when_freed: dict[int, Any] = {}
+ 
+     def get_cached_block(
+         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+@@ -762,6 +768,41 @@ class BlockPool:
+                 moved.append(block)
+         self.free_block_queue.insert_before_cached(moved)
+ 
++    def keep_on_free(self, blocks: Iterable[KVCacheBlock]) -> None:
++        """E084: drop deferred deprioritize marks of blocks that became a
++        tip or fallback state, so their free puts them in normal LRU."""
++        if self._deprioritize_when_freed:
++            for block in blocks:
++                self._deprioritize_when_freed.pop(block.block_id, None)
++
++    def deprioritize_stored_blocks(
++        self, blocks: Iterable[KVCacheBlock]
++    ) -> tuple[int, int]:
++        """E084: evict cached blocks whose contents another tier holds before
++        any normal LRU-cached block (after uncached blocks, FIFO).
++
++        A free block moves now; a block still referenced is marked and moves
++        when its last reference is freed, if it still holds the same hash.
++        The hash stays, so a local hit is still possible until reuse.
++
++        Returns:
++            (moved now, deferred).
++        """
++        moved: list[KVCacheBlock] = []
++        deferred = 0
++        for block in blocks:
++            if block.is_null or block.block_hash is None:
++                continue
++            if block.ref_cnt == 0:
++                if block.prev_free_block is not None:
++                    self.free_block_queue.remove(block)
++                    moved.append(block)
++            else:
++                self._deprioritize_when_freed[block.block_id] = block.block_hash
++                deferred += 1
++        self.free_block_queue.insert_before_cached(moved)
++        return len(moved), deferred
++
+     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
+         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
+         metadata and evict it from the cache.
+@@ -802,6 +843,9 @@ class BlockPool:
+             if block.ref_cnt == 0:
+                 self.free_block_queue.remove(block)
+             block.ref_cnt += 1
++            if self._deprioritize_when_freed:
++                # E084: a local hit shows the block is in use; keep it in LRU.
++                self._deprioritize_when_freed.pop(block.block_id, None)
+             if self.metrics_collector:
+                 self.metrics_collector.on_block_accessed(block)
+ 
+@@ -826,6 +870,8 @@ class BlockPool:
+         # Identify blocks with hash (LRU cache) and without it (never match APC)
+         blocks_to_evict_last = []
+         blocks_to_evict_first = []
++        blocks_to_deprioritize = []
++        marked = self._deprioritize_when_freed
+         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+         for block in ordered_blocks:
+             if block.is_null:  # never pooled; its ref_cnt is not maintained
+@@ -837,10 +883,17 @@ class BlockPool:
+                 continue
+             block.ref_cnt -= 1
+             if block.ref_cnt == 0:
++                # E084: a mark is consumed by the free it waited for, whatever
++                # path the block takes, so no stale mark outlives it.
++                stored = marked.pop(block.block_id, None) if marked else None
+                 if block.block_hash is None or not self.enable_caching or evict_first:
+                     # LIFO reuse of non-cached blocks for better GPU locality,
+                     # and of cached ones when asked to evict them first.
+                     blocks_to_evict_first.append(block)
++                elif stored is not None and stored == block.block_hash:
++                    # E084: stored elsewhere while referenced; evict it before
++                    # normal LRU-cached blocks.
++                    blocks_to_deprioritize.append(block)
+                 else:
+                     # FIFO reuse of cached blocks for LRU eviction behavior.
+                     blocks_to_evict_last.append(block)
+@@ -849,6 +902,8 @@ class BlockPool:
+         self.free_block_queue.prepend_n(blocks_to_evict_first)
+         # Blocks to reuse last are appended to the end of the free queue.
+         self.free_block_queue.append_n(blocks_to_evict_last)
++        if blocks_to_deprioritize:
++            self.free_block_queue.insert_before_cached(blocks_to_deprioritize)
+         for pool, blocks in other_pools.items():
+             pool.free_blocks(blocks, evict_first=evict_first)
+ 
+@@ -895,6 +950,7 @@ class BlockPool:
+         # new map created after the startup gc.freeze() would not be frozen.
+         self.cached_block_hash_to_block.clear()
+         self.cached_block_hashes_by_block.clear()
++        self._deprioritize_when_freed.clear()
+         if self._reuse_watchers:
+             self._notify_reuse(
+                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index f353aea..13fa996 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -2,7 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import itertools
+-from collections.abc import Callable, Sequence
++from collections.abc import Callable, Iterable, Sequence
+ from dataclasses import dataclass
+ from typing import Literal, overload
+ 
+@@ -972,6 +972,49 @@ class KVCacheManager:
+                 )
+         return offloads
+ 
++    def take_meow_b4_side(self) -> dict[str, tuple[int, dict[int, int]]]:
++        """E084 B4 (VLLM_MEOW_KV_B4=1): this step's side blocks for the worker, as
++        `{request_id: (E, {group_id: block_id})}`; empty when off."""
++        out: dict[str, tuple[int, dict[int, int]]] = {}
++        for mgr in self.coordinator.single_type_managers:
++            take = getattr(mgr, "take_b4_side", None)
++            if take is None:
++                continue
++            for req_id, boundary, block_id in take():
++                e, by_group = out.setdefault(req_id, (boundary, {}))
++                assert e == boundary, (req_id, e, boundary)
++                by_group[mgr.kv_cache_group_id] = block_id
++        return out
++
++    def release_stored_states(
++        self, entries: Iterable[tuple[int, int, int]]
++    ) -> tuple[int, int, int]:
++        """E084 (VLLM_MEOW_KV_EVICT_STORED): a connector reports boundary
++        states it has stored, as `(group_id, block_id, boundary_tokens)` from
++        `take_boundary_state_offloads`. States only the positive retention
++        interval keeps leave the GPU before normal LRU-cached blocks.
++
++        Returns:
++            (moved now, deferred until freed, ignored).
++        """
++        per_group: dict[int, list[tuple[int, int]]] = {}
++        for group_id, block_id, boundary_tokens in entries:
++            per_group.setdefault(group_id, []).append((block_id, boundary_tokens))
++        moved = deferred = ignored = 0
++        managers = self.coordinator.single_type_managers
++        for group_id, group_entries in per_group.items():
++            release = (
++                getattr(managers[group_id], "release_stored_states", None)
++                if 0 <= group_id < len(managers)
++                else None
++            )
++            if release is None:
++                ignored += len(group_entries)
++                continue
++            m, d, i = release(group_entries)
++            moved, deferred, ignored = moved + m, deferred + d, ignored + i
++        return moved, deferred, ignored
++
+     def finalize_partial_tail_offloads(
+         self, request: Request
+     ) -> list[tuple[int, int, int]]:
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 737dd80..74e1275 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -337,6 +337,11 @@ class SchedulerOutput:
+     # drafter can skip proposing them.
+     skip_drafts: bool = False
+ 
++    # E084 B4 (VLLM_MEOW_KV_B4=1, vllm/meow_b4.py): per request, the prompt's last block
++    # boundary E whose state the worker exports this step, and its side block per Mamba
++    # group: {req_id: (E, {kv_cache_group_id: block_id})}. None when off or empty.
++    meow_b4_side: dict[str, tuple[int, dict[int, int]]] | None = None
++
+     # Publish these events once this step's worker output is processed, even
+     # when the step schedules no tokens but frees encoder cache entries.
+     encoder_cache_events: "list[ECCacheEvent] | None" = None
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 10b038f..e84b213 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -8,6 +9,7 @@ from dataclasses import replace
+ from math import lcm
+ from typing import Any
+ 
++from vllm import meow_b4 as _meow_b4  # E084 B4
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import KVEventsConfig, VllmConfig
+ from vllm.distributed.aux_output_connector.connector import (
+@@ -220,6 +222,24 @@ class Scheduler(SchedulerInterface):
+ 
+             self.requires_kv_delivery = self.connector.requires_kv_delivery
+ 
++        # E084 (VLLM_MEOW_KV_EVICT_STORED=1): a connector with
++        # `take_stored_boundary_states` reports boundary states it has stored;
++        # retained states only the retention interval keeps then leave the GPU
++        # first (`KVCacheManager.release_stored_states`). Unset: never called.
++        self._meow_take_stored_states = (
++            getattr(self.connector, "take_stored_boundary_states", None)
++            if os.environ.get("VLLM_MEOW_KV_EVICT_STORED", "0") == "1"
++            else None
++        )
++        self._meow_evict_counts = [0, 0, 0]
++        self._meow_evict_log_at = 0.0
++        if self._meow_take_stored_states is not None:
++            logger.info(
++                "E084 VLLM_MEOW_KV_EVICT_STORED=1: stored retained states are "
++                "evicted first (connector %s)",
++                type(self.connector).__name__,
++            )
++
+         self.kv_event_publisher = EventPublisherFactory.create(
+             self.kv_events_config,
+             self.parallel_config.data_parallel_index,
+@@ -413,6 +433,18 @@ class Scheduler(SchedulerInterface):
+         # Bind after construction so connectors can access the cache manager.
+         if self.connector is not None:
+             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
++        # E084 B4 (VLLM_MEOW_KV_B4=1, vllm/meow_b4.py): only a KV connector reads the
++        # side blocks, so without one nothing is allocated.
++        self._meow_b4 = _meow_b4.ON and self.connector is not None
++        self._meow_b4_count = 0
++        self._meow_b4_log_at = 0.0
++        if _meow_b4.ON:
++            for _m in self.kv_cache_manager.coordinator.single_type_managers:
++                if isinstance(_m, MambaManager):
++                    _m._meow_b4 = _m._meow_b4 and self._meow_b4
++            logger.info(
++                "%s: %s", _meow_b4.describe(), "on" if self._meow_b4 else "off (no connector)"
++            )
+ 
+         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
+@@ -584,6 +616,21 @@ class Scheduler(SchedulerInterface):
+             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
+         )
+ 
++    def _meow_b4_take(self) -> dict[str, tuple[int, dict[int, int]]] | None:
++        """E084 B4: this step's side exports; logs the running count every 60 s."""
++        side = self.kv_cache_manager.take_meow_b4_side()
++        if side:
++            self._meow_b4_count += len(side)
++            now = time.monotonic()
++            if now - self._meow_b4_log_at >= 60.0:
++                self._meow_b4_log_at = now
++                logger.info(
++                    "E084 B4 side exports=%d (last: E=%s)",
++                    self._meow_b4_count,
++                    sorted({e for e, _ in side.values()}),
++                )
++        return side or None
++
+     def _mamba_block_aligned_split(
+         self,
+         request: Request,
+@@ -1829,6 +1876,7 @@ class Scheduler(SchedulerInterface):
+             kv_connector_block_state=kv_connector_block_state,
+             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+             skip_drafts=not drafts_needed,
++            meow_b4_side=self._meow_b4_take() if getattr(self, "_meow_b4", False) else None,
+         )
+ 
+         # NOTE(Kuntai): this function is designed for multiple purposes:
+@@ -2781,6 +2829,22 @@ class Scheduler(SchedulerInterface):
+         # KV Connector: update state for finished KV Transfers.
+         if kv_connector_output:
+             self._update_from_kv_xfer_finished(kv_connector_output)
++        # getattr: tests that build a Scheduler with object.__new__ lack E084 fields.
++        take_stored = getattr(self, "_meow_take_stored_states", None)
++        if take_stored is not None:
++            # E084: after the frees above, so finished requests' tips are known.
++            stored = take_stored()
++            if stored:
++                counts = self.kv_cache_manager.release_stored_states(stored)
++                for i, n in enumerate(counts):
++                    self._meow_evict_counts[i] += n
++                now = time.monotonic()
++                if now - self._meow_evict_log_at >= 60.0:
++                    self._meow_evict_log_at = now
++                    logger.info(
++                        "E084 stored states moved=%d deferred=%d ignored=%d",
++                        *self._meow_evict_counts,
++                    )
+ 
+         # EC Connector: update state from worker-side EC connector output.
+         if self.ec_connector is not None and ec_connector_output:
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 055ba5a..c0f164c 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -1,12 +1,14 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ from abc import ABC, abstractmethod
+ from collections import defaultdict
+ from collections.abc import Iterable, Sequence
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, ClassVar, Final
+ 
++from vllm import meow_b4 as _meow_b4  # E084 B4
+ from vllm.distributed.kv_events import MEDIUM_CPU
+ from vllm.utils.gc_utils import untracked_list
+ from vllm.utils.math_utils import cdiv, round_down
+@@ -1986,6 +1988,26 @@ class MambaManager(SingleTypeKVCacheManager):
+             self._tips: dict[BlockHash, BlockHash | None] = {}
+             self._req_hit: dict[str, BlockHash] = {}
+             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
++        # E084 (VLLM_MEOW_KV_EVICT_STORED=1): offered states that only the
++        # positive retention interval keeps (not a replay boundary or a
++        # shared-prefix junction), as block id -> hash at offer time.
++        # `release_stored_states` deprioritizes them once the connector reports
++        # their chunk stored. Unset: off, and nothing is recorded.
++        self._meow_evict_stored = (
++            os.environ.get("VLLM_MEOW_KV_EVICT_STORED", "0") == "1"
++            and self.prefix_caching
++            and self.enable_caching
++            and bool(self.retention_interval)
++        )
++        self._segment_states: dict[int, Any] = {}
++        # E084 B4 (VLLM_MEOW_KV_B4=1, vllm/meow_b4.py): per request, the private side
++        # blocks holding the prompt's last block-boundary state E for the connector, and
++        # this step's boundary (set when counting blocks, consumed when allocating). The
++        # scheduler turns it off without a KV connector.
++        self._meow_b4 = _meow_b4.ON and self.prefix_caching and self.enable_caching
++        self._b4_pending: dict[str, int] = {}
++        self._b4_side: dict[str, list[tuple[KVCacheBlock, int]]] = {}
++        self._b4_new: list[tuple[str, int, int]] = []
+ 
+     def add_local_computed_blocks(
+         self,
+@@ -2349,6 +2371,22 @@ class MambaManager(SingleTypeKVCacheManager):
+                     )
+                 else:
+                     self._checkpoints.pop(request_id, None)
++            # E084 B4: one private side block for the state after E tokens.
++            b4_boundary = (
++                _meow_b4.boundary(
++                    total_computed_tokens,
++                    num_tokens,
++                    checkpoint_position,
++                    self.block_size,
++                )
++                if self._meow_b4
++                else 0
++            )
++            if self._meow_b4 and not apply_admission_cap:
++                if b4_boundary:
++                    self._b4_pending[request_id] = b4_boundary
++                else:
++                    self._b4_pending.pop(request_id, None)
+             if num_new_blocks > 0:
+                 blocks_allocated = request_id in self._allocated_block_reqs
+                 physical_block_cap = (
+@@ -2361,7 +2399,7 @@ class MambaManager(SingleTypeKVCacheManager):
+             num_evictable_computed_blocks = self._get_num_evictable_blocks(
+                 new_computed_blocks
+             )
+-            return num_new_blocks + num_evictable_computed_blocks
++            return num_new_blocks + num_evictable_computed_blocks + int(b4_boundary > 0)
+ 
+     def allocate_new_blocks(
+         self, request_id: str, num_tokens: int, num_tokens_main_model: int
+@@ -2511,6 +2549,16 @@ class MambaManager(SingleTypeKVCacheManager):
+                 self._allocated_block_reqs.add(request_id)
+                 self._partial_hit_reqs.pop(request_id, None)
+                 returned_blocks.extend(new_blocks)
++                b4_boundary = self._b4_pending.pop(request_id, 0)
++                if b4_boundary:
++                    # E084 B4: not in the request's table (the worker gets it through
++                    # SchedulerOutput.meow_b4_side), never hashed, freed with the request.
++                    (side,) = self.block_pool.get_new_blocks(1)
++                    self._b4_side.setdefault(request_id, []).append((side, b4_boundary))
++                    self._b4_new.append((request_id, b4_boundary, side.block_id))
++                    self._pending_boundary_state_offloads.append(
++                        (request_id, self.kv_cache_group_id, side, b4_boundary)
++                    )
+                 return returned_blocks
+ 
+     def _relocate_speculative_block(
+@@ -2562,7 +2610,21 @@ class MambaManager(SingleTypeKVCacheManager):
+                 for entry in self._pending_boundary_state_offloads
+                 if entry[0] != request_id
+             ]
+-        return super().pop_blocks_for_free(request_id)
++        # E084 B4: the side blocks follow the request's blocks (a connector's delayed free
++        # keeps them until its stores finish); a hand-off not yet sent is dropped.
++        self._b4_pending.pop(request_id, None)
++        side = self._b4_side.pop(request_id, None)
++        if self._b4_new:
++            self._b4_new = [e for e in self._b4_new if e[0] != request_id]
++        blocks = super().pop_blocks_for_free(request_id)
++        if side:
++            blocks = [block for block, _ in side] + list(blocks)
++        return blocks
++
++    def take_b4_side(self) -> list[tuple[str, int, int]]:
++        """E084 B4: this step's side blocks, as (request id, E, block id)."""
++        new, self._b4_new = self._b4_new, []
++        return new
+ 
+     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
+         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
+@@ -2600,6 +2662,17 @@ class MambaManager(SingleTypeKVCacheManager):
+                 self.cached_blocks_this_step.add(partial_hash)
+         if num_cached_blocks_after > num_cached_blocks_before:
+             blocks = self.req_to_blocks[request.request_id]
++            # E084: which of these blocks retention 0 would also keep.
++            kept_at_zero = (
++                self._kept_at_zero_retention(
++                    request,
++                    num_cached_blocks_before,
++                    num_cached_blocks_after,
++                    replay_boundaries,
++                )
++                if self._meow_evict_stored
++                else None
++            )
+             for idx in range(num_cached_blocks_before, num_cached_blocks_after):
+                 block = blocks[idx]
+                 # Skip null blocks (skipped mamba states) and blocks that
+@@ -2623,6 +2696,72 @@ class MambaManager(SingleTypeKVCacheManager):
+                             block.block_hash_num_tokens,
+                         )
+                     )
++                    if (
++                        kept_at_zero is not None
++                        and not kept_at_zero[idx - num_cached_blocks_before]
++                    ):
++                        self._segment_states[block.block_id] = block.block_hash
++
++    def _kept_at_zero_retention(
++        self,
++        request: Request,
++        start_block: int,
++        end_block: int,
++        replay_boundaries: Sequence[int],
++    ) -> list[bool]:
++        """E084: per block in `[start_block, end_block)`, whether retention 0
++        keeps its state too (a replay boundary or shared-prefix junction), as in
++        the base `cache_blocks`."""
++        reachable = [*replay_boundaries]
++        if request.shared_prefix_boundary:
++            reachable.append(request.shared_prefix_boundary)
++        mask = self.reachable_block_mask(
++            start_block=start_block,
++            end_block=end_block,
++            alignment_tokens=self.cache_hit_alignment_tokens,
++            block_size=self.group_block_size,
++            manager_config=self.manager_config,
++            retention_interval=0,
++            reachable_boundaries=reachable,
++            dcp_world_size=self.dcp_world_size,
++        )
++        return [True] * (end_block - start_block) if mask is None else mask
++
++    def release_stored_states(
++        self, entries: Iterable[tuple[int, int]]
++    ) -> tuple[int, int, int]:
++        """E084: deprioritize retained states another tier reports stored.
++
++        Each entry is `(block_id, boundary_tokens)` from this group's boundary
++        offers. Only a state recorded as kept by the positive retention interval
++        alone moves, and only while its block still holds the offered state and
++        it is not a tracked tip or fallback; it then leaves the GPU before any
++        normal LRU-cached block. Entries for other blocks are ignored.
++
++        Returns:
++            (moved now, deferred until freed, ignored).
++        """
++        if not self._meow_evict_stored:
++            return 0, 0, 0
++        pool = self.block_pool
++        tips = self._tips
++        picked: list[KVCacheBlock] = []
++        ignored = 0
++        for block_id, boundary_tokens in entries:
++            recorded = self._segment_states.pop(block_id, None)
++            block = pool.blocks[block_id] if 0 < block_id < len(pool.blocks) else None
++            if (
++                recorded is None
++                or block is None
++                or block.block_hash != recorded
++                or block.block_hash_num_tokens != boundary_tokens
++                or get_block_hash(recorded) in tips
++            ):
++                ignored += 1
++                continue
++            picked.append(block)
++        moved, deferred = pool.deprioritize_stored_blocks(picked)
++        return moved, deferred, ignored
+ 
+     def _decode_resume_block_idx(
+         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
+@@ -2673,6 +2812,8 @@ class MambaManager(SingleTypeKVCacheManager):
+     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
+         if block.block_hash is None or block.block_hash_num_tokens is None:
+             return
++        if self._meow_evict_stored:
++            self.block_pool.keep_on_free((block,))
+         prev = self._req_tip.get(request_id)
+         if prev is None or block.block_hash_num_tokens > prev[0]:
+             self._req_tip[request_id] = (
+@@ -2709,6 +2850,8 @@ class MambaManager(SingleTypeKVCacheManager):
+         tip_hash = tip[1] if tip is not None else None
+         if tip_hash is None or tip_hash in (hit_hash, junction_hash):
+             return
++        if self._meow_evict_stored and (tip_blocks := pool.get_cached_block(tip_hash, gids)):
++            pool.keep_on_free(tip_blocks)
+ 
+         if hit_hash is None or hit_hash not in tips:
+             tips[tip_hash] = None
+@@ -2719,6 +2862,10 @@ class MambaManager(SingleTypeKVCacheManager):
+         else:
+             tips[hit_hash] = _FALLBACK_TIP
+             tips[tip_hash] = hit_hash
++            if self._meow_evict_stored and (
++                fallback := pool.get_cached_block(hit_hash, gids)
++            ):
++                pool.keep_on_free(fallback)
+             if (
+                 prev is not None
+                 and tips.pop(prev, None) is not None
+@@ -2734,6 +2881,7 @@ class MambaManager(SingleTypeKVCacheManager):
+             }
+ 
+     def reset_prefix_cache(self) -> None:
++        self._segment_states.clear()
+         if self.prefix_caching:
+             self._tips.clear()
+             self._req_hit.clear()
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index ec9c14d..266a172 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -212,6 +212,7 @@ _MEOW_TP_SAMPLE_BCAST = _meow_tpb.ON
+ 
+ # E080: decode idle parts (off unless VLLM_MEOW_GFULL is set).
+ from vllm import meow_gfull as _meow_gfull  # noqa: E402
++from vllm import meow_b4 as _meow_b4  # noqa: E402  # E084 B4
+ from vllm import meow_turn as _meow_turn  # noqa: E402  # E083
+ 
+ 
+@@ -1403,6 +1404,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     req_index, req_new_block_ids, overwrite=False
+                 )
+ 
++        # E084 B4 (VLLM_MEOW_KV_B4=1): this step's side exports, by request index.
++        if _meow_b4.ON and hasattr(self.model_state, "meow_b4_side"):
++            self.model_state.meow_b4_side = {
++                self.req_states.req_id_to_index[req_id]: side
++                for req_id, side in (scheduler_output.meow_b4_side or {}).items()
++            }
++
+         # Update CPU num_computed_prefill_tokens.
+         np.minimum(
+             self.req_states.num_computed_tokens_np,
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index 58fd62a..b89472c 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -1,14 +1,16 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import Any
+ 
+ import numpy as np
+ import torch
+ import torch.nn as nn
+ 
++from vllm import meow_b4 as _meow_b4  # E084 B4
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.torch_utils import async_tensor_h2d
+@@ -108,6 +110,9 @@ class MambaHybridModelState(DefaultModelState):
+         self.recoverssm = (
+             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
+         )
++        # E084 B4 (VLLM_MEOW_KV_B4=1): this step's side exports from the scheduler,
++        # request index -> (E, {kv cache group id: side block id}).
++        self.meow_b4_side: dict[int, tuple[int, dict[int, int]]] = {}
+         if self.prefix_caching or self._use_replayssm_trackers:
+             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
+             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
+@@ -384,8 +389,88 @@ class MambaHybridModelState(DefaultModelState):
+             self.recoverssm.record_step(
+                 attn_metadata, attn_groups, for_capture=for_capture
+             )
++        if self.meow_b4_side and not for_capture:
++            self._meow_b4_attach(attn_metadata, attn_groups, input_batch, kv_cache_config)
+         return attn_metadata
+ 
++    def _meow_b4_attach(
++        self,
++        attn_metadata: dict[str, Any],
++        attn_groups: list[list[AttentionGroup]],
++        input_batch: InputBatch,
++        kv_cache_config: KVCacheConfig,
++    ) -> None:
++        """E084 B4: give each Mamba group's metadata its second checkpoint, the
++        state after E tokens into the group's side block (vllm/meow_b4.py).
++
++        Every side block the scheduler sent for a row of this batch must be
++        exported, or the connector would store a block nobody wrote.
++        """
++        side, self.meow_b4_side = self.meow_b4_side, {}
++        num_reqs = input_batch.num_reqs
++        # Batch row -> side entry; padded rows (>= num_reqs) have none.
++        side_by_row = {
++            row: side[int(i)]
++            for row, i in enumerate(input_batch.idx_mapping_np[:num_reqs])
++            if int(i) in side
++        }
++        if len(side_by_row) != len(side):
++            raise RuntimeError(f"E084 B4: side exports for requests not in the batch: {side}")
++        seq_lens = input_batch.seq_lens_cpu_upper_bound.tolist()
++        group_ids = {gid for s in side_by_row.values() for gid in s[1]}
++        for gid in group_ids:
++            exported: set[int] = set()
++            done: dict[int, Any] = {}
++            for attn_group in attn_groups[gid]:
++                # The block size the group's checkpoint builder used (its spec's).
++                block_size = attn_group.kv_cache_spec.block_size
++                assert block_size == kv_cache_config.kv_cache_groups[gid].block_size
++                for layer_name in attn_group.layer_names:
++                    md = attn_metadata.get(layer_name)
++                    if md is None:
++                        continue
++                    if id(md) not in done:
++                        ck = getattr(md, "checkpoint", None)
++                        if ck is None or ck.rows is None:
++                            raise RuntimeError(
++                                f"E084 B4: group {gid} has side exports but no checkpoint"
++                            )
++                        assert ck.offsets is not None and ck.query_lens is not None
++                        offsets, ids = _meow_b4.side_rows(
++                            [seq_lens[r] for r in ck.rows],
++                            ck.query_lens,
++                            ck.offsets,
++                            [side_by_row.get(r) for r in ck.rows],
++                            block_size,
++                            gid,
++                        )
++                        exported.update(
++                            ck.rows[i] for i, off in enumerate(offsets) if off
++                        )
++                        device = ck.checkpoint_offsets.device
++                        done[id(md)] = replace(
++                            md,
++                            meow_b4=MambaPrefillCheckpointMetadata(
++                                checkpoint_offsets=async_tensor_h2d(
++                                    offsets, dtype=torch.int32, device=device
++                                ),
++                                state_indices=async_tensor_h2d(
++                                    ids, dtype=torch.int32, device=device
++                                ),
++                                offsets=offsets,
++                                query_lens=ck.query_lens,
++                                request_rows=ck.request_rows,
++                                rows=ck.rows,
++                            ),
++                        )
++                    attn_metadata[layer_name] = done[id(md)]
++            want = {r for r, s in side_by_row.items() if s[1].get(gid)}
++            if exported != want:
++                raise RuntimeError(
++                    f"E084 B4: group {gid} side rows {sorted(want)} but exports for "
++                    f"{sorted(exported)}"
++                )
++
+     def postprocess_state(
+         self,
+         idx_mapping: torch.Tensor,

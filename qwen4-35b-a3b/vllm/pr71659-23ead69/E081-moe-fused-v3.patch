@@ -1,0 +1,1294 @@
+From 8d998a0cdbee903893fa3a8f539316aafd36c879 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E081: fused MoE round 3 behind VLLM_MEOW_MOE_FUSED_V3=1
+
+Router, shared expert, shared gate and the add in the same launch as the routed experts
+(mf6_fused), dispatched through an opaque op so the eligibility is fixed at load.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E081.
+---
+ .../layers/fused_moe/meow_moefuse.cu          | 770 +++++++++++++++++-
+ .../layers/fused_moe/meow_moefuse.py          | 302 ++++++-
+ .../layers/fused_moe/runner/moe_runner.py     |  80 ++
+ 3 files changed, 1150 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/meow_moefuse.cu b/vllm/model_executor/layers/fused_moe/meow_moefuse.cu
+index 15e18b3..0abcbe4 100644
+--- a/vllm/model_executor/layers/fused_moe/meow_moefuse.cu
++++ b/vllm/model_executor/layers/fused_moe/meow_moefuse.cu
+@@ -94,6 +94,16 @@ struct MFParams {
+   int M;
+   int mode;                     // diagnostics (bench only): see mf_k1 / mf_k2
+   float* pgu;                   // round 2: [M*8, 4, KC, 128] gate/up split-K partials
++  // round 3 (mf6_fused, VLLM_MEOW_MOE_FUSED_V3): router, shared expert,
++  // shared-expert gate and the final add in the same launch
++  const __nv_bfloat16* wr;      // [E, KD] router weight
++  const __nv_bfloat16* wsg;     // [KD] shared-expert gate weight (one row)
++  const __nv_bfloat16* wgu;     // [2*ND, KD] shared gate_up of this rank (gate rows, up rows)
++  const __nv_bfloat16* wd;      // [KD, ND] shared down of this rank
++  __nv_bfloat16* lgout;         // [M, E] router logits written (engine: == logits)
++  float* sig;                   // [M] sigmoid(shared-expert gate), fp32
++  __nv_bfloat16* hs;            // [M, ND] shared SiLU(gate) * up
++  float* ps;                    // [M, KD] shared down * sig, fp32
+ };
+ 
+ __device__ __forceinline__ uint32_t mf_lop3(uint32_t a, uint32_t b, uint32_t c) {
+@@ -2534,6 +2544,700 @@ __global__ void __launch_bounds__(MF_K1_THREADS, MF_K1_MINB) mf5_fused(MFParams
+   }
+ }
+ 
++// ---------------------------------------------------------------- round 3
++// mf6_fused (VLLM_MEOW_MOE_FUSED_V3, E081): the whole MoE block of one
++// TP rank in one launch: router GEMV + top-k, shared expert (gate_up,
++// SiLU * up, down), shared-expert gate (GEMV + sigmoid) and the routed +
++// gated-shared add, so the decoder layer issues one MoE launch before the
++// all-reduce. After DeepSeek's "mega gate" and "shared expert first during
++// the routing gap" (DeepGEMM scheduler/mega_moe/inference.cuh:466-480),
++// adapted to SM86, INT4 routed + BF16 shared, M <= 32:
++//   pre-items: CTA c takes items c, c + G, ... < PRE: items 0..RT-1 =
++//     router items (RR rows, all K; 8 warps split K, fixed-order fp32 sum,
++//     bf16 logits as F.linear rounds them; RR = 4 at M <= 8: 64 small items
++//     so the 1 MiB is requested at once; RR = 16 above: 16 items, fewer
++//     re-reads of x), item RT = the shared-expert gate row (fp32 sigmoid),
++//     the next 16 = shared gate/up items (16 intermediate rows of gate and
++//     of up, all K -> SiLU(gate) * up -> hs, bf16, mf_silu_mul rounding
++//     points).
++//   router barrier (RT + 1 arrivals), then the routing table of mf5
++//     (mf_route2): same ids, weights and table. At M > 8 the top-k runs one
++//     token per warp on CTAs 0..ceil(M/8)-1 (mf_topk_warp2<1>, the same
++//     arithmetic), published in the table, behind a second small barrier,
++//     instead of NT tokens per warp in every CTA.
++//   routed gate/up items as mf5, but from a dynamic queue: a CTA takes its
++//     next item 3/4 through the current one, so CTAs that did pre-items
++//     join without leaving a second round to the others.
++//   down: one warp queue, first the 128 shared down units (16 output rows
++//     x ND, all tokens; weights requested before waiting for hs), then the
++//     routed down units as mf5. A (token, 64-column tile) collects 8 routed
++//     partials and 4 shared ones; the 12th arrival sums the 8 routed
++//     partials in pick order, then the shared one, in fp32, rounds once.
++// BF16 weights are the A operand of mma.m16n8k16 read with 16-byte loads
++// straight from the row-major [out, in] tensors, with a fixed k
++// permutation inside each 32-k chunk (mf_mma_bf16x2). No value atomics,
++// fixed summation orders: bit-identical run to run. Padding rows take no
++// expert and no shared part; their output rows are zero.
++#define MF_V3 MF_CNT_ALL2
++#define MF_V3_RDONE 0
++#define MF_V3_SREADY 1
++#define MF_V3_GQ 2
++#define MF_V3_TKDONE 3
++#define MF_CNT_ALL3 (MF_V3 + 8)
++#define MF_SGI 16                      // shared gate/up items (16 rows each)
++#define MF_SDU 128                     // shared down units (16 output rows each)
++#define MF_TK3 (MF_TOPK + 4)           // arrivals per (token, 64-col tile)
++
++typedef float MFRed[8][2][4][32][4];
++
++__device__ __forceinline__ int4 mf_zero4() { return make_int4(0, 0, 0, 0); }
++
++// Lane (g, b) holds one int4 (8 consecutive k at k0 + 8b) of weight rows g
++// (a0) and g + 8 (a1) and of token g's activations (xb). Two mma k-tiles:
++// virtual k (2b, 2b+1, 2b+8, 2b+9) <- k0 + 8b + {0,1,2,3}, then
++// k0 + 8b + {4,5,6,7}; A and B use the same map, so each mma sums the same
++// 16 real k and a 32-k chunk sums all 32.
++__device__ __forceinline__ void mf_mma_bf16x2(float* c, const int4& a0, const int4& a1,
++                                              const int4& xb) {
++  uint32_t a[4] = {(uint32_t)a0.x, (uint32_t)a1.x, (uint32_t)a0.y, (uint32_t)a1.y};
++  uint32_t bb[2] = {(uint32_t)xb.x, (uint32_t)xb.y};
++  mf_mma(c, a, bb);
++  a[0] = (uint32_t)a0.z; a[1] = (uint32_t)a1.z; a[2] = (uint32_t)a0.w; a[3] = (uint32_t)a1.w;
++  bb[0] = (uint32_t)xb.z; bb[1] = (uint32_t)xb.w;
++  mf_mma(c, a, bb);
++}
++
++__device__ __forceinline__ bool mf_live(const MFParams& P, int t) {
++  return t < P.M && (P.pad == nullptr || P.pad[t] == 0);
++}
++
++// Router item (tile < RT = MF_E / RR: rows RR tile .. +RR-1 as mma rows
++// g (and g + 8 when RR = 16)) or the shared-expert gate row (tile == RT,
++// row g = 0), all M tokens (NT blocks of 8). Warp w: k in [256 w, 256 w +
++// 256); all weight loads first, x loads 4 chunks ahead. Ends with a barrier.
++// RR (mf6_rr): 4 rows at M <= 8 (65 small items: the 1 MiB is requested at
++// once), 16 rows above (17 items: each re-reads x, M x 4 KiB, from L2).
++template <int NT>
++struct mf6_rr {
++  static constexpr int RR = NT == 1 ? 4 : 16;
++  static constexpr int RT = MF_E / RR;      // router items
++  static constexpr int PRE = RT + 1 + MF_SGI;  // + gate row + shared gate/up
++};
++
++template <int NT>
++__device__ void mf6_router(const MFParams& P, int tile, MFRed& red) {
++  constexpr int RR = mf6_rr<NT>::RR, RT = mf6_rr<NT>::RT;
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, b = lane & 3;
++  const bool grow = tile == RT;
++  const int nrow = grow ? 1 : RR;
++  const int kb = warp * (MF_KD / 8) + 8 * b;
++  const bool v0 = g < nrow, v1 = g + 8 < nrow;
++  const __nv_bfloat16* w0 =
++      grow ? P.wsg + kb : P.wr + (size_t)(tile * RR + (v0 ? g : 0)) * MF_KD + kb;
++  const __nv_bfloat16* w1 = P.wr + (size_t)(v1 ? tile * RR + g + 8 : 0) * MF_KD + kb;
++  int4 wa[8], wb[8];
++#pragma unroll
++  for (int c = 0; c < 8; ++c) {
++    wa[c] = v0 ? mf_ld_stream(reinterpret_cast<const int4*>(w0) + 4 * c) : mf_zero4();
++    wb[c] = v1 ? mf_ld_stream(reinterpret_cast<const int4*>(w1) + 4 * c) : mf_zero4();
++  }
++  const int4* xr[NT];
++  bool tv[NT];
++#pragma unroll
++  for (int n = 0; n < NT; ++n) {
++    const int t = n * 8 + g;
++    tv[n] = t < P.M;
++    xr[n] = reinterpret_cast<const int4*>(P.x + (size_t)(tv[n] ? t : 0) * MF_KD + kb);
++  }
++  constexpr int DX = 4;
++  int4 xq[DX][NT];
++#pragma unroll
++  for (int c = 0; c < DX; ++c)
++#pragma unroll
++    for (int n = 0; n < NT; ++n) xq[c][n] = tv[n] ? __ldg(xr[n] + 4 * c) : mf_zero4();
++  float acc[NT][4];
++#pragma unroll
++  for (int n = 0; n < NT; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
++#pragma unroll
++  for (int c = 0; c < 8; ++c) {
++    int4 xc[NT];
++#pragma unroll
++    for (int n = 0; n < NT; ++n) xc[n] = xq[c % DX][n];
++    if (c + DX < 8) {
++#pragma unroll
++      for (int n = 0; n < NT; ++n)
++        xq[c % DX][n] = tv[n] ? __ldg(xr[n] + 4 * (c + DX)) : mf_zero4();
++    }
++#pragma unroll
++    for (int n = 0; n < NT; ++n) mf_mma_bf16x2(acc[n], wa[c], wb[c], xc[n]);
++  }
++#pragma unroll
++  for (int n = 0; n < NT; ++n)
++    *reinterpret_cast<float4*>(&red[warp][0][n][lane][0]) =
++        make_float4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]);
++  __syncthreads();
++  for (int q = tid; q < NT * 128; q += MF_K1_THREADS) {
++    const int n = q >> 7, ln = (q >> 2) & 31, i = q & 3;
++    const int t = n * 8 + 2 * (ln & 3) + (i & 1), row = (ln >> 2) + 8 * (i >> 1);
++    if (t < P.M && row < nrow) {
++      float s = 0.f;
++#pragma unroll
++      for (int wp = 0; wp < 8; ++wp) s += red[wp][0][n][ln][i];
++      if (grow) P.sig[t] = 1.f / (1.f + expf(-s));
++      else P.lgout[(size_t)t * MF_E + tile * RR + row] = __float2bfloat16(s);
++    }
++  }
++  __syncthreads();
++}
++
++// Shared gate/up item s: intermediate rows j = 16 s .. +15 (gate row j and
++// up row ND + j of this rank), all K split over the 8 warps (4 chunks of
++// 32 k in flight), fixed-order sum over warps, hs[t, j] = SiLU(g) * u as
++// mf_silu_mul (upstream's bf16 rounding points). Ends with a barrier.
++template <int NT>
++__device__ void mf6_shared_gu(const MFParams& P, int s, MFRed& red) {
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, b = lane & 3;
++  const int kb = warp * (MF_KD / 8) + 8 * b;
++  const __nv_bfloat16* base = P.wgu + (size_t)(16 * s + g) * MF_KD + kb;
++  const int4* pw[4] = {reinterpret_cast<const int4*>(base),
++                       reinterpret_cast<const int4*>(base + 8 * MF_KD),
++                       reinterpret_cast<const int4*>(base + (size_t)MF_ND * MF_KD),
++                       reinterpret_cast<const int4*>(base + (size_t)(MF_ND + 8) * MF_KD)};
++  constexpr int DS = 4;
++  const int4* xr[NT];
++  bool tv[NT];
++#pragma unroll
++  for (int n = 0; n < NT; ++n) {
++    const int t = n * 8 + g;
++    tv[n] = t < P.M;
++    xr[n] = reinterpret_cast<const int4*>(P.x + (size_t)(tv[n] ? t : 0) * MF_KD + kb);
++  }
++  int4 q[DS][4], xq[DS][NT];
++#pragma unroll
++  for (int c = 0; c < DS; ++c) {
++#pragma unroll
++    for (int r = 0; r < 4; ++r) q[c][r] = mf_ld_stream(pw[r] + 4 * c);
++#pragma unroll
++    for (int n = 0; n < NT; ++n) xq[c][n] = tv[n] ? __ldg(xr[n] + 4 * c) : mf_zero4();
++  }
++  float acc[2][NT][4];
++#pragma unroll
++  for (int h = 0; h < 2; ++h)
++#pragma unroll
++    for (int n = 0; n < NT; ++n)
++#pragma unroll
++      for (int i = 0; i < 4; ++i) acc[h][n][i] = 0.f;
++#pragma unroll
++  for (int c = 0; c < 8; ++c) {
++    int4 cq[4], xc[NT];
++#pragma unroll
++    for (int r = 0; r < 4; ++r) cq[r] = q[c % DS][r];
++#pragma unroll
++    for (int n = 0; n < NT; ++n) xc[n] = xq[c % DS][n];
++    if (c + DS < 8) {
++#pragma unroll
++      for (int r = 0; r < 4; ++r) q[c % DS][r] = mf_ld_stream(pw[r] + 4 * (c + DS));
++#pragma unroll
++      for (int n = 0; n < NT; ++n)
++        xq[c % DS][n] = tv[n] ? __ldg(xr[n] + 4 * (c + DS)) : mf_zero4();
++    }
++#pragma unroll
++    for (int n = 0; n < NT; ++n) {
++      mf_mma_bf16x2(acc[0][n], cq[0], cq[1], xc[n]);
++      mf_mma_bf16x2(acc[1][n], cq[2], cq[3], xc[n]);
++    }
++  }
++#pragma unroll
++  for (int h = 0; h < 2; ++h)
++#pragma unroll
++    for (int n = 0; n < NT; ++n)
++      *reinterpret_cast<float4*>(&red[warp][h][n][lane][0]) =
++          make_float4(acc[h][n][0], acc[h][n][1], acc[h][n][2], acc[h][n][3]);
++  __syncthreads();
++  for (int qq = tid; qq < NT * 128; qq += MF_K1_THREADS) {
++    const int n = qq >> 7, ln = (qq >> 2) & 31, i = qq & 3;
++    const int t = n * 8 + 2 * (ln & 3) + (i & 1), row = (ln >> 2) + 8 * (i >> 1);
++    if (t < P.M) {
++      float gs = 0.f, us = 0.f;
++#pragma unroll
++      for (int wp = 0; wp < 8; ++wp) {
++        gs += red[wp][0][n][ln][i];
++        us += red[wp][1][n][ln][i];
++      }
++      P.hs[(size_t)t * MF_ND + 16 * s + row] = mf_silu_mul(gs, us);
++    }
++  }
++  __syncthreads();
++}
++
++// Final sum of (token t, 64-column tile o) by the 12th arrival (one warp,
++// 2 columns per lane): the 8 routed partials in pick order, then the
++// shared one, fp32, one bf16 rounding; the ticket goes back to 0.
++__device__ __forceinline__ void mf6_final(const MFParams& P, int t, int o, int lane) {
++  const float* pp = P.p + (size_t)t * MF_TOPK * MF_KD + o * 64 + 2 * lane;
++  float s0 = 0.f, s1 = 0.f;
++#pragma unroll
++  for (int j = 0; j < MF_TOPK; ++j) {
++    const float2 vv = __ldcg(reinterpret_cast<const float2*>(pp + (size_t)j * MF_KD));
++    s0 += vv.x;
++    s1 += vv.y;
++  }
++  const float2 sv =
++      __ldcg(reinterpret_cast<const float2*>(P.ps + (size_t)t * MF_KD + o * 64 + 2 * lane));
++  s0 += sv.x;
++  s1 += sv.y;
++  *reinterpret_cast<__nv_bfloat162*>(P.out + (size_t)t * MF_KD + o * 64 + 2 * lane) =
++      __floats2bfloat162_rn(s0, s1);
++  if (lane == 0) P.cnt[t * (MF_KD / 64) + o] = 0;
++}
++
++// Shared down unit u (one warp): output rows 16 u .. +15 of this rank's
++// down projection, K = ND (8 chunks of 32, all 16 weight loads before the
++// wait for hs), all M tokens; ps[t, row] = acc * sig[t]; then the tickets
++// of tile o = u / 4 for every live token (4 shared arrivals per tile).
++template <int NT>
++__device__ void mf6_shared_down(const MFParams& P, int u, int lane, const int* sready) {
++  const int g = lane >> 2, b = lane & 3;
++  const int4* w0 = reinterpret_cast<const int4*>(P.wd + (size_t)(16 * u + g) * MF_ND + 8 * b);
++  const int4* w1 = reinterpret_cast<const int4*>(P.wd + (size_t)(16 * u + g + 8) * MF_ND + 8 * b);
++  int4 wa[8], wb[8];
++#pragma unroll
++  for (int c = 0; c < 8; ++c) {
++    wa[c] = mf_ld_stream(w0 + 4 * c);
++    wb[c] = mf_ld_stream(w1 + 4 * c);
++  }
++  if (lane == 0) {
++    while (mf_ld_acquire(sready) < MF_SGI) __nanosleep(64);
++  }
++  __syncwarp();
++#pragma unroll
++  for (int n = 0; n < NT; ++n) {
++    float acc[4] = {0.f, 0.f, 0.f, 0.f};
++    const int t = n * 8 + g;
++    const bool tv = t < P.M;
++    const int4* hr = reinterpret_cast<const int4*>(P.hs + (size_t)(tv ? t : 0) * MF_ND + 8 * b);
++#pragma unroll
++    for (int c = 0; c < 8; ++c) {
++      const int4 hv = tv ? __ldcg(hr + 4 * c) : mf_zero4();
++      mf_mma_bf16x2(acc, wa[c], wb[c], hv);
++    }
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      const int tt = n * 8 + 2 * b + (i & 1);
++      if (mf_live(P, tt))
++        P.ps[(size_t)tt * MF_KD + 16 * u + g + 8 * (i >> 1)] = acc[i] * __ldcg(P.sig + tt);
++    }
++  }
++  __threadfence();
++  __syncwarp();
++  const int o = u >> 2;
++  int last = 0;
++  if (mf_live(P, lane)) {
++    const int old = atomicAdd(&P.cnt[lane * (MF_KD / 64) + o], 1);
++    last = (old == MF_TK3 - 1) ? 1 : 0;
++  }
++  unsigned mask = __ballot_sync(0xffffffffu, last);
++  if (mask) __threadfence();
++  while (mask) {
++    const int src = __ffs(mask) - 1;
++    mask &= mask - 1;
++    mf6_final(P, src, o, lane);
++  }
++}
++
++// mf_route2 for mf6_fused: the same table; at M > 8 the top-k of each token
++// runs once, on one warp of CTAs 0..NT-1, instead of NT tokens per warp in
++// every CTA (same function and inputs, so the same ids and weights).
++template <int NT>
++__device__ void mf6_route(const MFParams& P, MFRoute& R, int* c3) {
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const int S = P.M * MF_TOPK;
++  // padding rows (upstream: ids -1, skipped) take no expert; their output
++  // rows are zeroed below
++  const bool live = tid < S && (P.pad == nullptr || P.pad[tid >> 3] == 0);
++  R.tokmask[tid] = 0u;
++  if (NT >= 2 && (int)gridDim.x >= NT) {
++    // one token per warp on CTAs 0..NT-1, published in the table
++    int* gids = P.tab + TAB_IDS;
++    if ((int)blockIdx.x < NT) {
++      mf_topk_warp2<1>(P.logits, blockIdx.x * 8 + warp, 1, P.M, lane, gids, P.tabw);
++      __threadfence();
++      __syncthreads();
++      if (tid == 0) atomicAdd(&c3[MF_V3_TKDONE], 1);
++    }
++    if (tid == 0) {
++      while (mf_ld_acquire(&c3[MF_V3_TKDONE]) < NT) __nanosleep(32);
++    }
++    __syncthreads();
++    if (tid < S) {
++      R.ids[tid] = __ldcg(gids + tid);
++      R.w[tid] = __ldcg(P.tabw + tid);
++    }
++  } else {
++    mf_topk_warp2<NT>(P.logits, warp, MF_K1_THREADS / 32, P.M, lane, R.ids, R.w);
++  }
++  __syncthreads();
++  if (live) atomicOr(&R.tokmask[R.ids[tid]], 1u << (tid >> 3));
++  __syncthreads();
++  const int c = __popc(R.tokmask[tid]);
++  const int nb = (c + 7) >> 3;
++  // one exclusive scan of (count << 20 | blocks << 10 | touched)
++  const int v = (c << 20) | (nb << 10) | (c > 0 ? 1 : 0);
++  int x = v;
++#pragma unroll
++  for (int o = 1; o < 32; o <<= 1) {
++    const int y = __shfl_up_sync(0xffffffffu, x, o);
++    if (lane >= o) x += y;
++  }
++  if (lane == 31) R.tmp[warp] = x;
++  __syncthreads();
++  int base = 0, tot = 0;
++#pragma unroll
++  for (int i = 0; i < 8; ++i) {
++    const int t = R.tmp[i];
++    base += (i < warp) ? t : 0;
++    tot += t;
++  }
++  const int ex = base + x - v;
++  const int rank = ex & 0x3ff, b0 = (ex >> 10) & 0x3ff;
++  R.cnt[tid] = c;
++  R.off[tid] = ex >> 20;
++  if (c > 0) {
++    R.elist[rank] = tid;
++    for (int bb = 0; bb < nb; ++bb) R.blk[b0 + bb] = (rank << 2) | bb;
++  }
++  if (tid == 0) {
++    R.U = tot & 0x3ff;
++    R.NB = (tot >> 10) & 0x3ff;
++    R.SL = tot >> 20;  // live slots (padding rows excluded)
++  }
++  __syncthreads();
++  if (live) {
++    const int e = R.ids[tid], t = tid >> 3;
++    R.slots[R.off[e] + __popc(R.tokmask[e] & ((1u << t) - 1u))] = tid;
++  }
++  __syncthreads();
++  if (blockIdx.x == 0 && P.pad != nullptr) {
++    for (int t = 0; t < P.M; ++t)
++      if (P.pad[t]) reinterpret_cast<int4*>(P.out + (size_t)t * MF_KD)[tid] = make_int4(0, 0, 0, 0);
++  }
++  if (blockIdx.x == 0) {
++    const int U = R.U, NB = R.NB;
++    if (tid == 0) {
++      P.tab[TAB_U] = U;
++      P.tab[TAB_ROFF + U] = R.SL;
++      P.tab[TAB_NB] = NB;
++    }
++    if (tid < U) {
++      P.tab[TAB_ELIST + tid] = R.elist[tid];
++      P.tab[TAB_ROFF + tid] = R.off[R.elist[tid]];
++    }
++    if (tid < S) {
++      P.tab[TAB_SLOTS + tid] = R.slots[tid];
++      P.tab[TAB_IDS + tid] = R.ids[tid];
++      P.tabw[tid] = R.w[tid];
++    }
++    for (int i = tid; i < NB; i += MF_K1_THREADS) P.tab[TAB_BLK + i] = R.blk[i];
++  }
++}
++
++// mode (bench only): 8 = time stamps in mf_tr (0 start, 3 pre-items end,
++// 4 router barrier passed, 1 routed, 2 gate/up end, 6 last warp out).
++// One CTA per SM (grid = SMs): up to 255 registers, no spills.
++template <int NT>
++__global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
++  constexpr int KT = MF_KD / 16, NTL = 2 * MF_ND / 64, NP = NTL / 2, KTW = KT / 8, D = 4;
++  constexpr int KT2 = MF_ND / 16, NTO = MF_KD / 64;
++  __shared__ MFRoute R;
++  __shared__ __align__(16) MFRed red;
++  __shared__ int s_item;
++  int* ready = P.cnt + MF_READY;
++  int* work = P.cnt + MF_WORK;
++  int* c3 = P.cnt + MF_V3;
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const int g = lane >> 2, b = lane & 3;
++  const bool trc = (P.mode & 8) != 0;
++  const unsigned long long T0 = trc ? mf_gtime() : 0ull;
++  // ---- pre-items: router tiles, shared-expert gate row, shared gate/up
++  constexpr int RT = mf6_rr<NT>::RT, PRE = mf6_rr<NT>::PRE;
++  for (int pi = blockIdx.x; pi < PRE; pi += gridDim.x) {
++    if (pi <= RT) mf6_router<NT>(P, pi, red);
++    else mf6_shared_gu<NT>(P, pi - RT - 1, red);
++    if (tid == 0) {
++      __threadfence();
++      atomicAdd(&c3[pi <= RT ? MF_V3_RDONE : MF_V3_SREADY], 1);
++    }
++  }
++  const unsigned long long T3 = trc ? mf_gtime() : 0ull;
++  if (tid == 0) {
++    while (mf_ld_acquire(&c3[MF_V3_RDONE]) < RT + 1) __nanosleep(32);
++  }
++  __syncthreads();
++  const unsigned long long T4 = trc ? mf_gtime() : 0ull;
++  mf6_route<NT>(P, R, c3);
++  const int NB = R.NB;
++  if (trc && tid == 0) {
++    mf_tr[blockIdx.x][0] = T0;
++    mf_tr[blockIdx.x][1] = mf_gtime();
++    mf_tr[blockIdx.x][3] = T3;
++    mf_tr[blockIdx.x][4] = T4;
++    mf_tr[blockIdx.x][6] = 0;
++  }
++  {  // ---- routed gate / up: mf5's items from a dynamic queue
++    const int items = NB * NP;
++    struct Ctx {
++      const int4* wg;
++      const int4* sg;
++      const __nv_bfloat16* xr;
++      bool xv;
++    };
++    int4 qg[D], qu[D], rsg[D], rsu[D];
++    uint32_t xb[D][2];
++    auto setup = [&](Ctx& c, int item) {
++      const int pp = item % NP, pk = R.blk[item / NP];
++      const int e = R.elist[pk >> 2], i = (pk & 3) * 8 + g;
++      c.xv = i < R.cnt[e];
++      const int slot = c.xv ? R.slots[R.off[e] + i] : 0;
++      c.xr = P.x + (size_t)(slot >> 3) * MF_KD + 2 * b + warp * KTW * 16;
++      c.wg = P.w13 + ((size_t)e * KT * NTL + warp * KTW * NTL + pp) * 32 + lane;
++      c.sg = reinterpret_cast<const int4*>(P.s13 + (size_t)e * (MF_KD / MF_G) * (2 * MF_ND) +
++                                           (warp * KTW / 2) * (2 * MF_ND) + pp * 64 + g * 8);
++    };
++    auto load = [&](const Ctx& c, int st) {
++      qg[st % D] = mf_ld_stream(c.wg + st * NTL * 32);
++      qu[st % D] = mf_ld_stream(c.wg + (st * NTL + NP) * 32);
++      if ((st & 1) == 0) {
++        rsg[(st >> 1) % D] = __ldg(c.sg + (st >> 1) * (2 * MF_ND) / 8);
++        rsu[(st >> 1) % D] = __ldg(c.sg + ((st >> 1) * (2 * MF_ND) + NP * 64) / 8);
++      }
++      xb[st % D][0] = c.xv ? mf_ld32(c.xr + st * 16) : 0u;
++      xb[st % D][1] = c.xv ? mf_ld32(c.xr + st * 16 + 8) : 0u;
++    };
++    if (tid == 0) s_item = atomicAdd(&c3[MF_V3_GQ], 1);
++    __syncthreads();
++    int item = s_item;
++    Ctx cur;
++    if (item < items) {
++      setup(cur, item);
++#pragma unroll
++      for (int st = 0; st < D; ++st) load(cur, st);
++    }
++    while (item < items) {
++      const int bi = item / NP, pp = item % NP, pk = R.blk[bi];
++      const int e = R.elist[pk >> 2], tb = pk & 3;
++      const int m_e = R.cnt[e], off = R.off[e];
++      float acc[2][4][4];
++#pragma unroll
++      for (int h = 0; h < 2; ++h)
++#pragma unroll
++        for (int w = 0; w < 4; ++w)
++#pragma unroll
++          for (int i = 0; i < 4; ++i) acc[h][w][i] = 0.f;
++      int nx = 0;
++#pragma unroll
++      for (int st = 0; st < KTW; ++st) {
++        const int4 cg = qg[st % D], cu = qu[st % D];
++        const int4 csg = rsg[(st >> 1) % D], csu = rsu[(st >> 1) % D];
++        const uint32_t bx[2] = {xb[st % D][0], xb[st % D][1]};
++        if (st + D < KTW) load(cur, st + D);
++        if (st == KTW - 4 && tid == 0) nx = atomicAdd(&c3[MF_V3_GQ], 1);
++#pragma unroll
++        for (int w = 0; w < 4; ++w) {
++          uint32_t a[4];
++          const __nv_bfloat162 s2g = mf_pair(csg, w);
++          mf_afrag(mf_word(cg, w), mf_bcast(s2g, 0), mf_bcast(s2g, 1), a);
++          mf_mma(acc[0][w], a, bx);
++          const __nv_bfloat162 s2u = mf_pair(csu, w);
++          mf_afrag(mf_word(cu, w), mf_bcast(s2u, 0), mf_bcast(s2u, 1), a);
++          mf_mma(acc[1][w], a, bx);
++        }
++      }
++      if (tid == 0) s_item = nx;
++      __syncthreads();
++      const int nitem = s_item;
++      if (nitem < items) {
++        setup(cur, nitem);
++#pragma unroll
++        for (int st = 0; st < D; ++st) load(cur, st);
++      }
++#pragma unroll
++      for (int h = 0; h < 2; ++h)
++#pragma unroll
++        for (int w = 0; w < 4; ++w)
++          *reinterpret_cast<float4*>(&red[warp][h][w][lane][0]) =
++              make_float4(acc[h][w][0], acc[h][w][1], acc[h][w][2], acc[h][w][3]);
++      __syncthreads();
++      for (int q = tid; q < 512; q += MF_K1_THREADS) {
++        const int w = q >> 7, ln = (q >> 2) & 31, i = q & 3;
++        const int ti = tb * 8 + 2 * (ln & 3) + (i & 1);
++        if (ti < m_e) {
++          float gs = 0.f, us = 0.f;
++#pragma unroll
++          for (int wp = 0; wp < 8; ++wp) {
++            gs += red[wp][0][w][ln][i];
++            us += red[wp][1][w][ln][i];
++          }
++          const int row = 16 * w + (ln >> 2) + 8 * (i >> 1);
++          P.h[(size_t)R.slots[off + ti] * MF_ND + pp * 64 + row] = mf_silu_mul(gs, us);
++        }
++      }
++      __syncthreads();
++      if (tid == 0) {
++        __threadfence();
++        atomicAdd(&ready[bi], 1);
++      }
++      item = nitem;
++    }
++    if (trc && tid == 0) mf_tr[blockIdx.x][2] = mf_gtime();
++  }
++  {  // ---- down: shared units 0..MF_SDU-1, then the routed units of mf5
++    const int units = MF_SDU + NB * NTO;
++    struct Ctx {
++      const int4* wq;
++      const int4* sq;
++      const __nv_bfloat16* hr;
++      bool hv;
++    };
++    int4 q[D], sc[D];
++    uint32_t hb[D][2];
++    auto setup = [&](Ctx& c, int v) {  // v: routed unit
++      const int pk = R.blk[v / NTO], o = v % NTO;
++      const int e = R.elist[pk >> 2], i = (pk & 3) * 8 + g;
++      c.hv = i < R.cnt[e];
++      const int slot = c.hv ? R.slots[R.off[e] + i] : 0;
++      c.hr = P.h + (size_t)slot * MF_ND + 2 * b;
++      c.wq = P.w2 + ((size_t)e * KT2 * NTO + o) * 32 + lane;
++      c.sq = reinterpret_cast<const int4*>(P.s2 + (size_t)e * (MF_ND / MF_G) * MF_KD + o * 64 +
++                                           g * 8);
++    };
++    auto loadw = [&](const Ctx& c, int st) {
++      q[st % D] = mf_ld_stream(c.wq + st * NTO * 32);
++      if ((st & 1) == 0) sc[(st >> 1) % D] = __ldg(c.sq + (st >> 1) * MF_KD / 8);
++    };
++    auto loadh = [&](const Ctx& c, int st) {
++      hb[st % D][0] = c.hv ? mf_ldcg32(c.hr + st * 16) : 0u;
++      hb[st % D][1] = c.hv ? mf_ldcg32(c.hr + st * 16 + 8) : 0u;
++    };
++    int v = 0, nxt = 0;
++    if (lane == 0) v = atomicAdd(&work[0], 1);
++    v = __shfl_sync(0xffffffffu, v, 0);
++    Ctx cur;
++    if (v < units) {
++      if (v >= MF_SDU) {
++        setup(cur, v - MF_SDU);
++#pragma unroll
++        for (int st = 0; st < D; ++st) loadw(cur, st);
++      }
++      if (lane == 0) nxt = atomicAdd(&work[0], 1);
++    }
++    while (v < units) {
++      if (v < MF_SDU) {
++        mf6_shared_down<NT>(P, v, lane, c3 + MF_V3_SREADY);
++        const int nv = __shfl_sync(0xffffffffu, nxt, 0);
++        if (nv < units) {
++          if (nv >= MF_SDU) {
++            setup(cur, nv - MF_SDU);
++#pragma unroll
++            for (int st = 0; st < D; ++st) loadw(cur, st);
++          }
++          if (lane == 0) nxt = atomicAdd(&work[0], 1);
++        }
++        v = nv;
++        continue;
++      }
++      const int vr = v - MF_SDU;
++      const int bi = vr / NTO, o = vr % NTO, pk = R.blk[bi];
++      const int e = R.elist[pk >> 2], t0 = (pk & 3) * 8;
++      const int off = R.off[e] + t0;
++      const int nt = min(8, R.cnt[e] - t0);
++      if (lane == 0) {
++        while (mf_ld_acquire(&ready[bi]) < NP) __nanosleep(64);
++      }
++      __syncwarp();
++#pragma unroll
++      for (int st = 0; st < D; ++st) loadh(cur, st);
++      float acc[4][4];
++#pragma unroll
++      for (int w = 0; w < 4; ++w)
++#pragma unroll
++        for (int i = 0; i < 4; ++i) acc[w][i] = 0.f;
++#pragma unroll
++      for (int st = 0; st < KT2; ++st) {
++        const int4 cq = q[st % D];
++        const int4 cs = sc[(st >> 1) % D];
++        const uint32_t bx[2] = {hb[st % D][0], hb[st % D][1]};
++        if (st + D < KT2) {
++          loadw(cur, st + D);
++          loadh(cur, st + D);
++        }
++#pragma unroll
++        for (int w = 0; w < 4; ++w) {
++          uint32_t a[4];
++          const __nv_bfloat162 s2 = mf_pair(cs, w);
++          mf_afrag(mf_word(cq, w), mf_bcast(s2, 0), mf_bcast(s2, 1), a);
++          mf_mma(acc[w], a, bx);
++        }
++      }
++      const int nv = __shfl_sync(0xffffffffu, nxt, 0);
++      if (nv < units) {
++        setup(cur, nv - MF_SDU);  // nv > v >= MF_SDU
++#pragma unroll
++        for (int st = 0; st < D; ++st) loadw(cur, st);
++        if (lane == 0) nxt = atomicAdd(&work[0], 1);
++      }
++      // partials: P[slot, o*64 + row] = acc * top-k weight (fp32)
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        const int ti = 2 * b + (i & 1);
++        if (ti < nt) {
++          const int slot = R.slots[off + ti];
++          const float wt = R.w[slot];
++          float* prow = P.p + (size_t)slot * MF_KD + o * 64 + g + 8 * (i >> 1);
++#pragma unroll
++          for (int w = 0; w < 4; ++w) prow[16 * w] = acc[w][i] * wt;
++        }
++      }
++      __threadfence();
++      __syncwarp();
++      int last = 0, tok = 0;
++      if (lane < nt) {
++        __threadfence();
++        tok = R.slots[off + lane] >> 3;
++        const int old = atomicAdd(&P.cnt[tok * NTO + o], 1);
++        last = (old == MF_TK3 - 1) ? 1 : 0;
++      }
++      unsigned mask = __ballot_sync(0xffffffffu, last);
++      if (mask) __threadfence();
++      while (mask) {
++        const int src = __ffs(mask) - 1;
++        mask &= mask - 1;
++        mf6_final(P, __shfl_sync(0xffffffffu, tok, src), o, lane);
++      }
++      v = nv;
++    }
++  }
++  // the last warp out resets the H-ready, work and round-3 counters
++  int gone = 0;
++  if (lane == 0) {
++    __threadfence();
++    gone = atomicAdd(&work[1], 1);
++  }
++  gone = __shfl_sync(0xffffffffu, gone, 0);
++  if (trc && lane == 0) atomicMax(&mf_tr[blockIdx.x][6], mf_gtime());
++  if (gone == (int)gridDim.x * (MF_K1_THREADS / 32) - 1) {
++    __threadfence();
++    for (int i = lane; i < NB; i += 32) ready[i] = 0;
++    if (lane == 0) {
++      work[0] = 0;
++      work[1] = 0;
++      c3[MF_V3_RDONE] = 0;
++      c3[MF_V3_SREADY] = 0;
++      c3[MF_V3_GQ] = 0;
++      c3[MF_V3_TKDONE] = 0;
++    }
++  }
++}
++
+ // ---------------------------------------------------------------- host
+ static int g_sms = 0;
+ typedef void (*mf_kern_t)(MFParams);
+@@ -2559,12 +3263,76 @@ static mf_kern_t g_k5f[2][4] = {
+     {mf5_fused<1, false>, mf5_fused<2, false>, mf5_fused<3, false>, mf5_fused<4, false>},
+     {mf5_fused<1, true>, mf5_fused<2, true>, mf5_fused<3, true>, mf5_fused<4, true>}};
+ static int g_occ5f[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
++static mf_kern_t g_k6f[4] = {mf6_fused<1>, mf6_fused<2>, mf6_fused<3>, mf6_fused<4>};
++static int g_occ6f[4] = {0, 0, 0, 0};
+ #define MF4_DYN (MF4_THREADS / 32 * 64 * 16)
+ 
+ extern "C" {
+ 
+ int meow_moefuse_tab_ints() { return TAB_INTS; }
+-int meow_moefuse_cnt_ints() { return MF_CNT_ALL2; }
++// round 3 counters follow round 2's (old kernels never touch them)
++int meow_moefuse_cnt_ints() { return MF_CNT_ALL3; }
++
++// round 3: registers, local bytes, CTAs per SM of mf6_fused<1..4>
++int meow_moefuse3_init(int* info3) {
++  if (g_sms <= 0) return -1;
++  for (int i = 0; i < 4; ++i) {
++    cudaFuncAttributes fa;
++    cudaError_t err = cudaFuncGetAttributes(&fa, (const void*)g_k6f[i]);
++    if (err != cudaSuccess) return (int)err;
++    int occ = 0;
++    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*)g_k6f[i],
++                                                        MF_K1_THREADS, 0);
++    if (err != cudaSuccess) return (int)err;
++    g_occ6f[i] = occ;
++    info3[3 * i] = fa.numRegs;
++    info3[3 * i + 1] = (int)fa.localSizeBytes;
++    info3[3 * i + 2] = occ;
++  }
++  return 0;
++}
++
++// round 3: one launch of mf6_fused (grid = SMs, or `grid` if smaller).
++// logits: routing input; lgout: where the router tiles write the logits
++// (the engine passes the same buffer; tests may pass designed logits).
++int meow_moefuse3_launch(const void* x, const void* logits, void* lgout, const void* wr,
++                         const void* wsg, const void* wgu, const void* wd, const void* w13,
++                         const void* s13, const void* w2, const void* s2, void* out, void* h,
++                         void* p, void* tab, void* tabw, void* cnt, const void* pad, void* sig,
++                         void* hs, void* ps, int M, void* stream, int grid, int mode) {
++  if (M < 1 || M > MF_MMAX || g_sms <= 0) return -1;
++  const int nt = (M + 7) / 8;
++  if (g_occ6f[nt - 1] < 1) return -2;
++  MFParams P;
++  P.x = (const __nv_bfloat16*)x;
++  P.logits = (const __nv_bfloat16*)logits;
++  P.w13 = (const int4*)w13;
++  P.s13 = (const __nv_bfloat16*)s13;
++  P.w2 = (const int4*)w2;
++  P.s2 = (const __nv_bfloat16*)s2;
++  P.out = (__nv_bfloat16*)out;
++  P.h = (__nv_bfloat16*)h;
++  P.p = (float*)p;
++  P.tab = (int*)tab;
++  P.tabw = (float*)tabw;
++  P.cnt = (int*)cnt;
++  P.pad = (const unsigned char*)pad;
++  P.M = M;
++  P.mode = mode;
++  P.pgu = nullptr;
++  P.wr = (const __nv_bfloat16*)wr;
++  P.wsg = (const __nv_bfloat16*)wsg;
++  P.wgu = (const __nv_bfloat16*)wgu;
++  P.wd = (const __nv_bfloat16*)wd;
++  P.lgout = (__nv_bfloat16*)lgout;
++  P.sig = (float*)sig;
++  P.hs = (__nv_bfloat16*)hs;
++  P.ps = (float*)ps;
++  int g6 = g_sms;
++  if (grid > 0 && grid < g6) g6 = grid;
++  g_k6f[nt - 1]<<<g6, MF_K1_THREADS, 0, (cudaStream_t)stream>>>(P);
++  return (int)cudaGetLastError();
++}
+ int meow_moefuse_max_m() { return MF_MMAX; }
+ 
+ // Load the kernels on the current device (outside graph capture).
+diff --git a/vllm/model_executor/layers/fused_moe/meow_moefuse.py b/vllm/model_executor/layers/fused_moe/meow_moefuse.py
+index 11d6d50..c7826c5 100644
+--- a/vllm/model_executor/layers/fused_moe/meow_moefuse.py
++++ b/vllm/model_executor/layers/fused_moe/meow_moefuse.py
+@@ -40,6 +40,34 @@ VLLM_MEOW_MOE_FUSED_V2=1            (round 2, E074) M >= 2 runs mf5_fused:
+     one RTX 3090), so VLLM_MEOW_MOE_FUSED=32 pays with it. M = 1 stays round 1 (mf5 and mf2
+     were faster alone but slower next to the shared expert). Unset = round
+     1. VLLM_MEOW_MOE_FUSED_V2_MIN=<M> (tests) moves the bound.
++VLLM_MEOW_MOE_FUSED_V3=1            (round 3, E081) the whole MoE block of
++    a TP rank in one launch (mf6_fused) for M <= VLLM_MEOW_MOE_FUSED: router
++    GEMV + top-k, routed experts, shared expert (gate_up, SiLU * up, down),
++    shared-expert gate (GEMV + sigmoid) and the routed + gated-shared add;
++    the runner then only all-reduces (MoERunner.forward calls
++    maybe_forward_layer first; the separate router GEMM, the aux-stream
++    shared expert and the add are skipped). Pre-items on the first CTAs
++    (router items of 4 rows at M <= 8, 64 of them, or of 16 rows above,
++    then the shared-gate row and 16 shared gate/up items, while the other
++    CTAs wait at the router barrier), routing as mf5 (at M > 8 the top-k
++    of a token runs once, on one warp of CTAs 0..ceil(M/8)-1, same
++    arithmetic), routed gate/up items from a dynamic queue, then one down
++    queue: 128 shared down units, then the routed down units. 40 layers
++    vs V2 with the meow dense GEMM (E081 card): -15 % at
++    M = 1, -18 % at M = 2, -14 % at M = 3, -12 % at M = 6, -7 % at M = 24,
++    -6.5 % at M = 32 (uniform routing). Numerics: logits are fp32 sums
++    rounded once to bf16 (as F.linear's output; the sum order differs from
++    cuBLAS, so a logit can differ by one bf16 step and a near-tie can pick
++    another expert), routing as round 1 from those logits, shared gate_up
++    and SiLU * up with upstream's bf16 rounding points, the shared-expert
++    gate and its sigmoid in fp32, out = bf16(sum of the 8 routed fp32
++    partials in pick order + sigmoid * shared down in fp32): one rounding
++    where upstream rounds routed, shared, gated shared and their sum.
++    Bit-identical run to run; padding rows zero (upstream leaves the shared
++    output there). Extra memory per call: logits [M, 256] bf16, hs [M, 256]
++    bf16, ps [M, 2048] fp32, sig [M] fp32 (on top of round 1's H and P).
++    Unset = V2 / round 1 as before (VLLM_MEOW_MOE_FUSED_V2 still picks the
++    routed kernel of calls V3 declines).
+ VLLM_MEOW_MOE_FUSED_KERN=1          (optional fallback) two launches
+     (mf_k1, mf_k2) instead of one; same results bit for bit, no waiting
+     between CTAs, slower (E070 card).
+@@ -130,6 +158,7 @@ _lock = threading.Lock()
+ _lib: ctypes.CDLL | None = None
+ _lib_path: str = ""
+ _info: list[int] = []
++_info3: list[int] = []
+ _tickets: dict[int, torch.Tensor] = {}
+ _tab_ints = 0
+ _logged_first = False
+@@ -208,6 +237,11 @@ def load_library() -> ctypes.CDLL:
+             lib.meow_moefuse2_launch.restype = ctypes.c_int
+             lib.meow_moefuse2_launch.argtypes = [ctypes.c_void_p] * 14 + [
+                 ctypes.c_int, ctypes.c_void_p] + [ctypes.c_int] * 6
++            lib.meow_moefuse3_init.restype = ctypes.c_int
++            lib.meow_moefuse3_init.argtypes = [ctypes.POINTER(ctypes.c_int)]
++            lib.meow_moefuse3_launch.restype = ctypes.c_int
++            lib.meow_moefuse3_launch.argtypes = [ctypes.c_void_p] * 21 + [
++                ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+             lib.meow_moefuse_trace.restype = ctypes.c_int
+             lib.meow_moefuse_trace.argtypes = [ctypes.c_void_p]
+             for fn in ("meow_moefuse_tab_ints", "meow_moefuse_cnt_ints", "meow_moefuse_max_m"):
+@@ -225,7 +259,12 @@ def load_library() -> ctypes.CDLL:
+             err = _lib.meow_moefuse2_init(info2)
+             if err != 0:
+                 raise RuntimeError(f"meow E065 MoE fused: init 2 failed, cuda error {err}")
++            info3 = (ctypes.c_int * 12)()
++            err = _lib.meow_moefuse3_init(info3)
++            if err != 0:
++                raise RuntimeError(f"meow E081 MoE fused: init 3 failed, cuda error {err}")
+             _info = list(info) + list(info2)
++            _info3[:] = list(info3)
+             # Tickets must be zero before the first launch; every launch
+             # leaves them zero again.
+             _tickets[dev] = torch.zeros(_lib.meow_moefuse_cnt_ints(), dtype=torch.int32,
+@@ -244,6 +283,8 @@ V2_MIN = _int_env("VLLM_MEOW_MOE_FUSED_V2_MIN", 1, MAX_M) or 2
+ DD = 8 if _int_env("VLLM_MEOW_MOE_FUSED_DD", 4, 8) != 4 else 4  # mf3 down depth (default 8)
+ KC = 16 if _int_env("VLLM_MEOW_MOE_FUSED_KC", 8, 16) == 16 else 8  # round 2 K chunks
+ CPS = _int_env("VLLM_MEOW_MOE_FUSED_CPS", 1, 2) or 1  # round 2 CTAs per SM
++# round 3 production switch: 1 = the whole MoE block in mf6_fused (E081)
++V3 = _int_env("VLLM_MEOW_MOE_FUSED_V3", 0, 1) or 0
+ 
+ 
+ def info_line() -> str:
+@@ -268,7 +309,15 @@ def info_line() -> str:
+             f"regs/CTAs per SM k1 {k1}, "
+             f"k2 {i[13]}r/{i[15]}, one-launch {kf}, round 2 mf2 {k3}, mf3 {k4}, mf4 {k5}, mf5 {k6}"
+             f"{'; occupancy override ' + str(OCC1) + ',' + str(OCC2) if OCC1 or OCC2 else ''}"
+-            f"; local mem bytes {spill}")
++            f"; local mem bytes {spill}"
++            f"{'; round 3 mf6 ' + info3_line() if V3 else ''}")
++
++
++def info3_line() -> str:
++    i = _info3
++    if not i:
++        return "not loaded"
++    return " ".join(f"NT{t + 1}:{i[3 * t]}r/{i[3 * t + 1]}B/{i[3 * t + 2]}" for t in range(4))
+ 
+ 
+ def fused_moe_routed(x: torch.Tensor, logits: torch.Tensor, w13: torch.Tensor,
+@@ -357,6 +406,90 @@ if FUSED_MAX:
+     )
+ 
+ 
++def _al(n: int) -> int:
++    return (n + 255) // 256 * 256
++
++
++def fused_moe_layer(x: torch.Tensor, wr: torch.Tensor, wsg: torch.Tensor,
++                    wgu: torch.Tensor, wd: torch.Tensor, w13: torch.Tensor,
++                    s13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
++                    pad: torch.Tensor | None = None,
++                    logits: torch.Tensor | None = None,
++                    scratch: dict | None = None, grid: int = 0,
++                    mode: int = 0) -> torch.Tensor:
++    """Round 3 (mf6_fused): the MoE block of one TP rank, [M, KD] bf16 =
++    routed experts + sigmoid(x . wsg) * shared expert, before the TP
++    all-reduce. wr [E, KD] router, wsg [1, KD] or [KD] shared-expert gate,
++    wgu [2*ND, KD] shared gate_up rows of this rank (gate, then up), wd
++    [KD, ND] shared down of this rank (all bf16, contiguous); routed Marlin
++    tensors as fused_moe_routed. pad: optional bool [M] padding rows (zero
++    out). logits: optional designed routing input [M, E] bf16 (tests; the
++    kernel still writes its own router logits to scratch["logits"]).
++    scratch: dict that receives logits, sig, hs, ps, h, p, tab, tabw."""
++    m = x.shape[0]
++    lib = _lib if _lib is not None else load_library()
++    dev = x.device.index if x.device.index is not None else torch.cuda.current_device()
++    cnt = _tickets.get(dev)
++    if cnt is None:
++        load_library()
++        cnt = _tickets[dev]
++    out = torch.empty((m, KD), dtype=torch.bfloat16, device=x.device)
++    # one workspace: P [M*8, KD] f32, ps [M, KD] f32, H [M*8, ND] bf16,
++    # hs [M, ND] bf16, logits [M, E] bf16, sig [M] f32, tabw [M*8] f32, tab
++    sizes = [m * TOPK * KD * 4, m * KD * 4, m * TOPK * ND * 2, m * ND * 2, m * E * 2, m * 4,
++             m * TOPK * 4, _tab_ints * 4]
++    offs = [0]
++    for n in sizes:
++        offs.append(offs[-1] + _al(n))
++    ws = torch.empty(offs[-1], dtype=torch.uint8, device=x.device)
++
++    def view(i: int, dtype: torch.dtype, shape: tuple) -> torch.Tensor:
++        return ws[offs[i]:offs[i] + sizes[i]].view(dtype).view(shape)
++
++    p = view(0, torch.float32, (m * TOPK, KD))
++    ps = view(1, torch.float32, (m, KD))
++    h = view(2, torch.bfloat16, (m * TOPK, ND))
++    hs = view(3, torch.bfloat16, (m, ND))
++    lg = view(4, torch.bfloat16, (m, E))
++    sig = view(5, torch.float32, (m,))
++    tabw = view(6, torch.float32, (m * TOPK,))
++    tab = view(7, torch.int32, (_tab_ints,))
++    err = lib.meow_moefuse3_launch(
++        x.data_ptr(), (logits if logits is not None else lg).data_ptr(), lg.data_ptr(),
++        wr.data_ptr(), wsg.data_ptr(), wgu.data_ptr(), wd.data_ptr(), w13.data_ptr(),
++        s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), out.data_ptr(), h.data_ptr(),
++        p.data_ptr(), tab.data_ptr(), tabw.data_ptr(), cnt.data_ptr(),
++        pad.data_ptr() if pad is not None else None, sig.data_ptr(), hs.data_ptr(),
++        ps.data_ptr(), m, torch.cuda.current_stream(x.device).cuda_stream, grid, mode)
++    if err != 0:
++        raise RuntimeError(f"meow E081 MoE fused: launch 3 failed, cuda error {err}")
++    if scratch is not None:
++        scratch.update(logits=lg, sig=sig, hs=hs, ps=ps, h=h, p=p, tab=tab, tabw=tabw)
++    return out
++
++
++def _meow_moe_layer_op(x: torch.Tensor, wr: torch.Tensor, wsg: torch.Tensor,
++                       wgu: torch.Tensor, wd: torch.Tensor, w13: torch.Tensor,
++                       s13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
++                       pad: torch.Tensor | None = None) -> torch.Tensor:
++    return fused_moe_layer(x, wr, wsg, wgu, wd, w13, s13, w2, s2, pad=pad)
++
++
++def _meow_moe_layer_fake(x: torch.Tensor, wr: torch.Tensor, wsg: torch.Tensor,
++                         wgu: torch.Tensor, wd: torch.Tensor, w13: torch.Tensor,
++                         s13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
++                         pad: torch.Tensor | None = None) -> torch.Tensor:
++    return torch.empty((x.shape[0], KD), dtype=torch.bfloat16, device=x.device)
++
++
++if FUSED_MAX and V3:
++    direct_register_custom_op(
++        op_name="meow_moe_layer",
++        op_func=_meow_moe_layer_op,
++        fake_impl=_meow_moe_layer_fake,
++    )
++
++
+ # ---------------------------------------------------------------- engine
+ def _weights_ok(layer: torch.nn.Module) -> str:
+     """'' if the layer's Marlin weights have the shapes the kernels assume."""
+@@ -430,6 +563,10 @@ def prepare_layer(method, layer: torch.nn.Module) -> None:
+             logger.info("meow E074 MoE fused round 2 on (VLLM_MEOW_MOE_FUSED_V2=1): mf5_fused "
+                         "(round 1 + fast top-k) at M >= %d, round 1 below; outputs bit for bit "
+                         "round 1", V2_MIN)
++        if V3:
++            logger.info("meow E081 MoE fused round 3 on (VLLM_MEOW_MOE_FUSED_V3=1): router, "
++                        "shared expert, shared-expert gate and add in mf6_fused at M <= %d "
++                        "(%s)", FUSED_MAX, info3_line())
+ 
+ 
+ # Dispatch record (Python side: runs at CUDA-graph capture and in eager
+@@ -552,3 +689,166 @@ def _runner_ok(runner) -> bool:
+     except Exception as exc:
+         logger.warning("meow E065 MoE fused: runner check failed (%r); upstream", exc)
+         return False
++
++
++# ---------------------------------------------------------------- round 3
++def _v3_weights(runner) -> tuple | str:
++    """(router, shared gate, shared gate_up, shared down) weights when the
++    runner's block is the one mf6_fused computes, else the reason it is not.
++    Checked once per runner, after loading (prepare_runner). A runner it
++    accepts has no routed input/output transform, no hidden-dim padding,
++    routed scale 1, no zero expert and an unreduced fused output, so its
++    usual forward is shared + routed then the all-reduce (moe_runner.py
++    _meow_v3_rest relies on this)."""
++    try:
++        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++
++        def plain(mod, shape) -> str:
++            w = getattr(mod, "weight", None)
++            if w is None:
++                return f"{type(mod).__name__} has no weight"
++            if not isinstance(getattr(mod, "quant_method", None), UnquantizedLinearMethod):
++                return f"{type(mod).__name__} quantized"
++            if getattr(mod, "bias", None) is not None:
++                return f"{type(mod).__name__} has a bias"
++            if (tuple(w.shape) != shape or w.dtype != torch.bfloat16 or not w.is_contiguous()
++                    or w.data_ptr() % 16):
++                return f"{type(mod).__name__} weight {tuple(w.shape)} {w.dtype}"
++            return ""
++
++        gate = runner.gate
++        se = runner._shared_experts
++        if gate is None:
++            return "no router gate in the runner"
++        if se is None:
++            return "no shared expert"
++        if getattr(runner, "shared_expert_gate", None) is not None or runner._fse_fuse_gate:
++            return "shared-expert gate outside the shared MLP"
++        if (runner.routed_input_transform is not None
++                or runner.routed_output_transform is not None):
++            return "routed input/output transform"
++        if runner.routed_scaling_factor != 1.0:
++            return f"routed_scaling_factor {runner.routed_scaling_factor}"
++        if runner.moe_config.is_sequence_parallel or runner.enable_dbo:
++            return "sequence parallel / DBO"
++        if runner._fused_output_is_reduced:
++            return "fused output already reduced"
++        if runner.moe_config.hidden_dim != KD:
++            return f"hidden dim {runner.moe_config.hidden_dim}"
++        from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
++            ZeroExpertRouter,
++        )
++
++        if isinstance(runner.router, ZeroExpertRouter):
++            return "zero expert router"
++        if getattr(gate, "allow_specialized_router_gemm", False) or getattr(
++                gate, "out_dtype", None) not in (None, torch.bfloat16):
++            return "router GEMM with fp32 output"
++        why = plain(gate, (E, KD))
++        mlp = se._layer
++        if not why:
++            for name in ("gate_up_proj", "down_proj", "expert_gate", "act_fn"):
++                if getattr(mlp, name, None) is None:
++                    why = f"shared MLP has no {name}"
++                    break
++        if not why:
++            from vllm.model_executor.layers.activation import SiluAndMul
++
++            if not isinstance(mlp.act_fn, SiluAndMul):
++                why = f"shared activation {type(mlp.act_fn).__name__}"
++            elif getattr(mlp.down_proj, "reduce_results", False):
++                why = "shared down reduces its output"
++            else:
++                why = (plain(mlp.gate_up_proj, (2 * ND, KD)) or plain(mlp.down_proj, (KD, ND))
++                       or plain(mlp.expert_gate, (1, KD)))
++        if why:
++            return why
++        return (gate.weight, mlp.expert_gate.weight, mlp.gate_up_proj.weight,
++                mlp.down_proj.weight)
++    except Exception as exc:  # never break the forward: round 1 / V2 runs instead
++        return f"check failed {exc!r}"
++
++
++_v3_dispatched: dict[str, int] = {}
++_v3_logged_all = False
++
++
++def prepare_runner(runner) -> None:
++    """Called from MoERunner.process_weights_after_loading when V3 is on
++    (after the experts' prepare_layer, before compile and capture). Sets
++    runner._meow_v3 (bool, read in MoERunner.forward while it is traced)
++    and runner._meow_v3_w (the weights, or the reason it stays on the
++    round-1/V2 path)."""
++    experts = getattr(runner, "routed_experts", None)
++    name = getattr(experts, "layer_name", None) or getattr(runner, "layer_name", "?")
++    if not FUSED_MAX:
++        w = "VLLM_MEOW_MOE_FUSED unset"
++    elif not getattr(experts, "_meow_moefuse", False):
++        w = "routed experts not covered by the fused kernel"
++    else:
++        w = _v3_weights(runner)
++    runner._meow_v3_w = w
++    runner._meow_v3 = isinstance(w, tuple)
++    if isinstance(w, str):
++        logger.warning("meow E081 MoE fused V3: layer %s stays on the round-1/V2 path (%s)",
++                       name, w)
++
++
++def maybe_forward_layer(runner, hidden_states: torch.Tensor,
++                        shared_experts_input: torch.Tensor | None) -> torch.Tensor | None:
++    """Round 3: the rank's whole MoE block output (routed + gated shared,
++    before the TP all-reduce) from one mf6_fused launch, or None = the
++    runner's usual path. Called first in MoERunner.forward."""
++    global _v3_logged_all
++    if hidden_states.dim() != 2:
++        return None
++    m = hidden_states.shape[0]
++    if m < 1 or m > FUSED_MAX:
++        return None
++    experts = runner.routed_experts
++    if not getattr(experts, "_meow_moefuse", False):
++        return None
++    name = getattr(experts, "layer_name", None) or "?"
++    w = getattr(runner, "_meow_v3_w", None)
++    if not isinstance(w, tuple):
++        return None
++    ok = getattr(runner, "_meow_moefuse_ok", None)
++    if ok is None:
++        ok = _runner_ok(runner)
++        runner._meow_moefuse_ok = ok
++    if not ok:
++        return None
++    if shared_experts_input is not None and shared_experts_input is not hidden_states:
++        return _decline(name, "V3: separate shared-expert input", m)
++    if (hidden_states.dtype != torch.bfloat16 or hidden_states.shape[1] != KD
++            or not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16):
++        return _decline(name, f"V3: input {hidden_states.dtype} {tuple(hidden_states.shape)}", m)
++    from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
++
++    pad = get_moe_padding_mask(m)
++    if pad is not None and (pad.dtype != torch.bool or pad.dim() != 1
++                            or pad.shape[0] != m or not pad.is_contiguous()
++                            or pad.device != hidden_states.device):
++        return _decline(name, f"V3: padding mask {pad.dtype} {tuple(pad.shape)}", m)
++    router = runner.router
++    if getattr(router, "_routing_replay_out", None) is not None or getattr(
++            router, "capture_fn", None) is not None:
++        return _decline(name, "V3: routing capture", m)
++    out = torch.ops.vllm.meow_moe_layer(
++        hidden_states, w[0], w[1], w[2], w[3], experts.w13_weight_packed,
++        experts.w13_weight_scale, experts.w2_weight_packed, experts.w2_weight_scale, pad)
++    n = _v3_dispatched.get(name, 0)
++    _v3_dispatched[name] = n + 1
++    if n == 0:
++        if len(_v3_dispatched) == 1:
++            logger.info("meow E081 MoE fused V3: first call M=%d (%s, padding mask %s)", m,
++                        name, "none" if pad is None else "yes")
++        if len(_v3_dispatched) == _layers_on and not _v3_logged_all:
++            _v3_logged_all = True
++            pats: dict[str, int] = {}
++            for nm in _v3_dispatched:
++                pats[_pattern(nm)] = pats.get(_pattern(nm), 0) + 1
++            logger.info("meow E081 MoE fused V3 dispatch: %d of %d marked layers run the whole "
++                        "block in mf6_fused: %s", len(_v3_dispatched), _layers_on,
++                        ", ".join(f"{p} x{k}" for p, k in sorted(pats.items())))
++    return out
+diff --git a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+index d4cf977..a2d8158 100644
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -224,6 +224,40 @@ direct_register_custom_op(
+ )
+ 
+ 
++def _meow_moe_block(
++    hidden_states: torch.Tensor,
++    router_logits: torch.Tensor,
++    input_ids: torch.Tensor | None,
++    layer_name: _layer_name_type,
++) -> torch.Tensor:
++    """meow E081 (VLLM_MEOW_MOE_FUSED_V3): the rank's MoE block before the
++    TP all-reduce: mf6_fused when meow_moefuse.maybe_forward_layer takes the
++    call (M <= cap, padding mask, no routing capture), else the runner's
++    usual path (_meow_v3_rest)."""
++    layer = cast(MoERunner, get_layer_from_name(_resolve_layer_name(layer_name)))
++    out = _meow_moefuse.maybe_forward_layer(layer, hidden_states, None)
++    if out is None:
++        out = layer._meow_v3_rest(hidden_states, router_logits, input_ids)
++    return out
++
++
++def _meow_moe_block_fake(
++    hidden_states: torch.Tensor,
++    router_logits: torch.Tensor,
++    input_ids: torch.Tensor | None,
++    layer_name: _layer_name_type,
++) -> torch.Tensor:
++    return torch.empty_like(hidden_states)
++
++
++direct_register_custom_op(
++    op_name="meow_moe_block",
++    op_func=_meow_moe_block,
++    fake_impl=_meow_moe_block_fake,
++    tags=(torch.Tag.needs_exact_strides,),
++)
++
++
+ def _unpack(
+     result: torch.Tensor
+     | UnfinalizedMoEOutput
+@@ -361,6 +395,8 @@ class MoERunner(MoERunnerInterface):
+         every load or reload, refilling the fused tensor in place so captured
+         CUDA graphs see updated gates.
+         """
++        if _meow_moefuse.V3:  # meow E081: V3 eligibility, fixed before compile
++            _meow_moefuse.prepare_runner(self)
+         if not self._fse_fuse_gate:
+             return
+         assert self.gate is not None and self.shared_expert_gate is not None
+@@ -772,6 +808,21 @@ class MoERunner(MoERunnerInterface):
+         1. pytorch cannot handle union types in custom op signatures so
+            _moe_forward and _moe_forward_shared must be split.
+         """
++        # meow E081 (VLLM_MEOW_MOE_FUSED_V3): for a runner prepare_runner
++        # accepted (set after loading, so this is fixed while traced), the
++        # opaque op meow_moe_block returns shared + routed: one mf6_fused
++        # launch at M <= the cap, else the path below run eagerly inside the
++        # op (_meow_v3_rest). Only the TP all-reduce is left here.
++        if (
++            _meow_moefuse.V3
++            and shared_experts_input is None
++            and getattr(self, "_meow_v3", False)
++        ):
++            meow_out = torch.ops.vllm.meow_moe_block(
++                hidden_states, router_logits, input_ids, self._encode_layer_name()
++            )
++            return self._maybe_reduce_final_output(meow_out, None, False)
++
+         # Apply transform for routed experts (e.g., latent projection for
+         # latent MoE). When the caller pre-applies the routed input transform
+         # outside the runner (e.g. to overlap it on a separate stream), it
+@@ -864,6 +915,35 @@ class MoERunner(MoERunnerInterface):
+ 
+         return self._maybe_add_zero_expert_output(result)
+ 
++    def _meow_v3_rest(
++        self,
++        hidden_states: torch.Tensor,
++        router_logits: torch.Tensor,
++        input_ids: torch.Tensor | None,
++    ) -> torch.Tensor:
++        """meow E081: forward() up to the final all-reduce, eagerly, for a
++        runner prepare_runner accepted (no routed transforms, no hidden-dim
++        padding, routed scale 1, fused output not reduced, no zero expert):
++        the block when meow_moe_block does not launch mf6_fused."""
++        hidden_states, shared_experts_input = self.apply_routed_input_transform(
++            hidden_states
++        )
++        hidden_states, og_pre, og_post = self._maybe_pad_hidden_states(
++            shared_experts_input, hidden_states
++        )
++        assert og_pre is None and og_post is None
++        result = self._forward_impl(
++            hidden_states, router_logits, shared_experts_input, input_ids
++        )
++        shared_output, fused_output = _unpack(result)
++        fused_output = cast(torch.Tensor, fused_output)
++        assert not self._fused_output_is_reduced
++        shared_output, fused_output = self._maybe_apply_routed_scale_to_output(
++            shared_output, fused_output
++        )
++        fused_output = self.apply_routed_output_transform(fused_output)
++        return fused_output if shared_output is None else shared_output + fused_output
++
+     @property
+     def do_naive_dispatch_combine(self) -> bool:
+         return (

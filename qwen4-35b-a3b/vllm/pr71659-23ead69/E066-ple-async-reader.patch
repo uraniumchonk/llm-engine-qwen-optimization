@@ -1,0 +1,897 @@
+From 322c957875139a5668ecb56e432fb2542d21d50c Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E066: native PLE row reader and async staging behind
+ VLLM_MEOW_PLE_ASYNC=1
+
+With --engram-config.disk_offload true the PR reads each step's n-gram (PLE) table rows on the host
+and syncs the stream every step. E066 reads the rows with a small C reader (built with cc at first
+use, VLLM_MEOW_PLE_THREADS threads, RWF_NOWAIT first) inside a CUDA host function on the stream,
+so the CPU no longer waits; VLLM_MEOW_PLE_STATS=<n> logs read statistics every n steps.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E066.
+---
+ .../qwen4_exp/nvidia/ngram_embedding.py       |   4 +
+ vllm/models/qwen4_exp/nvidia/ple_meow.py      | 455 ++++++++++++++++++
+ .../models/qwen4_exp/nvidia/ple_meow_reader.c | 388 +++++++++++++++
+ 3 files changed, 847 insertions(+)
+ create mode 100644 vllm/models/qwen4_exp/nvidia/ple_meow.py
+ create mode 100644 vllm/models/qwen4_exp/nvidia/ple_meow_reader.c
+
+diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+index 3f8ede8..496b8d3 100644
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -36,6 +36,7 @@ from ..common.ngram_embedding import (
+     Qwen4ExpPLEUnquantizedEmbeddingMethod,
+ )
+ from ..common.ops.ple import ple_ngram_ids
++from . import ple_meow as _ple_meow  # E065 ple: VLLM_MEOW_PLE_* (unset = upstream)
+ from .host_staged_embedding import (
+     Qwen4ExpPLEHostMemoryEmbedding,
+     Qwen4ExpPLEHostStagedEmbedding,
+@@ -779,6 +780,9 @@ def stage_host_rows(
+     The ids hash this step's tokens, which the previous step samples on the
+     GPU, so the host read has to wait for them.
+     """
++    if _ple_meow.ACTIVE:
++        _ple_meow.stage_host_rows(modules, input_ids, query_start_loc, ngram_context)
++        return
+     num_tokens = input_ids.shape[0]
+     for module, embedding in modules:
+         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
+diff --git a/vllm/models/qwen4_exp/nvidia/ple_meow.py b/vllm/models/qwen4_exp/nvidia/ple_meow.py
+new file mode 100644
+index 0000000..b463013
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/ple_meow.py
+@@ -0,0 +1,455 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""E065 ple (meow): switched staging for the disk-offloaded PLE table.
++
++Every switch is read once at import. With all of them unset, stage_host_rows in
++ngram_embedding.py runs exactly the upstream code and this module is not used.
++
++VLLM_MEOW_PLE_ASYNC=1      No CPU wait. After the ids D2H copy, a CUDA host
++                           function (cuLaunchHostFunc) reads the rows on a
++                           driver thread; the rows H2D copy runs after it on
++                           the same stream. The CPU goes on to launch the
++                           forward. Implies the native reader. Needs pinned
++                           host buffers and ids on a CUDA device, else the
++                           step falls back to the native reader with the sync.
++VLLM_MEOW_PLE_NATIVE=1     Keep the upstream stream sync; read the rows with the
++                           native C reader instead of the Python preadv loop.
++VLLM_MEOW_PLE_THREADS=N    Reader worker threads per process (default 4; 0 = the
++                           calling thread only).
++VLLM_MEOW_PLE_PAR_MIN=R    Rows in a step from which the read is split over the
++                           workers (default 128; 1 step token = 16 rows here).
++VLLM_MEOW_PLE_FADVISE=0|1|2  Read policy. 0: blocking pread per row. 1: queue
++                           POSIX_FADV_WILLNEED for every row, then pread (the
++                           upstream order). 2 (default): probe every row with
++                           preadv2(RWF_NOWAIT), which returns at once from the
++                           page cache; WILLNEED and blocking reads only for
++                           the misses (also counts page-cache misses).
++VLLM_MEOW_PLE_MMAP=1       Copy rows from a read-only MADV_RANDOM mapping of the
++                           shard files instead of pread (no syscall per row; an
++                           I/O error becomes SIGBUS). Default 0.
++VLLM_MEOW_PLE_STATS=N      Log a stats line every N staged steps (any mode,
++                           upstream included): GPU stall from the ids copy to
++                           the end of the rows copy, host read time, sync wait.
++VLLM_MEOW_PLE_LOG_IDS=DIR  Append every step's n-gram ids to
++                           DIR/ple_ids_tp<rank>_pid<pid>_m<module>.bin (any
++                           mode). Record: int64 [0x49454C50, seq, tokens, heads]
++                           then tokens*heads int64 ids.
++
++Rows handed to the model are the same bytes as upstream's: row i of the staged
++plane is the checkpoint row of ids[i]. An out-of-range id or a short read zeroes
++that row and raises the upstream exception type (IndexError, ValueError): at the
++same step with the sync, at the next step in async mode.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import hashlib
++import os
++import shutil
++import subprocess
++import time
++from collections import deque
++from pathlib import Path
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++from vllm.utils.gpu_sync_debug import gpu_sync_allowed
++
++logger = init_logger(__name__)
++
++
++def _env_int(name: str, default: int) -> int:
++    value = os.environ.get(name, "")
++    return int(value) if value.strip() else default
++
++
++ASYNC = os.environ.get("VLLM_MEOW_PLE_ASYNC", "0") == "1"
++NATIVE = ASYNC or os.environ.get("VLLM_MEOW_PLE_NATIVE", "0") == "1"
++THREADS = _env_int("VLLM_MEOW_PLE_THREADS", 4)
++PAR_MIN = _env_int("VLLM_MEOW_PLE_PAR_MIN", 128)
++CHUNK = _env_int("VLLM_MEOW_PLE_CHUNK", 32)
++FADVISE = _env_int("VLLM_MEOW_PLE_FADVISE", 2)
++MMAP = _env_int("VLLM_MEOW_PLE_MMAP", 0)
++STATS_EVERY = _env_int("VLLM_MEOW_PLE_STATS", 0)
++LOG_IDS = os.environ.get("VLLM_MEOW_PLE_LOG_IDS", "")
++MODE = "async" if ASYNC else "native" if NATIVE else "upstream"
++# Any VLLM_MEOW_PLE_* switch routes staging here; none = upstream code path.
++ACTIVE = NATIVE or STATS_EVERY > 0 or bool(LOG_IDS)
++
++_LOG_MAGIC = 0x49454C50
++_ERR_RANGE, _ERR_SHORT, _ERR_SHARD = 1, 2, 3
++_HIST = 24
++_NSTAT = 5 + _HIST
++_UNSET = object()
++
++
++def _merge_stats(total: np.ndarray, part: np.ndarray) -> None:
++    total[:3] += part[:3]
++    total[3] = max(total[3], part[3])
++    total[4:] += part[4:]
++
++_lib = None
++_launch_host_func = None
++_hostfn_ptr = 0
++_announced = False
++
++
++def _compiler() -> str:
++    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
++    if cc:
++        return cc
++    for path in ("/usr/bin/cc", "/usr/bin/gcc"):
++        if os.path.exists(path):
++            return path
++    raise RuntimeError("VLLM_MEOW_PLE_*: no C compiler found (set CC)")
++
++
++def build_reader_library() -> Path:
++    """Compile the reader once per source version; return the .so path."""
++    src = Path(__file__).with_name("ple_meow_reader.c")
++    flags = ["-O2", "-std=gnu11", "-shared", "-fPIC", "-pthread"]
++    tag = hashlib.sha1(src.read_bytes() + " ".join(flags).encode()).hexdigest()[:16]
++    root = os.environ.get("VLLM_MEOW_PLE_BUILD_DIR") or os.path.join(
++        os.path.expanduser(os.environ.get("VLLM_CACHE_ROOT", "~/.cache/vllm")),
++        "meow_ple",
++    )
++    out = Path(root) / f"ple_meow_reader-{tag}.so"
++    if out.exists():
++        return out
++    out.parent.mkdir(parents=True, exist_ok=True)
++    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
++    proc = subprocess.run(
++        [_compiler(), *flags, "-o", str(tmp), str(src)],
++        capture_output=True,
++        text=True,
++    )
++    if proc.returncode != 0:
++        raise RuntimeError(f"VLLM_MEOW_PLE_*: building {src} failed:\n{proc.stderr}")
++    os.replace(tmp, out)  # TP ranks may build at once; the rename is atomic.
++    return out
++
++
++def load_reader_library() -> ctypes.CDLL:
++    global _lib, _hostfn_ptr
++    if _lib is not None:
++        return _lib
++    lib = ctypes.CDLL(str(build_reader_library()))
++    i32, i64, vp = ctypes.c_int32, ctypes.c_int64, ctypes.c_void_p
++    lib.ple_pool_init.argtypes = [ctypes.c_int, i64, i64]
++    lib.ple_pool_init.restype = ctypes.c_int
++    lib.ple_ctx_new.argtypes = [i32, i64, i64, i64, i64, vp, vp, vp, vp, i32, i32]
++    lib.ple_ctx_new.argtypes += [i32, i32]
++    lib.ple_ctx_new.restype = ctypes.c_int
++    lib.ple_read.argtypes = [ctypes.c_int, i64]
++    lib.ple_read.restype = ctypes.c_int
++    lib.ple_error.argtypes = [ctypes.c_int, ctypes.POINTER(i64)]
++    lib.ple_error.restype = ctypes.c_int
++    lib.ple_take_stats.argtypes = [ctypes.c_int, ctypes.POINTER(i64)]
++    lib.ple_take_stats.restype = ctypes.c_int
++    _hostfn_ptr = ctypes.cast(lib.ple_hostfn, vp).value
++    _lib = lib
++    return lib
++
++
++def _host_func_launcher():
++    global _launch_host_func
++    if _launch_host_func is None:
++        fn = ctypes.CDLL("libcuda.so.1").cuLaunchHostFunc
++        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
++        fn.restype = ctypes.c_int
++        _launch_host_func = fn
++    return _launch_host_func
++
++
++def _tp_rank() -> int:
++    try:
++        from vllm.distributed import get_tensor_model_parallel_rank
++
++        return get_tensor_model_parallel_rank()
++    except Exception:
++        return 0
++
++
++def _open_ids_log(module_index: int) -> int:
++    os.makedirs(LOG_IDS, exist_ok=True)
++    path = os.path.join(
++        LOG_IDS, f"ple_ids_tp{_tp_rank()}_pid{os.getpid()}_m{module_index}.bin"
++    )
++    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
++
++
++def _raise_reader_error(code: int, detail: int, vocab: int, path: str) -> None:
++    if code == _ERR_RANGE:
++        raise IndexError(f"PLE id out of range for {vocab} rows (id {detail})")
++    if code == _ERR_SHARD:
++        raise IndexError(f"PLE id {detail} maps past the last shard file")
++    raise ValueError(f"PLE shard file {path} is truncated at offset {detail}")
++
++
++class NativeReader:
++    """Native reader contexts for one disk-offloaded PLE embedding."""
++
++    def __init__(self, embedding, module_index: int = 0) -> None:
++        lib = load_reader_library()
++        lib.ple_pool_init(THREADS, PAR_MIN, CHUNK)
++        self.lib = lib
++        self.embedding = embedding
++        self.vocab = int(embedding.org_vocab_size)
++        host_ids = embedding._host_ids
++        if host_ids.dtype != torch.int64 or not host_ids.is_contiguous():
++            raise RuntimeError("PLE host ids must be a contiguous int64 buffer")
++        heads = host_ids.shape[1]
++        self.pinned = bool(embedding._pin_memory)
++        self.log_fd = _open_ids_log(module_index) if LOG_IDS else -1
++        self.contexts: list[int] = []
++        self._keep: list[np.ndarray] = []
++        for plane_index, (name, (_, host)) in enumerate(embedding._planes.items()):
++            if not host.is_contiguous():
++                raise RuntimeError(f"PLE host plane {name} must be contiguous")
++            fds, bases = embedding._sources[name]
++            fds32 = np.ascontiguousarray(fds.numpy(), dtype=np.int32)
++            bases64 = np.ascontiguousarray(bases.numpy(), dtype=np.int64)
++            self._keep += [fds32, bases64]
++            ci = lib.ple_ctx_new(
++                fds32.shape[0],
++                int(embedding._shard_size),
++                self.vocab,
++                host.shape[-1] * host.element_size(),
++                heads,
++                fds32.ctypes.data,
++                bases64.ctypes.data,
++                host_ids.data_ptr(),
++                host.data_ptr(),
++                FADVISE,
++                MMAP,
++                1,  # POSIX_FADV_RANDOM on each shard file: no readahead windows
++                self.log_fd if plane_index == 0 else -1,
++            )
++            if ci < 0:
++                raise OSError(-ci, f"PLE native reader setup failed for {name}")
++            self.contexts.append(ci)
++
++    def _path(self) -> str:
++        fds = next(iter(self.embedding._sources.values()))[0]
++        try:
++            return os.readlink(f"/proc/self/fd/{int(fds[0])}")
++        except OSError:
++            return "?"
++
++    def check(self) -> None:
++        """Raise the first error a reader context recorded."""
++        detail = ctypes.c_int64(0)
++        for ci in self.contexts:
++            code = self.lib.ple_error(ci, ctypes.byref(detail))
++            if code:
++                _raise_reader_error(code, detail.value, self.vocab, self._path())
++
++    def read(self, num_rows: int) -> None:
++        for ci in self.contexts:
++            self.lib.ple_read(ci, num_rows)
++        self.check()
++
++    def enqueue(self, stream_handle: int, num_rows: int) -> None:
++        launch = _host_func_launcher()
++        for ci in self.contexts:
++            rc = launch(stream_handle, _hostfn_ptr, (ci << 48) | num_rows)
++            if rc != 0:
++                raise RuntimeError(f"cuLaunchHostFunc failed with CUresult {rc}")
++
++    def take_stats(self) -> np.ndarray:
++        """[calls, rows, ns_sum, ns_max, miss_rows, hist...], counters restart."""
++        total = np.zeros(_NSTAT, dtype=np.int64)
++        buf = (ctypes.c_int64 * _NSTAT)()
++        for ci in self.contexts:
++            self.lib.ple_take_stats(ci, buf)
++            _merge_stats(total, np.frombuffer(buf, dtype=np.int64))
++        return total
++
++
++def _reader_for(embedding, module_index: int):
++    reader = getattr(embedding, "_meow_ple_reader", _UNSET)
++    if reader is not _UNSET:
++        return reader
++    reader = None
++    # Only the disk-offload class has file sources; a dummy load has none.
++    if NATIVE and getattr(embedding, "_sources", None) and embedding._fds:
++        reader = NativeReader(embedding, module_index)
++    embedding._meow_ple_reader = reader
++    return reader
++
++
++class _Stats:
++    """Per-process staging stats, logged every STATS_EVERY steps."""
++
++    def __init__(self, every: int) -> None:
++        self.every = every
++        self.free: list[torch.cuda.Event] = []
++        self.pending: deque = deque()
++        self._reset()
++
++    def _reset(self) -> None:
++        self.steps = 0
++        self.rows = 0
++        self.max_rows = 0
++        self.gpu_us: list[float] = []
++        self.sync_s = 0.0
++        self.host_s = 0.0
++        self.host_max_s = 0.0
++
++    def event(self) -> torch.cuda.Event:
++        event = self.free.pop() if self.free else torch.cuda.Event(enable_timing=True)
++        event.record()
++        return event
++
++    def _drain(self) -> None:
++        while self.pending and self.pending[0][1].query():
++            start, end = self.pending.popleft()
++            self.gpu_us.append(start.elapsed_time(end) * 1000.0)
++            self.free += [start, end]
++
++    def end_step(self, start, end, rows: int, readers) -> None:
++        if start is not None:
++            self.pending.append((start, end))
++        self._drain()
++        self.steps += 1
++        self.rows += rows
++        self.max_rows = max(self.max_rows, rows)
++        if self.steps < self.every:
++            return
++        native = np.zeros(_NSTAT, dtype=np.int64)
++        for reader in readers:
++            if reader is not None:
++                _merge_stats(native, reader.take_stats())
++        gpu = np.asarray(self.gpu_us) if self.gpu_us else np.zeros(1)
++        miss = float("nan")
++        if native[0]:
++            # Native reads: the C reader's own clock, one call per plane.
++            read_mean = native[2] / native[0] / 1000.0
++            read_max = native[3] / 1000.0
++            cum = np.cumsum(native[5:])
++            read_p99 = 2.0 ** int(np.searchsorted(cum, 0.99 * cum[-1]))
++            if FADVISE == 2 and native[1]:
++                miss = native[4] / native[1]
++        else:
++            read_mean = self.host_s / self.steps * 1e6
++            read_max = self.host_max_s * 1e6
++            read_p99 = float("nan")
++        logger.info(
++            "PLE[meow] stats mode=%s steps=%d rows_per_step=%.1f max_rows=%d "
++            "gpu_stage_us_p50=%.1f gpu_stage_us_p90=%.1f gpu_stage_us_p99=%.1f "
++            "gpu_stage_us_max=%.1f gpu_stage_us_mean=%.1f host_read_us_mean=%.1f "
++            "host_read_us_p99_le=%.0f host_read_us_max=%.1f page_miss=%.4f "
++            "sync_wait_us_mean=%.1f",
++            MODE,
++            self.steps,
++            self.rows / self.steps,
++            self.max_rows,
++            np.percentile(gpu, 50),
++            np.percentile(gpu, 90),
++            np.percentile(gpu, 99),
++            gpu.max(),
++            gpu.mean(),
++            read_mean,
++            read_p99,
++            read_max,
++            miss,
++            self.sync_s / self.steps * 1e6,
++        )
++        self._reset()
++
++
++_stats = _Stats(STATS_EVERY) if STATS_EVERY > 0 else None
++_py_log_fds: dict[int, int] = {}
++
++
++def _py_log_ids(module_index: int, host_ids: torch.Tensor) -> None:
++    """Upstream-mode ids log: the same record format as the C reader."""
++    fd = _py_log_fds.get(module_index)
++    if fd is None:
++        fd = _py_log_fds[module_index] = _open_ids_log(module_index)
++    seq = _py_log_fds.get(-1 - module_index, 0)
++    _py_log_fds[-1 - module_index] = seq + 1
++    tokens, heads = host_ids.shape
++    head = np.array([_LOG_MAGIC, seq, tokens, heads], dtype=np.int64)
++    os.write(fd, head.tobytes() + host_ids.numpy().astype(np.int64).tobytes())
++
++
++def _announce(readers, use_async: bool) -> None:
++    global _announced
++    if _announced:
++        return
++    _announced = True
++    native = [r for r in readers if r is not None]
++    logger.info(
++        "PLE[meow] E065 staging mode=%s (async_active=%s) native_modules=%d/%d "
++        "threads=%d par_min=%d fadvise=%d mmap=%d stats_every=%d log_ids=%s lib=%s",
++        MODE,
++        use_async,
++        len(native),
++        len(readers),
++        THREADS if native else 0,
++        PAR_MIN,
++        FADVISE,
++        MMAP,
++        STATS_EVERY,
++        LOG_IDS or "-",
++        str(build_reader_library()) if native else "-",
++    )
++
++
++def stage_host_rows(modules, input_ids, query_start_loc, ngram_context) -> None:
++    """Switched replacement of ngram_embedding.stage_host_rows."""
++    num_tokens = input_ids.shape[0]
++    on_gpu = input_ids.device.type != "cpu"
++    readers = []
++    rows = 0
++    for index, (module, embedding) in enumerate(modules):
++        ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
++        embedding.copy_ids_to_host(ids)
++        readers.append(_reader_for(embedding, index))
++        rows += ids.numel()
++    stats = _stats
++    start = stats.event() if stats is not None and on_gpu else None
++    use_async = (
++        ASYNC
++        and on_gpu
++        and all(r is not None and r.pinned for r in readers)
++        and not torch.cuda.is_current_stream_capturing()
++    )
++    _announce(readers, use_async)
++
++    if use_async:
++        stream = torch.cuda.current_stream(input_ids.device).cuda_stream
++        for (_, embedding), reader in zip(modules, readers):
++            reader.check()  # errors from earlier steps' host functions
++            reader.enqueue(stream, num_tokens * embedding._host_ids.shape[1])
++            for staging, host in embedding._planes.values():
++                embedding._copy(staging[:num_tokens], host[:num_tokens])
++    else:
++        if on_gpu:
++            t0 = time.perf_counter()
++            with gpu_sync_allowed():
++                torch.accelerator.current_stream().synchronize()
++            if stats is not None:
++                stats.sync_s += time.perf_counter() - t0
++        t0 = time.perf_counter()
++        for index, ((_, embedding), reader) in enumerate(zip(modules, readers)):
++            if reader is None:
++                embedding.stage_rows(num_tokens)
++                if LOG_IDS:
++                    _py_log_ids(index, embedding._host_ids[:num_tokens])
++                continue
++            reader.read(num_tokens * embedding._host_ids.shape[1])
++            for staging, host in embedding._planes.values():
++                embedding._copy(staging[:num_tokens], host[:num_tokens])
++        if stats is not None:
++            elapsed = time.perf_counter() - t0
++            stats.host_s += elapsed
++            stats.host_max_s = max(stats.host_max_s, elapsed)
++
++    if stats is not None:
++        end = stats.event() if on_gpu else None
++        stats.end_step(start, end, rows, readers)
+diff --git a/vllm/models/qwen4_exp/nvidia/ple_meow_reader.c b/vllm/models/qwen4_exp/nvidia/ple_meow_reader.c
+new file mode 100644
+index 0000000..a42722a
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/ple_meow_reader.c
+@@ -0,0 +1,388 @@
++// SPDX-License-Identifier: Apache-2.0
++// E065 ple (meow): native row reader for the disk-offloaded Qwen4Exp PLE table.
++//
++// Built on first use by ple_meow.py with the system C compiler and loaded with
++// ctypes; it never touches Python, so it runs without the GIL. One context per
++// (PLE module, plane) holds the shard files, the pinned host ids buffer and the
++// pinned host rows buffer of that plane. ple_hostfn is a CUDA host function
++// (cuLaunchHostFunc): the stream runs it after the ids D2H copy and starts the
++// rows H2D copy only after it returns, so the CPU thread that enqueues the step
++// never waits.
++//
++// Row i of the output is the row of ids[i] (token-major, head-minor), the same
++// bytes and order as the upstream _gather_host_rows. Duplicated ids are read
++// again instead of deduplicated; the files are read-only, so the bytes match.
++
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <time.h>
++#include <unistd.h>
++
++#define PLE_MAX_CTX 256
++#define PLE_MAX_THREADS 64
++#define PLE_HIST 24
++#define PLE_LOG_MAGIC 0x49454C50LL /* "PLEI" */
++
++enum { PLE_OK = 0, PLE_ERR_RANGE = 1, PLE_ERR_SHORT = 2, PLE_ERR_SHARD = 3 };
++
++typedef struct {
++  int32_t nshards;
++  int64_t shard_size, vocab, row_bytes, heads;
++  int32_t *fds;            /* per shard */
++  int64_t *bases;          /* per shard: file offset of the shard's row 0 */
++  const uint8_t **rowbase; /* per shard: mapped address of row 0 (mmap mode) */
++  const int64_t *ids;      /* pinned host ids, token-major, head-minor */
++  uint8_t *out;            /* pinned host rows, same order */
++  int32_t fadvise, use_mmap, log_fd;
++  _Atomic int64_t log_seq;
++  _Atomic int64_t calls, rows, ns_sum, ns_max, miss_rows;
++  _Atomic int64_t hist[PLE_HIST];
++  _Atomic int32_t error;
++  _Atomic int64_t error_detail;
++} ple_ctx;
++
++static ple_ctx *g_ctx[PLE_MAX_CTX];
++static int g_nctx = 0;
++static pthread_mutex_t g_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
++
++/* Worker pool shared by every context of the process; one job at a time. */
++static struct {
++  pthread_mutex_t dispatch;
++  pthread_mutex_t m;
++  pthread_cond_t start, done;
++  int nthreads;
++  int64_t par_min, chunk;
++  uint64_t gen;
++  int pending;
++  ple_ctx *ctx;
++  int64_t n;
++  _Atomic int64_t next;
++} P = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
++       PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 256, 32, 0, 0,
++       NULL, 0, 0};
++
++static int64_t now_ns(void) {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static void set_error(ple_ctx *c, int32_t code, int64_t detail) {
++  int32_t expected = PLE_OK;
++  if (atomic_compare_exchange_strong(&c->error, &expected, code))
++    atomic_store(&c->error_detail, detail);
++}
++
++/* Row i's file and offset; 0 on success, else an error code (row zeroed). */
++static int row_source(ple_ctx *c, int64_t i, int *fd, int64_t *off,
++                      const uint8_t **mapped) {
++  int64_t id = c->ids[i];
++  if (id < 0 || id >= c->vocab) {
++    set_error(c, PLE_ERR_RANGE, id);
++    return PLE_ERR_RANGE;
++  }
++  int64_t s = id / c->shard_size;
++  if (s >= c->nshards) {
++    set_error(c, PLE_ERR_SHARD, id);
++    return PLE_ERR_SHARD;
++  }
++  int64_t local = id - s * c->shard_size;
++  *fd = c->fds[s];
++  *off = c->bases[s] + local * c->row_bytes;
++  if (mapped) *mapped = c->use_mmap ? c->rowbase[s] + local * c->row_bytes : NULL;
++  return PLE_OK;
++}
++
++/* Blocking read of row bytes [got, rb) at off. */
++static void read_rest(ple_ctx *c, int fd, uint8_t *dst, int64_t off, int64_t got) {
++  const int64_t rb = c->row_bytes;
++  while (got < rb) {
++    ssize_t r = pread(fd, dst + got, rb - got, off + got);
++    if (r > 0)
++      got += r;
++    else if (r < 0 && errno == EINTR)
++      continue;
++    else
++      break;
++  }
++  if (got < rb) {
++    memset(dst + got, 0, rb - got);
++    set_error(c, PLE_ERR_SHORT, off);
++  }
++}
++
++/*
++ * fadvise policy: 0 = blocking pread per row; 1 = POSIX_FADV_WILLNEED for every
++ * row first, then pread (upstream's order); 2 = probe every row with
++ * preadv2(RWF_NOWAIT), which returns at once when the page is cached, then
++ * WILLNEED for the misses only and blocking reads of their remaining bytes.
++ */
++static void ple_rows(ple_ctx *c, int64_t a, int64_t b) {
++  const int64_t rb = c->row_bytes;
++  int fd;
++  int64_t off;
++  const uint8_t *mapped;
++  if (c->use_mmap) {
++    for (int64_t i = a; i < b; i++) {
++      uint8_t *dst = c->out + i * rb;
++      if (row_source(c, i, &fd, &off, &mapped) != PLE_OK)
++        memset(dst, 0, rb);
++      else
++        memcpy(dst, mapped, rb);
++    }
++    return;
++  }
++  if (c->fadvise == 2) {
++    int64_t stack_miss[64];
++    int64_t *miss = b - a <= 64 ? stack_miss : malloc(sizeof(int64_t) * (b - a));
++    int32_t stack_got[64];
++    int32_t *gots = b - a <= 64 ? stack_got : malloc(sizeof(int32_t) * (b - a));
++    if (!miss || !gots) {
++      if (miss && miss != stack_miss) free(miss);
++      if (gots && gots != stack_got) free(gots);
++      /* Out of memory for the miss list: plain blocking reads. */
++      for (int64_t i = a; i < b; i++) {
++        uint8_t *dst = c->out + i * rb;
++        if (row_source(c, i, &fd, &off, NULL) != PLE_OK)
++          memset(dst, 0, rb);
++        else
++          read_rest(c, fd, dst, off, 0);
++      }
++      return;
++    }
++    int64_t nmiss = 0;
++    for (int64_t i = a; i < b; i++) {
++      uint8_t *dst = c->out + i * rb;
++      if (row_source(c, i, &fd, &off, NULL) != PLE_OK) {
++        memset(dst, 0, rb);
++        continue;
++      }
++      struct iovec v = {dst, (size_t)rb};
++      ssize_t r = preadv2(fd, &v, 1, off, RWF_NOWAIT);
++      if (r == rb) continue;
++      gots[nmiss] = (int32_t)(r > 0 ? r : 0);
++      miss[nmiss++] = i;
++    }
++    for (int64_t k = 0; k < nmiss; k++) {
++      row_source(c, miss[k], &fd, &off, NULL);
++      posix_fadvise(fd, off + gots[k], rb - gots[k], POSIX_FADV_WILLNEED);
++    }
++    for (int64_t k = 0; k < nmiss; k++) {
++      row_source(c, miss[k], &fd, &off, NULL);
++      read_rest(c, fd, c->out + miss[k] * rb, off, gots[k]);
++    }
++    atomic_fetch_add(&c->miss_rows, nmiss);
++    if (miss != stack_miss) free(miss);
++    if (gots != stack_got) free(gots);
++    return;
++  }
++  if (c->fadvise == 1) {
++    /* Queue every read first so a cold step reads at full queue depth. */
++    for (int64_t i = a; i < b; i++) {
++      int64_t id = c->ids[i];
++      if (id < 0 || id >= c->vocab) continue;
++      int64_t s = id / c->shard_size;
++      if (s >= c->nshards) continue;
++      posix_fadvise(c->fds[s], c->bases[s] + (id - s * c->shard_size) * rb, rb,
++                    POSIX_FADV_WILLNEED);
++    }
++  }
++  for (int64_t i = a; i < b; i++) {
++    uint8_t *dst = c->out + i * rb;
++    if (row_source(c, i, &fd, &off, NULL) != PLE_OK)
++      memset(dst, 0, rb);
++    else
++      read_rest(c, fd, dst, off, 0);
++  }
++}
++
++static void ple_chunks(ple_ctx *c, int64_t n) {
++  for (;;) {
++    int64_t a = atomic_fetch_add(&P.next, P.chunk);
++    if (a >= n) break;
++    ple_rows(c, a, a + P.chunk < n ? a + P.chunk : n);
++  }
++}
++
++static void *ple_worker(void *arg) {
++  (void)arg;
++  uint64_t seen = 0;
++  for (;;) {
++    pthread_mutex_lock(&P.m);
++    while (P.gen == seen) pthread_cond_wait(&P.start, &P.m);
++    seen = P.gen;
++    ple_ctx *c = P.ctx;
++    int64_t n = P.n;
++    pthread_mutex_unlock(&P.m);
++    ple_chunks(c, n);
++    pthread_mutex_lock(&P.m);
++    if (--P.pending == 0) pthread_cond_signal(&P.done);
++    pthread_mutex_unlock(&P.m);
++  }
++  return NULL;
++}
++
++/* Start the worker threads once per process; later calls only report. */
++int ple_pool_init(int nthreads, int64_t par_min, int64_t chunk) {
++  pthread_mutex_lock(&P.dispatch);
++  if (P.nthreads == 0 && nthreads > 0) {
++    if (nthreads > PLE_MAX_THREADS) nthreads = PLE_MAX_THREADS;
++    P.par_min = par_min > 0 ? par_min : 1;
++    P.chunk = chunk > 0 ? chunk : 32;
++    for (int i = 0; i < nthreads; i++) {
++      pthread_t t;
++      if (pthread_create(&t, NULL, ple_worker, NULL) != 0) break;
++      pthread_detach(t);
++      P.nthreads++;
++    }
++  }
++  int started = P.nthreads;
++  pthread_mutex_unlock(&P.dispatch);
++  return started;
++}
++
++static void ple_run(ple_ctx *c, int64_t n) {
++  int64_t t0 = now_ns();
++  if (n >= P.par_min && P.nthreads > 0 &&
++      pthread_mutex_trylock(&P.dispatch) == 0) {
++    pthread_mutex_lock(&P.m);
++    P.ctx = c;
++    P.n = n;
++    atomic_store(&P.next, 0);
++    P.pending = P.nthreads;
++    P.gen++;
++    pthread_cond_broadcast(&P.start);
++    pthread_mutex_unlock(&P.m);
++    ple_chunks(c, n);
++    pthread_mutex_lock(&P.m);
++    while (P.pending) pthread_cond_wait(&P.done, &P.m);
++    pthread_mutex_unlock(&P.m);
++    pthread_mutex_unlock(&P.dispatch);
++  } else {
++    ple_rows(c, 0, n);
++  }
++  int64_t dt = now_ns() - t0;
++  if (c->log_fd >= 0 && c->heads > 0) {
++    int64_t head[4] = {PLE_LOG_MAGIC, atomic_fetch_add(&c->log_seq, 1),
++                       n / c->heads, c->heads};
++    if (write(c->log_fd, head, sizeof(head)) == (ssize_t)sizeof(head) && n > 0)
++      if (write(c->log_fd, c->ids, n * sizeof(int64_t)) < 0) {
++        /* Debug log only: a failed write is ignored. */
++      }
++  }
++  atomic_fetch_add(&c->calls, 1);
++  atomic_fetch_add(&c->rows, n);
++  atomic_fetch_add(&c->ns_sum, dt);
++  int64_t prev = atomic_load(&c->ns_max);
++  while (dt > prev && !atomic_compare_exchange_weak(&c->ns_max, &prev, dt)) {
++  }
++  int64_t us = dt / 1000, b = 0;
++  while (us > 0 && b < PLE_HIST - 1) {
++    us >>= 1;
++    b++;
++  }
++  atomic_fetch_add(&c->hist[b], 1);
++}
++
++/* userData = (context index << 48) | number of rows. */
++void ple_hostfn(void *user_data) {
++  uint64_t v = (uint64_t)(uintptr_t)user_data;
++  int ci = (int)(v >> 48);
++  int64_t n = (int64_t)(v & ((1ULL << 48) - 1));
++  if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return;
++  ple_run(g_ctx[ci], n);
++}
++
++int ple_read(int ci, int64_t n) {
++  if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return -1;
++  ple_run(g_ctx[ci], n);
++  return atomic_load(&g_ctx[ci]->error);
++}
++
++int ple_error(int ci, int64_t *detail) {
++  if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return -1;
++  if (detail) *detail = atomic_load(&g_ctx[ci]->error_detail);
++  return atomic_load(&g_ctx[ci]->error);
++}
++
++/* out: calls, rows, ns_sum, ns_max, miss_rows, hist[PLE_HIST]; the counters
++ * restart. miss_rows counts only with fadvise policy 2 (page-cache misses). */
++int ple_take_stats(int ci, int64_t *out) {
++  if (ci < 0 || ci >= g_nctx || g_ctx[ci] == NULL) return -1;
++  ple_ctx *c = g_ctx[ci];
++  out[0] = atomic_exchange(&c->calls, 0);
++  out[1] = atomic_exchange(&c->rows, 0);
++  out[2] = atomic_exchange(&c->ns_sum, 0);
++  out[3] = atomic_exchange(&c->ns_max, 0);
++  out[4] = atomic_exchange(&c->miss_rows, 0);
++  for (int i = 0; i < PLE_HIST; i++) out[5 + i] = atomic_exchange(&c->hist[i], 0);
++  return PLE_HIST;
++}
++
++/* Returns the context index, or a negative errno-style code. */
++int ple_ctx_new(int32_t nshards, int64_t shard_size, int64_t vocab,
++                int64_t row_bytes, int64_t heads, const int32_t *fds,
++                const int64_t *bases, const int64_t *ids, uint8_t *out,
++                int32_t fadvise, int32_t use_mmap, int32_t fadv_random,
++                int32_t log_fd) {
++  if (nshards <= 0 || shard_size <= 0 || row_bytes <= 0) return -EINVAL;
++  ple_ctx *c = calloc(1, sizeof(ple_ctx));
++  if (!c) return -ENOMEM;
++  c->nshards = nshards;
++  c->shard_size = shard_size;
++  c->vocab = vocab;
++  c->row_bytes = row_bytes;
++  c->heads = heads;
++  c->fds = malloc(sizeof(int32_t) * nshards);
++  c->bases = malloc(sizeof(int64_t) * nshards);
++  c->rowbase = calloc(nshards, sizeof(uint8_t *));
++  if (!c->fds || !c->bases || !c->rowbase) return -ENOMEM;
++  memcpy(c->fds, fds, sizeof(int32_t) * nshards);
++  memcpy(c->bases, bases, sizeof(int64_t) * nshards);
++  c->ids = ids;
++  c->out = out;
++  c->fadvise = fadvise;
++  c->use_mmap = use_mmap;
++  c->log_fd = log_fd;
++  for (int32_t s = 0; s < nshards; s++) {
++    int fd = c->fds[s];
++    int32_t seen = 0;
++    for (int32_t t = 0; t < s; t++) {
++      if (c->fds[t] == fd) {
++        seen = 1;
++        if (use_mmap) c->rowbase[s] = c->rowbase[t] - c->bases[t] + c->bases[s];
++        break;
++      }
++    }
++    if (seen) continue;
++    if (fadv_random && !use_mmap) posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
++    if (use_mmap) {
++      struct stat st;
++      if (fstat(fd, &st) != 0) return -errno;
++      void *m = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
++      if (m == MAP_FAILED) return -errno;
++      /* Random rows: a fault must read one page, not a readahead window. */
++      madvise(m, st.st_size, MADV_RANDOM);
++      c->rowbase[s] = (const uint8_t *)m + c->bases[s];
++    }
++  }
++  pthread_mutex_lock(&g_ctx_lock);
++  int ci = g_nctx;
++  if (ci >= PLE_MAX_CTX) {
++    pthread_mutex_unlock(&g_ctx_lock);
++    return -ENOSPC;
++  }
++  g_ctx[ci] = c;
++  g_nctx = ci + 1;
++  pthread_mutex_unlock(&g_ctx_lock);
++  return ci;
++}

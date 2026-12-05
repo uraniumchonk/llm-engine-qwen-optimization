@@ -1,0 +1,80 @@
+From 0d0b0a30a6143cbe703881536fa68d87077b4a6a Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E044: DFlash drafter lm_head as an NVFP4 copy behind
+ VLLM_DFLASH_LM_HEAD_QUANT=nvfp4
+
+Port of E044 for the DFlash2 drafter. The MTP drafter has the same option upstream
+(speculative-config draft_lm_head_quantization).
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E044.
+---
+ .../v1/worker/gpu/spec_decode/dflash/utils.py | 38 ++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index 87851ae..f98dc38 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -1,8 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
++
+ import torch.nn as nn
+ 
+ from vllm.config import VllmConfig, replace
++from vllm.model_executor.layers.quantization.online.lm_head import (
++    quantized_lm_head_copy,
++)
+ from vllm.model_executor.model_loader import get_model
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+@@ -12,6 +17,32 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+ )
+ 
+ 
++def _meow_dflash_lm_head_quant(speculative_config) -> str | None:
++    """E044 (E065 port): VLLM_DFLASH_LM_HEAD_QUANT.
++
++    "nvfp4" (weight-only NVFP4 on the platform's W4A16 kernel; Marlin on SM86)
++    or "fp8" (needs SM89+) gives a drafter that shares the target lm_head a
++    private quantized copy of it (upstream `quantized_lm_head_copy`). The
++    target keeps its bf16 head and verifies with it. Unset or empty: None, the
++    upstream behaviour (the drafter shares the bf16 head itself).
++    """
++    quant = os.environ.get("VLLM_DFLASH_LM_HEAD_QUANT") or None
++    if quant is None:
++        return None
++    if quant not in ("fp8", "nvfp4"):
++        raise ValueError(
++            "Unsupported VLLM_DFLASH_LM_HEAD_QUANT: "
++            f"{quant!r} (expected 'fp8' or 'nvfp4')."
++        )
++    draft = speculative_config.draft_model_config
++    if draft is not None and draft.head_dtype != draft.dtype:
++        raise ValueError(
++            "VLLM_DFLASH_LM_HEAD_QUANT needs the lm_head to run in the model "
++            f"dtype, got head_dtype={draft.head_dtype}."
++        )
++    return quant
++
++
+ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+     from vllm.compilation.backends import set_model_tag
+     from vllm.model_executor.models.qwen3_dflash import (
+@@ -68,8 +99,13 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+             dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
+         )
+     ):
++        lm_head_quant = _meow_dflash_lm_head_quant(speculative_config)
+         if draft_lm_head is not None:
+             del dflash_model.lm_head
+-        dflash_model.lm_head = target_lm_head
++        dflash_model.lm_head = (
++            target_lm_head
++            if lm_head_quant is None
++            else quantized_lm_head_copy(target_lm_head, lm_head_quant)
++        )
+ 
+     return dflash_model

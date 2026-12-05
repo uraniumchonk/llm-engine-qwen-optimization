@@ -1,0 +1,186 @@
+From 36ce2bf95b436f9a61c80b999baeef0555c4c2ca Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E075: warm the MLP HC down weight in L2 during the TP
+ all-reduce behind VLLM_MEOW_DENSE_PF=1
+
+Not adopted (no measured gain); off when unset.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E075.
+---
+ vllm/model_executor/layers/meow_dense_gemm.py | 113 +++++++++++++++++-
+ vllm/models/qwen4_exp/nvidia/model.py         |  16 +++
+ 2 files changed, 128 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/model_executor/layers/meow_dense_gemm.py b/vllm/model_executor/layers/meow_dense_gemm.py
+index 4879bf3..42c3c8c 100644
+--- a/vllm/model_executor/layers/meow_dense_gemm.py
++++ b/vllm/model_executor/layers/meow_dense_gemm.py
+@@ -195,6 +195,114 @@ def _scratch_for(device: torch.device) -> _Scratch | None:
+     return sc
+ 
+ 
++# ---------------------------------------------------------------- L2 warm (round 3)
++
++# VLLM_MEOW_DENSE_PF=1 (only with VLLM_MEOW_DENSE_GEMM=1; E075).
++# Right after the meow GEMM of a linked weight (a decoder layer's out_proj / o_proj),
++# an aux stream reads the layer's MLP-side HC down weight once (xor into a scratch
++# word), so that the weight is in L2 when the HC down GEMM runs. The read overlaps
++# the TP all-reduce and hc_combine_norm, which move almost no DRAM bytes (one RTX 3090: HC
++# down 4.25 MB runs ~2 us faster from L2). The
++# decoder layer joins the aux stream back (pf_join) after its MLP-side HC pre-mix,
++# in the same CUDA-graph segment. Values are unchanged: nothing reads the scratch.
++# Unset: no links, no aux stream, the round-2 code path.
++PF_ON = ON and os.environ.get("VLLM_MEOW_DENSE_PF", "0") == "1"
++PF_UP_BYTES = int(float(os.environ.get("VLLM_MEOW_DENSE_PF_UP_MB", "0")) * 2**20)
++_PF_CHUNK = 16384  # int32 words per program
++_PF_NEXT: dict[int, list[tuple[torch.Tensor, int]]] = {}  # weight ptr -> [(int32 view, n)]
++_pf: dict = {"links": 0, "bytes": 0, "logged": False, "seen": set(), "aux": {},
++             "sink": {}, "pending": {}}
++
++
++@triton.jit
++def _meow_l2_warm_kernel(w_ptr, n, sink_ptr, CHUNK: tl.constexpr, BLOCK: tl.constexpr):
++    base = tl.program_id(0).to(tl.int64) * CHUNK
++    acc = tl.zeros([BLOCK], dtype=tl.int32)
++    for off in range(0, CHUNK, BLOCK):
++        o = base + off + tl.arange(0, BLOCK)
++        acc ^= tl.load(w_ptr + o, mask=o < n, other=0)
++    tl.store(sink_ptr + tl.program_id(0) % 1024, tl.xor_sum(acc, 0))
++
++
++def set_prefetch(src: torch.Tensor, targets: list[tuple[torch.Tensor, int]]) -> None:
++    """After the meow GEMM of weight `src`, warm the first nbytes of each target."""
++    if not PF_ON or not src.is_cuda:
++        return
++    views = []
++    for t, nbytes in targets:
++        nb = min(int(nbytes), t.numel() * t.element_size()) // 4 * 4
++        if (t.device != src.device or not t.is_contiguous() or nb <= 0
++                or t.numel() * t.element_size() % 4 or t.data_ptr() % 16):
++            return
++        views.append((t.view(-1).view(torch.int32), nb // 4))
++    dev = src.device.index
++    if dev not in _pf["aux"]:
++        _pf["aux"][dev] = torch.cuda.Stream(device=src.device)
++        _pf["sink"][dev] = torch.zeros(1024, dtype=torch.int32, device=src.device)
++    if src.data_ptr() not in _PF_NEXT:
++        _pf["links"] += 1
++        _pf["bytes"] += sum(n * 4 for _, n in views)
++    _PF_NEXT[src.data_ptr()] = views
++
++
++def _pf_fork(weight: torch.Tensor, x: torch.Tensor) -> None:
++    views = _PF_NEXT.get(weight.data_ptr())
++    if views is None:
++        return
++    if not _pf["logged"]:
++        if weight.data_ptr() in _pf["seen"]:  # second pass: every layer has linked
++            _pf["logged"] = True
++            logger.info("meow E065 dense PF on (VLLM_MEOW_DENSE_PF=1): %d out_proj/o_proj "
++                        "GEMMs warm the next HC down weight in L2 on an aux stream "
++                        "(%.2f MiB each)", _pf["links"], _pf["bytes"] / max(1, _pf["links"])
++                        / 2**20)
++        _pf["seen"].add(weight.data_ptr())
++    dev = x.device.index
++    cur = torch.cuda.current_stream(x.device)
++    aux = _pf["aux"][dev]
++    aux.wait_stream(cur)
++    with torch.cuda.stream(aux):
++        for v, n in views:
++            _meow_l2_warm_kernel[(triton.cdiv(n, _PF_CHUNK),)](
++                v, n, _pf["sink"][dev], CHUNK=_PF_CHUNK, BLOCK=1024, num_warps=4)
++    _pf["pending"][(dev, cur.cuda_stream)] = aux
++
++
++def pf_join(x: torch.Tensor) -> None:
++    """Join the aux stream forked on the current stream (no-op if none)."""
++    if _pf["pending"]:
++        cur = torch.cuda.current_stream(x.device)
++        aux = _pf["pending"].pop((x.device.index, cur.cuda_stream), None)
++        if aux is not None:
++            cur.wait_stream(aux)
++
++
++def link_decoder_layer(layer: torch.nn.Module) -> None:
++    """Round 3 L2-warm link of one Qwen4Exp decoder layer (its first forward, the eager
++    profile run, before any capture): out_proj (GDN) / o_proj (QSA), if it is a meow
++    GEMM, warms the MLP-side HC down weight (and the first VLLM_MEOW_DENSE_PF_UP_MB of
++    the HC up weight)."""
++    if not PF_ON:
++        return
++    hc = getattr(layer, "mlp_hyper_connection", None)
++    attn = getattr(layer, "linear_attn", None)
++    out = getattr(attn, "out_proj", None) if attn is not None else getattr(
++        getattr(layer, "self_attn", None), "o_proj", None)
++    down = getattr(hc, "input_mix_weight_down_block_inject", None) if hc is not None else None
++    if hc is not None and down is None:
++        down = getattr(hc, "input_mix_weight_down", None)
++    up = getattr(hc, "input_mix_weight_up", None) if hc is not None else None
++    w_out, w_down = getattr(out, "weight", None), getattr(down, "weight", None)
++    if (not getattr(out, "meow_dense_gemm", False) or not isinstance(w_down, torch.Tensor)
++            or w_down.dtype != torch.bfloat16):
++        return
++    targets = [(w_down, w_down.numel() * 2)]
++    w_up = getattr(up, "weight", None)
++    if PF_UP_BYTES and isinstance(w_up, torch.Tensor) and w_up.dtype == torch.bfloat16:
++        targets.append((w_up, PF_UP_BYTES))
++    set_prefetch(w_out, targets)
++
++
+ # ---------------------------------------------------------------- launch
+ 
+ 
+@@ -265,7 +373,10 @@ def meow_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+             _stats["fallback_slot"] += 1
+             return torch.nn.functional.linear(x, weight)
+         slot = s
+-    return _launch(x, weight, cfg, sc.ws[slot], sc.cnt[slot])
++    y = _launch(x, weight, cfg, sc.ws[slot], sc.cnt[slot])
++    if _PF_NEXT:  # round 3 (VLLM_MEOW_DENSE_PF=1): warm the next weight in L2
++        _pf_fork(weight, x)
++    return y
+ 
+ 
+ def _meow_dense_gemm_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index d03dfa4..1d15e17 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -109,6 +109,11 @@ from .qsa import Qwen4ExpQSAAttention
+ # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
+ _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+ 
++# meow E075: VLLM_MEOW_DENSE_PF=1 with VLLM_MEOW_DENSE_GEMM=1: out_proj /
++# o_proj warms the MLP-side HC down weight in L2 (meow_dense_gemm.link_decoder_layer).
++_MEOW_PF = (os.environ.get("VLLM_MEOW_DENSE_PF", "0") == "1"
++            and os.environ.get("VLLM_MEOW_DENSE_GEMM", "0") == "1")
++
+ 
+ def without_modelopt_fp4(
+     quant_config: QuantizationConfig | None,
+@@ -403,6 +408,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         ngram_context: torch.Tensor | None,
+         aux_out: list[torch.Tensor] | None = None,  # [t2w-dflash-taps]
+     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
++        if _MEOW_PF and not getattr(self, "_meow_pf_linked", False):
++            # meow E075 (VLLM_MEOW_DENSE_PF=1): L2-warm link,
++            # once, at the first (eager) forward.
++            self._meow_pf_linked = True
++            from vllm.model_executor.layers.meow_dense_gemm import link_decoder_layer
++
++            link_decoder_layer(self)
+         if prev_block_output is None:
+             assert prev_injection is None
+         attn_hc = self.attn_hyper_connection
+@@ -455,6 +467,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+             hidden_states, attn_out, injection
+         )
++        if _MEOW_PF:  # join the L2-warm aux stream forked by out_proj / o_proj
++            from vllm.model_executor.layers.meow_dense_gemm import pf_join
++
++            pf_join(block_input)
+         if self.use_sequence_parallel:
+             # MoE consumes local tokens and returns complete local outputs.
+             mlp_out = self.mlp(block_input, already_sequence_parallel=True)

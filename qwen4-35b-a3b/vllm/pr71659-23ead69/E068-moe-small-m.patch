@@ -1,0 +1,673 @@
+From 02761dd7b2c1db9beabfa52677e4c389cb89edaa Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E068: MoE small-M parts C1-C3 (Marlin launch table,
+ router/shared-expert GEMM, fused route)
+
+C1 VLLM_MEOW_MOE_MARLIN_CFG: per-token-count Marlin MoE launch table. C2 VLLM_MEOW_MOE_SMALL_M:
+split-K Triton GEMM for the router and shared expert at small M. C3 VLLM_MEOW_MOE_FUSED_ROUTE:
+softmax top-k and Marlin block alignment in one Triton launch. Not adopted; all off when unset.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E068.
+---
+ .../layers/fused_moe/experts/marlin_moe.py    |  59 ++-
+ .../layers/fused_moe/meow_moe.py              | 460 ++++++++++++++++++
+ .../fused_moe/router/fused_topk_router.py     |  18 +
+ vllm/model_executor/layers/linear.py          |  12 +
+ vllm/models/qwen4_exp/nvidia/model.py         |   3 +
+ 5 files changed, 546 insertions(+), 6 deletions(-)
+ create mode 100644 vllm/model_executor/layers/fused_moe/meow_moe.py
+
+diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+index cb5d8d2..d2a3b1e 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
+ import torch
+ 
+ import vllm._custom_ops as ops
++import vllm.model_executor.layers.fused_moe.meow_moe as _meow_moe
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+ from vllm.model_executor.layers.fused_moe.activation import (
+     ApplyMoEActivationConfig,
+@@ -94,7 +95,13 @@ def _fused_marlin_moe(
+     output: torch.Tensor | None = None,
+     activation_config: ApplyMoEActivationConfig | None = None,
+     mul_topk_weights_in_gemm2: bool = True,
++    gemm1_cfg: tuple[int, int, int] | None = None,
++    gemm2_cfg: tuple[int, int, int] | None = None,
+ ) -> torch.Tensor:
++    # meow E068 C1: gemmX_cfg = (thread_k, thread_n, blocks_per_sm) from
++    # VLLM_MEOW_MOE_MARLIN_CFG; None = -1, the op's own heuristic (upstream).
++    g1_tk, g1_tn, g1_bps = gemm1_cfg if gemm1_cfg is not None else (-1, -1, -1)
++    g2_tk, g2_tn, g2_bps = gemm2_cfg if gemm2_cfg is not None else (-1, -1, -1)
+     assert hidden_states.ndim == 2
+     M, K = hidden_states.size()
+     N = marlin_moe_intermediate_size(w1, w2)
+@@ -147,6 +154,9 @@ def _fused_marlin_moe(
+         use_atomic_add=False,
+         use_fp32_reduce=True,
+         is_zp_float=False,
++        thread_k=g1_tk,
++        thread_n=g1_tn,
++        blocks_per_sm=g1_bps,
+     )
+     activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
+     if activation_func is None:
+@@ -198,6 +208,9 @@ def _fused_marlin_moe(
+         use_atomic_add=False,
+         use_fp32_reduce=True,
+         is_zp_float=False,
++        thread_k=g2_tk,
++        thread_n=g2_tn,
++        blocks_per_sm=g2_bps,
+     )
+ 
+     return output
+@@ -318,13 +331,45 @@ def fused_marlin_moe(
+         if M * topk / E / block_size_m < 0.9:
+             break
+ 
+-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+-        topk_ids,
+-        block_size_m,
+-        global_num_experts,
+-        expert_map,
+-        ignore_invalid_experts=True,
++    # meow E068 C1 (VLLM_MEOW_MOE_MARLIN_CFG): tabled launch for this shape and
++    # token count; None (switch unset or no entry) keeps the loop's choice.
++    gemm1_cfg = gemm2_cfg = None
++    if _meow_moe.MARLIN_CFG_PATH:
++        _entry = _meow_moe.marlin_lookup(
++            hidden_states.size(0),
++            global_num_experts,
++            K,
++            marlin_moe_intermediate_size(w1, w2),
++            topk,
++        )
++        if _entry is not None:
++            block_size_m = _entry["block"]
++            gemm1_cfg, gemm2_cfg = _entry["g1"], _entry["g2"]
++            _meow_moe.note_hit("c1_entry", (hidden_states.size(0), _entry))
++
++    # meow E068 C3 (VLLM_MEOW_MOE_FUSED_ROUTE): the router already aligned the
++    # routes for this block size; anything else aligns as upstream.
++    _stash = (
++        getattr(topk_ids, "_meow_align", None) if _meow_moe.FUSED_ROUTE_MAX else None
+     )
++    if (
++        _stash is not None
++        and _stash[0] == block_size_m
++        and _stash[1] == global_num_experts
++        and expert_map is None
++    ):
++        sorted_token_ids, expert_ids, num_tokens_post_padded = _stash[2:5]
++        _meow_moe.note_hit("c3_align_used", block_size_m)
++    else:
++        if _stash is not None:
++            _meow_moe.note_hit("c3_align_skipped", (block_size_m, _stash[0]))
++        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
++            topk_ids,
++            block_size_m,
++            global_num_experts,
++            expert_map,
++            ignore_invalid_experts=True,
++        )
+ 
+     assert activation is not None
+     moe_output = _fused_marlin_moe(
+@@ -357,6 +402,8 @@ def fused_marlin_moe(
+         intermediate_cache2=intermediate_cache2,
+         output=None,
+         mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
++        gemm1_cfg=gemm1_cfg,
++        gemm2_cfg=gemm2_cfg,
+     ).view(-1, topk, K)
+ 
+     if output is None:
+diff --git a/vllm/model_executor/layers/fused_moe/meow_moe.py b/vllm/model_executor/layers/fused_moe/meow_moe.py
+new file mode 100644
+index 0000000..81bdd19
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/meow_moe.py
+@@ -0,0 +1,460 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""meow E065 MoE candidates (Qwen4-35B-A3B, RTX 3090 SM86, TP2, W4A16 Marlin).
++
++Every switch unset (or 0) = upstream behaviour, exactly. Switches are read
++once at import, like the other meow switches.
++
++VLLM_MEOW_MOE_MARLIN_CFG=<json path>   (candidate C1)
++    Per-token-count launch table for the fused Marlin MoE kernel
++    (experts/marlin_moe.py fused_marlin_moe): moe_block_size and, for each
++    of the two GEMMs, (thread_k, thread_n, blocks_per_sm), all of which the
++    compiled op already takes (csrc/moe/marlin_moe_wna16/ops.cu:308-321;
++    upstream passes -1 = its own heuristic). Written by
++    a sweep script of ours (not in this repo) on the target GPU. Same kernel
++    and math; the split-K partition (hence the fp32 reduction order) may
++    change, so outputs may differ from upstream by bf16 rounding.
++
++VLLM_MEOW_MOE_SMALL_M=<max tokens, 1..64>   (candidate C2)
++    The router gate and the shared expert's gate_up / down / expert_gate
++    (all BF16) run the E043 split-K Triton GEMM
++    (mamba/gdn/small_m_bf16_gemm.py small_m_bf16_linear_fast) when the token
++    count is <= this; cuBLAS (F.linear) above. On SM86 F.linear picks
++    few-CTA kernels for narrow N (E006a notes). Split-K is chosen so that
++    about VLLM_MEOW_MOE_SMALL_M_CTAS (default 128) CTAs run.
++    VLLM_MEOW_MOE_SMALL_M_LAYERS=router,gate_up,down,gate (default all four)
++    picks which projections are switched.
++
++VLLM_MEOW_MOE_FUSED_ROUTE=<max tokens, 1..64>   (candidate C3)
++    One Triton kernel replaces topk_softmax (one launch) plus
++    moe_align_block_size (two launches for E=256) when the token count is
++    <= this: softmax top-k with renormalize (same selection rule as
++    csrc/moe/topk_softmax_kernels.cu: score = softmax prob, ties keep the
++    lower expert, NaN/Inf scores -> 0, padding rows -> id -1), then the
++    Marlin block alignment (sorted_token_ids, expert_ids,
++    num_tokens_post_padded) for the block size fused_marlin_moe will pick.
++    The alignment rides on the topk_ids tensor (attribute `_meow_align`);
++    fused_marlin_moe uses it only if it finds it with the same block size,
++    else it aligns as upstream.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++logger = init_logger(__name__)
++
++
++def _int_env(name: str, lo: int, hi: int) -> int:
++    raw = os.environ.get(name, "0").strip()
++    try:
++        val = int(raw or "0")
++    except ValueError:
++        logger.warning("meow E065: %s=%r is not an integer; switch off", name, raw)
++        return 0
++    if val <= 0:
++        return 0
++    return max(lo, min(hi, val))
++
++
++MARLIN_CFG_PATH = os.environ.get("VLLM_MEOW_MOE_MARLIN_CFG", "").strip()
++SMALL_M_MAX = _int_env("VLLM_MEOW_MOE_SMALL_M", 1, 64)
++SMALL_M_CTAS = _int_env("VLLM_MEOW_MOE_SMALL_M_CTAS", 1, 4096) or 128
++SMALL_M_LAYERS = frozenset(
++    s.strip()
++    for s in os.environ.get(
++        "VLLM_MEOW_MOE_SMALL_M_LAYERS", "router,gate_up,down,gate"
++    ).split(",")
++    if s.strip()
++)
++FUSED_ROUTE_MAX = _int_env("VLLM_MEOW_MOE_FUSED_ROUTE", 1, 64)
++
++# Python-side hit counters (count calls and graph captures, not replays):
++# the GPU checks read them to prove that a switch took its path.
++HITS = {"c1_entry": 0, "c3_route": 0, "c3_align_used": 0, "c3_align_skipped": 0}
++
++
++def note_hit(name: str, detail: object = "") -> None:
++    """Count a switched path; log its first use (the server log then shows
++    that the switch took effect)."""
++    HITS[name] += 1
++    if HITS[name] == 1:
++        logger.info("meow E065 MoE: first %s %s", name, detail)
++
++
++# ---------------------------------------------------------------------------
++# C1: Marlin MoE launch table
++# ---------------------------------------------------------------------------
++# Compiled Marlin MoE instances (csrc/quantization/marlin/generate_kernels.py:
++# THREAD_CONFIGS and the 256-thread filter). moe_block_size 8 and 16 run
++# thread_m_blocks 1 (small-batch configs); 32/48/64 run thread_m_blocks > 1.
++_SMALL_TILES = ((128, 128), (64, 128), (128, 64))
++_LARGE_TILES = ((64, 256), (64, 128), (128, 64))
++_BLOCKS = (8, 16, 32, 48, 64)
++# get_marlin_workspace sizes the locks for sms * MARLIN_MAX_BLOCKS_PER_SM (4).
++_MAX_BLOCKS_PER_SM = 4
++
++
++def marlin_shape_key(e: int, k: int, n: int, topk: int) -> str:
++    """Table key: experts, hidden size (GEMM1 K), intermediate per rank, top-k."""
++    return f"E{e}_K{k}_N{n}_top{topk}"
++
++
++def _valid_gemm_cfg(block: int, cfg) -> bool:
++    if cfg is None:
++        return True
++    if not (isinstance(cfg, (list, tuple)) and len(cfg) == 3):
++        return False
++    tk, tn, bps = (int(v) for v in cfg)
++    tiles = _SMALL_TILES if block <= 16 else _LARGE_TILES
++    return (tk, tn) in tiles and 1 <= bps <= _MAX_BLOCKS_PER_SM
++
++
++def _load_marlin_table(path: str) -> dict[str, list[tuple[int, dict]]]:
++    if not path:
++        return {}
++    try:
++        with open(path) as f:
++            raw = json.load(f)
++    except (OSError, ValueError) as e:
++        logger.warning("meow E068 C1: cannot read %s (%s); switch off", path, e)
++        return {}
++    table: dict[str, list[tuple[int, dict]]] = {}
++    for key, per_m in raw.get("shapes", {}).items():
++        rows = []
++        for m_str, entry in per_m.items():
++            if entry.get("upstream"):
++                # measured: upstream's own launch is best at this M
++                rows.append((int(m_str), None))
++                continue
++            block = int(entry.get("block", 0))
++            g1, g2 = entry.get("g1"), entry.get("g2")
++            if block not in _BLOCKS or not (
++                _valid_gemm_cfg(block, g1) and _valid_gemm_cfg(block, g2)
++            ):
++                logger.warning("meow E068 C1: bad entry %s M=%s %s; skipped",
++                               key, m_str, entry)
++                continue
++            rows.append(
++                (
++                    int(m_str),
++                    {
++                        "block": block,
++                        "g1": None if g1 is None else tuple(int(v) for v in g1),
++                        "g2": None if g2 is None else tuple(int(v) for v in g2),
++                    },
++                )
++            )
++        table[key] = sorted(rows, key=lambda r: r[0])
++    logger.info("meow E068 C1: Marlin MoE launch table %s (%s)", path,
++                {k: [m for m, r in v if r is not None] for k, v in table.items()})
++    return table
++
++
++_MARLIN_TABLE = _load_marlin_table(MARLIN_CFG_PATH)
++
++
++def marlin_lookup(m: int, e: int, k: int, n: int, topk: int) -> dict | None:
++    """Entry for the smallest tabled token count >= m; None (upstream) when
++    that row says upstream or m is above the table."""
++    rows = _MARLIN_TABLE.get(marlin_shape_key(e, k, n, topk))
++    if not rows:
++        return None
++    for m_tab, entry in rows:
++        if m_tab >= m:
++            return entry
++    return None
++
++
++def upstream_block_size(m: int, topk: int, e: int) -> int:
++    """fused_marlin_moe's own choice (experts/marlin_moe.py, block loop)."""
++    for block_size_m in (8, 16, 32, 48, 64):
++        if m * topk / e / block_size_m < 0.9:
++            break
++    return block_size_m
++
++
++# ---------------------------------------------------------------------------
++# C2: split-K Triton GEMM for the router and the shared expert at small M
++# ---------------------------------------------------------------------------
++def small_m_split_k(n: int, k: int, block_k: int = 64, block_n: int = 64) -> int:
++    n_tiles = triton.cdiv(n, block_n)
++    return max(1, min(triton.cdiv(k, block_k), triton.cdiv(SMALL_M_CTAS, n_tiles)))
++
++
++def _meow_moe_small_m_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    if SMALL_M_MAX == 0 or x.shape[0] > SMALL_M_MAX or x.shape[0] == 0:
++        return torch.nn.functional.linear(x, weight)
++    from vllm.model_executor.layers.mamba.gdn.small_m_bf16_gemm import (
++        small_m_bf16_linear_fast,
++    )
++
++    n, k = weight.shape
++    return small_m_bf16_linear_fast(
++        x, weight, None, split_k=small_m_split_k(n, k), block_k=64, max_m=SMALL_M_MAX
++    )
++
++
++def _meow_moe_small_m_linear_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++direct_register_custom_op(
++    op_name="meow_moe_small_m_linear",
++    op_func=_meow_moe_small_m_linear,
++    fake_impl=_meow_moe_small_m_linear_fake,
++)
++
++
++def mark_small_m_layers(gate, shared_expert, shared_expert_gate) -> None:
++    """Mark the BF16 projections of one MoE block for C2 (no-op when off)."""
++    if SMALL_M_MAX == 0:
++        return
++    picks = {
++        "router": gate,
++        "gate_up": getattr(shared_expert, "gate_up_proj", None),
++        "down": getattr(shared_expert, "down_proj", None),
++        "gate": shared_expert_gate,
++    }
++    for name, layer in picks.items():
++        if name in SMALL_M_LAYERS and layer is not None:
++            layer.meow_moe_small_m = True
++
++
++# ---------------------------------------------------------------------------
++# C3: softmax top-k + Marlin alignment in one launch
++# ---------------------------------------------------------------------------
++def marlin_block_size_for_router(m: int, topk: int, e: int) -> int:
++    """Block size fused_marlin_moe will pick, seen from the router, which does
++    not know K and N: the C1 table is used when exactly one tabled shape has
++    this E and top-k (Qwen4: the main model and its MTP layer share one)."""
++    keys = [
++        key for key in _MARLIN_TABLE
++        if key.startswith(f"E{e}_") and key.endswith(f"_top{topk}")
++    ]
++    if len(keys) == 1:
++        for m_tab, entry in _MARLIN_TABLE[keys[0]]:
++            if m_tab >= m:
++                if entry is not None:
++                    return entry["block"]
++                break
++    return upstream_block_size(m, topk, e)
++
++
++@triton.jit
++def _meow_route_align_kernel(
++    logits_ptr,
++    stride_lm,
++    pad_ptr,
++    w_ptr,
++    ids_ptr,
++    sorted_ptr,
++    eids_ptr,
++    ntpp_ptr,
++    offs_ptr,
++    M,
++    num_sorted,
++    num_blocks,
++    E: tl.constexpr,
++    E_PAD: tl.constexpr,
++    TOPK: tl.constexpr,
++    TOPK_PAD: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    NUMEL_PAD: tl.constexpr,
++    CHUNK_I: tl.constexpr,
++    BS: tl.constexpr,
++    MAX_BLOCKS_PER_EXPERT: tl.constexpr,
++    FILL: tl.constexpr,
++    HAS_PAD: tl.constexpr,
++    RENORM: tl.constexpr,
++):
++    numel = M * TOPK
++    cols = tl.arange(0, E_PAD)
++    kcols = tl.arange(0, TOPK_PAD)
++    # ---- phase 1: per row softmax top-k (topk_softmax_kernels.cu rules) ----
++    for m0 in range(0, M, BLOCK_M):
++        rows = m0 + tl.arange(0, BLOCK_M)
++        rmask = rows < M
++        x = tl.load(
++            logits_ptr + rows[:, None] * stride_lm + cols[None, :],
++            mask=rmask[:, None] & (cols[None, :] < E),
++            other=float("-inf"),
++        ).to(tl.float32)
++        mx = tl.max(x, axis=1)
++        ex = tl.exp(x - mx[:, None])
++        ex = tl.where(cols[None, :] < E, ex, 0.0)
++        p = ex * (1.0 / tl.sum(ex, axis=1))[:, None]
++        p = tl.where((p != p) | (tl.abs(p) == float("inf")), 0.0, p)
++        # Columns past E can never win (scores are >= 0).
++        p = tl.where(cols[None, :] < E, p, -1.0)
++        # One max per pick: key = (score bits << 32) | (E_PAD - 1 - expert).
++        # Scores >= +0 order like their int bits; -1 (taken / padding) is
++        # negative; equal scores -> the larger key is the lower expert
++        # (CUDA: ties keep the lower expert).
++        key = (p.to(tl.int32, bitcast=True).to(tl.int64) << 32) | (
++            E_PAD - 1 - cols[None, :]
++        ).to(tl.int64)
++        topv = tl.zeros((BLOCK_M, TOPK_PAD), dtype=tl.float32)
++        topi = tl.zeros((BLOCK_M, TOPK_PAD), dtype=tl.int32)
++        sel_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
++        for kk in tl.static_range(TOPK):
++            kmax = tl.max(key, axis=1)
++            idx = (E_PAD - 1 - (kmax & 0xFFFFFFFF)).to(tl.int32)
++            best = (kmax >> 32).to(tl.int32).to(tl.float32, bitcast=True)
++            sel_sum += best
++            topv = tl.where(kcols[None, :] == kk, best[:, None], topv)
++            topi = tl.where(kcols[None, :] == kk, idx[:, None], topi)
++            key = tl.where(cols[None, :] == idx[:, None], -1, key)
++        if RENORM:
++            denom = tl.where(sel_sum > 0.0, sel_sum, 1.0)
++            scale = 1.0 / denom
++        else:
++            scale = tl.full((BLOCK_M,), 1.0, tl.float32)
++        wv = topv * scale[:, None]
++        if HAS_PAD:
++            is_pad = tl.load(pad_ptr + rows, mask=rmask, other=0) != 0
++            topi = tl.where(is_pad[:, None], -1, topi)
++        omask = rmask[:, None] & (kcols[None, :] < TOPK)
++        tl.store(w_ptr + rows[:, None] * TOPK + kcols[None, :], wv, mask=omask)
++        tl.store(ids_ptr + rows[:, None] * TOPK + kcols[None, :], topi, mask=omask)
++    tl.debug_barrier()
++    # ---- phase 2: counts, padded offsets, expert_ids, sentinel fill ----
++    f = tl.arange(0, NUMEL_PAD)
++    fmask = f < numel
++    eid = tl.load(ids_ptr + f, mask=fmask, other=-1)
++    valid = fmask & (eid >= 0) & (eid < E)
++    counts = tl.histogram(tl.where(valid, eid, 0), E_PAD, mask=valid)
++    padded = (counts + BS - 1) // BS * BS
++    starts = tl.cumsum(padded, axis=0) - padded
++    total = tl.sum(padded, axis=0)
++    tl.store(ntpp_ptr, total)
++    tl.store(offs_ptr + cols, starts)
++    nblk = padded // BS
++    blk0 = starts // BS
++    for j in tl.static_range(MAX_BLOCKS_PER_EXPERT):
++        tl.store(eids_ptr + blk0 + j, cols, mask=(cols < E) & (j < nblk))
++    # as upstream: unused blocks -> expert -1, every sorted slot -> numel
++    for b0 in range(0, num_blocks, FILL):
++        bo = b0 + tl.arange(0, FILL)
++        tl.store(eids_ptr + bo, tl.zeros((FILL,), tl.int32) - 1,
++                 mask=(bo < num_blocks) & (bo >= total // BS))
++    for s0 in range(0, num_sorted, FILL):
++        so = s0 + tl.arange(0, FILL)
++        tl.store(sorted_ptr + so, tl.zeros((FILL,), tl.int32) + numel,
++                 mask=so < num_sorted)
++    tl.debug_barrier()
++    # ---- phase 3: rank inside the expert (by flat index), scatter ----
++    for i0 in tl.static_range(0, NUMEL_PAD, CHUNK_I):
++        ii = i0 + tl.arange(0, CHUNK_I)
++        imask = ii < numel
++        ei = tl.load(ids_ptr + ii, mask=imask, other=-1)
++        vi = imask & (ei >= 0) & (ei < E)
++        same = (eid[None, :] == ei[:, None]) & (f[None, :] < ii[:, None]) & valid[None, :]
++        rank = tl.sum(same.to(tl.int32), axis=1)
++        base = tl.load(offs_ptr + tl.where(vi, ei, 0), mask=vi, other=0)
++        tl.store(sorted_ptr + base + rank, ii, mask=vi)
++
++
++def _max_num_tokens_padded(numel: int, num_experts: int, block_size: int) -> int:
++    # Same sizing as moe_align_block_size.moe_align_block_size (pad_sorted_ids=False).
++    n = numel + num_experts * (block_size - 1)
++    if numel < num_experts:
++        n = min(numel * block_size, n)
++    return n
++
++
++def fused_route_align(
++    gating_output: torch.Tensor,
++    topk: int,
++    renormalize: bool,
++    block_size: int,
++    indices_type: torch.dtype | None,
++    is_padding: torch.Tensor | None,
++):
++    """topk_softmax + moe_align_block_size in one launch.
++
++    Returns (topk_weights fp32 [M, topk], topk_ids int32 [M, topk],
++    sorted_token_ids, expert_ids, num_tokens_post_padded)."""
++    m, e = gating_output.shape
++    dev = gating_output.device
++    numel = m * topk
++    e_pad = triton.next_power_of_2(e)
++    numel_pad = max(16, triton.next_power_of_2(numel))
++    n_sorted = _max_num_tokens_padded(numel, e, block_size)
++    topk_weights = torch.empty((m, topk), dtype=torch.float32, device=dev)
++    topk_ids = torch.empty((m, topk), dtype=torch.int32, device=dev)
++    sorted_ids = torch.empty((n_sorted,), dtype=torch.int32, device=dev)
++    expert_ids = torch.empty(
++        (triton.cdiv(n_sorted, block_size),), dtype=torch.int32, device=dev
++    )
++    ntpp = torch.empty((1,), dtype=torch.int32, device=dev)
++    offs = torch.empty((e_pad,), dtype=torch.int32, device=dev)
++    has_pad = is_padding is not None
++    _meow_route_align_kernel[(1,)](
++        gating_output,
++        gating_output.stride(0),
++        is_padding if has_pad else ntpp,
++        topk_weights,
++        topk_ids,
++        sorted_ids,
++        expert_ids,
++        ntpp,
++        offs,
++        m,
++        n_sorted,
++        expert_ids.shape[0],
++        E=e,
++        E_PAD=e_pad,
++        TOPK=topk,
++        TOPK_PAD=triton.next_power_of_2(topk),
++        BLOCK_M=min(16, triton.next_power_of_2(m)),
++        NUMEL_PAD=numel_pad,
++        CHUNK_I=min(32, numel_pad),
++        BS=block_size,
++        MAX_BLOCKS_PER_EXPERT=triton.cdiv(triton.next_power_of_2(m), block_size),
++        FILL=1024,
++        HAS_PAD=has_pad,
++        RENORM=renormalize,
++        num_warps=8,
++    )
++    if indices_type is not None and indices_type != torch.int32:
++        topk_ids = topk_ids.to(indices_type)
++    return topk_weights, topk_ids, sorted_ids, expert_ids, ntpp
++
++
++def maybe_fused_route(
++    gating_output: torch.Tensor,
++    topk: int,
++    renormalize: bool,
++    num_experts: int,
++    indices_type: torch.dtype | None,
++    is_padding: torch.Tensor | None,
++):
++    """C3 entry from FusedTopKRouter; None = take the upstream route."""
++    m = gating_output.shape[0]
++    if (
++        FUSED_ROUTE_MAX == 0
++        or m == 0
++        or m > FUSED_ROUTE_MAX
++        or gating_output.dim() != 2
++        or gating_output.shape[1] != num_experts
++        or num_experts > 1024
++        or gating_output.stride(1) != 1
++        or not gating_output.is_cuda
++        or (indices_type is not None and indices_type != torch.int32)
++    ):
++        return None
++    bs = marlin_block_size_for_router(m, topk, num_experts)
++    w, ids, sorted_ids, expert_ids, ntpp = fused_route_align(
++        gating_output, topk, renormalize, bs, indices_type, is_padding
++    )
++    ids._meow_align = (bs, num_experts, sorted_ids, expert_ids, ntpp)
++    note_hit("c3_route", f"M={m} block={bs}")
++    return w, ids
+diff --git a/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py b/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py
+index aad859f..0329508 100644
+--- a/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py
++++ b/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py
+@@ -5,6 +5,7 @@ from collections.abc import Callable
+ import torch
+ 
+ import vllm._custom_ops as ops
++import vllm.model_executor.layers.fused_moe.meow_moe as _meow_moe
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.distributed.eplb.eplb_state import EplbLayerState
+ from vllm.model_executor.layers.fused_moe.config import (
+@@ -249,6 +250,23 @@ class FusedTopKRouter(BaseRouter):
+         input_ids: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Compute routing using standard fused top-k."""
++        # meow E068 C3 (VLLM_MEOW_MOE_FUSED_ROUTE): top-k + Marlin alignment
++        # in one launch at small token counts; None = upstream below.
++        if (
++            _meow_moe.FUSED_ROUTE_MAX
++            and self.scoring_func == "softmax"
++            and not rocm_aiter_ops.is_fused_moe_enabled()
++        ):
++            fused = _meow_moe.maybe_fused_route(
++                router_logits,
++                self.top_k,
++                self.renormalize,
++                self.global_num_experts,
++                indices_type,
++                get_moe_padding_mask(router_logits.shape[0]),
++            )
++            if fused is not None:
++                return fused
+         topk_weights, topk_ids, token_expert_indices = fused_topk(
+             hidden_states=hidden_states,
+             gating_output=router_logits,
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index fb0d357..618771b 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -267,6 +267,18 @@ class UnquantizedLinearMethod(LinearMethodBase):
+         ):
+             y = torch.ops.vllm.meow_dense_gemm(x.reshape(-1, x.shape[-1]), layer.weight)
+             return y.view(*x.shape[:-1], y.shape[-1])
++        # meow E068 C2: MoE router / shared-expert projections, marked only
++        # with VLLM_MEOW_MOE_SMALL_M set (fused_moe/meow_moe.py); the op keeps
++        # F.linear above that token count.
++        if (
++            getattr(layer, "meow_moe_small_m", False)
++            and bias is None
++            and x.is_cuda
++            and x.dtype == torch.bfloat16
++            and layer.weight.dtype == torch.bfloat16
++            and x.ndim == 2
++        ):
++            return torch.ops.vllm.meow_moe_small_m_linear(x, layer.weight)
+         return self._gemm_impl(layer, x, layer.weight, bias)
+ 
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 17c4e41..7d39201 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -16,6 +16,7 @@ from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+ from vllm.distributed import get_pp_group
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
++from vllm.model_executor.layers.fused_moe.meow_moe import mark_small_m_layers
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+@@ -211,6 +212,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
+             self.experts.moe_config.skip_final_all_reduce = False
+         config = vllm_config.model_config.hf_text_config
+         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
++        # meow E068 C2 (VLLM_MEOW_MOE_SMALL_M): no-op when unset.
++        mark_small_m_layers(self.gate, self.shared_expert, self.shared_expert_gate)
+ 
+     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
+         # TP1 only: at larger TP the MoE runner all-reduces the routed and

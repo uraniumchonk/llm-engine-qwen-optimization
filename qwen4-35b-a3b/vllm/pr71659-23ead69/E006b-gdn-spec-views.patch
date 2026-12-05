@@ -1,0 +1,327 @@
+From 324902d19f4fb70be9bf57075b7309ad05d4a960 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E006b: strided q/k/v/a/b views for the Triton GDN spec/decode
+ kernel behind VLLM_MEOW_GDN_SPEC_VIEWS=1
+
+Port of E006b. Acts only on the Triton route (VLLM_GDN_DECODE_KERNEL=triton); the default SM86
+route of this tree is the fused CUDA kernel.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E006b.
+---
+ .../layers/mamba/gdn/qwen_gdn_linear_attn.py  |  72 ++++++++++
+ .../ops/fused_sigmoid_gating.py               | 124 +++++++++++++++---
+ 2 files changed, 176 insertions(+), 20 deletions(-)
+
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index efd3e79..f872e7b 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -261,6 +261,62 @@ AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
+ # meow E006a/E006c: VLLM_E006_SMALL_M=1 routes in_proj_ba (M <= 16) to the
+ # split-K Triton GEMM in small_m_bf16_gemm.py. Unset or other: upstream.
+ _E006_SMALL_M = os.environ.get("VLLM_E006_SMALL_M", "0") == "1"
++# meow E006b: VLLM_MEOW_GDN_SPEC_VIEWS=1 makes rearrange_mixed_qkv return
++# strided views (no torch.cat copy) and the Triton recurrent decode kernel
++# (fused_sigmoid_gating_delta_rule_update) read q/k/v/a/b through strides.
++# Only the Triton spec/decode route uses them (VLLM_GDN_DECODE_KERNEL=triton,
++# or steps that mix spec decodes with prefills). Unset or other: upstream.
++_GDN_SPEC_VIEWS = os.environ.get("VLLM_MEOW_GDN_SPEC_VIEWS", "0") == "1"
++
++
++def strided_qkv_views(
++    mixed_qkv: torch.Tensor,
++    q_dim: int,
++    k_dim: int,
++    v_dim: int,
++    head_k_dim: int,
++    head_v_dim: int,
++    seq_len: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """q, k, v as (1, seq, heads, dim) (meow E006b).
++
++    Last-dim stride 1: views into `mixed_qkv`. Element (t, h, d) of q is
++    `mixed_qkv[t, h * head_k_dim + d]`; k starts at column `q_dim`; v
++    starts at column `q_dim + k_dim`. Otherwise one contiguous copy each.
++    """
++    if (
++        mixed_qkv.ndim == 2
++        and mixed_qkv.stride(-1) == 1
++        and q_dim % head_k_dim == 0
++        and k_dim % head_k_dim == 0
++        and v_dim % head_v_dim == 0
++    ):
++        h = q_dim // head_k_dim
++        vh = v_dim // head_v_dim
++        row_stride = mixed_qkv.stride(0)
++        base_off = mixed_qkv.storage_offset()
++        query = mixed_qkv.as_strided(
++            (1, seq_len, h, head_k_dim),
++            (0, row_stride, head_k_dim, 1),
++            storage_offset=base_off,
++        )
++        key = mixed_qkv.as_strided(
++            (1, seq_len, h, head_k_dim),
++            (0, row_stride, head_k_dim, 1),
++            storage_offset=base_off + q_dim,
++        )
++        value = mixed_qkv.as_strided(
++            (1, seq_len, vh, head_v_dim),
++            (0, row_stride, head_v_dim, 1),
++            storage_offset=base_off + q_dim + k_dim,
++        )
++        return query, key, value
++
++    query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, v_dim], dim=-1)
++    query = query.contiguous().view(1, seq_len, -1, head_k_dim)
++    key = key.contiguous().view(1, seq_len, -1, head_k_dim)
++    value = value.contiguous().view(1, seq_len, -1, head_v_dim)
++    return query, key, value
+ 
+ 
+ def supports_fused_mtp_decode() -> bool:
+@@ -1481,6 +1537,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         k_dim = self.key_dim // self.tp_size
+         v_dim = self.value_dim // self.tp_size
+ 
++        if _GDN_SPEC_VIEWS and mixed_qkv.is_cuda:
++            # meow E006b: every CUDA consumer of this method is
++            # fused_sigmoid_gating_delta_rule_update(strided_qkv=True).
++            return strided_qkv_views(
++                mixed_qkv,
++                q_dim,
++                k_dim,
++                v_dim,
++                self.head_k_dim,
++                self.head_v_dim,
++                seq_len,
++            )
++
+         query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, v_dim], dim=-1)
+ 
+         fused = torch.cat(
+@@ -2511,6 +2580,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     num_accepted_tokens=num_accepted_tokens,
+                     use_qk_l2norm_in_kernel=True,
+                     beta_scale=self.beta_scale,
++                    strided_qkv=_GDN_SPEC_VIEWS,
+                 )
+             )
+         else:
+@@ -2556,6 +2626,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     ssm_state_indices=non_spec_state_indices_tensor,
+                     use_qk_l2norm_in_kernel=True,
+                     beta_scale=self.beta_scale,
++                    strided_qkv=_GDN_SPEC_VIEWS,
+                 )
+         else:
+             core_attn_out_decode = None
+@@ -2690,6 +2761,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     ssm_state_indices=non_spec_state_indices_tensor,
+                     use_qk_l2norm_in_kernel=True,
+                     beta_scale=self.beta_scale,
++                    strided_qkv=_GDN_SPEC_VIEWS,
+                 )
+             )
+         else:
+diff --git a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
+index e5a6eff..1247722 100644
+--- a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
++++ b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
+@@ -38,6 +38,16 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+     ssm_state_indices,
+     num_accepted_tokens,
+     scale,
++    stride_q_token,
++    stride_q_head,
++    stride_k_token,
++    stride_k_head,
++    stride_v_token,
++    stride_v_head,
++    stride_a_token,
++    stride_a_head,
++    stride_b_token,
++    stride_b_head,
+     N: tl.int64,  # num of sequences
+     T: tl.int64,  # num of tokens
+     B: tl.constexpr,
+@@ -59,6 +69,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+     IS_CONTINUOUS_BATCHING: tl.constexpr,
+     IS_SPEC_DECODING: tl.constexpr,
+     IS_KDA: tl.constexpr,
++    # meow E006b: q/k/v/a/b addressed by token/head strides (views into the
++    # packed conv output and the ba projection). False: upstream packed math.
++    STRIDED: tl.constexpr = False,
+ ):
+     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+     i_n, i_hv = i_nh // HV, i_nh % HV
+@@ -81,19 +94,28 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+     o_k = i_k * BK + tl.arange(0, BK)
+     o_v = i_v * BV + tl.arange(0, BV)
+ 
+-    p_q = q + (bos * H + i_h) * K + o_k
+-    p_k = k + (bos * H + i_h) * K + o_k
+-    p_v = v + (bos * HV + i_hv) * V + o_v
+-
+-    p_A_log = A_log + i_hv
+-    if not IS_KDA:
+-        p_a = a + bos * HV + i_hv
++    if STRIDED:
++        # meow E006b (never with IS_KDA; the wrapper keeps KDA packed).
++        p_q = q + bos * stride_q_token + i_h * stride_q_head + o_k
++        p_k = k + bos * stride_k_token + i_h * stride_k_head + o_k
++        p_v = v + bos * stride_v_token + i_hv * stride_v_head + o_v
++        p_a = a + bos * stride_a_token + i_hv * stride_a_head
+         p_dt_bias = dt_bias + i_hv
++        p_b = b + bos * stride_b_token + i_hv * stride_b_head
+     else:
+-        p_a = a + (bos * HV + i_hv) * K + o_k
+-        p_dt_bias = dt_bias + i_hv * K + o_k
++        p_q = q + (bos * H + i_h) * K + o_k
++        p_k = k + (bos * H + i_h) * K + o_k
++        p_v = v + (bos * HV + i_hv) * V + o_v
++
++        if not IS_KDA:
++            p_a = a + bos * HV + i_hv
++            p_dt_bias = dt_bias + i_hv
++        else:
++            p_a = a + (bos * HV + i_hv) * K + o_k
++            p_dt_bias = dt_bias + i_hv * K + o_k
+ 
+-    p_b = b + bos * HV + i_hv
++        p_b = b + bos * HV + i_hv
++    p_A_log = A_log + i_hv
+     p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
+ 
+     mask_k = o_k < K
+@@ -173,12 +195,19 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+             tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+ 
+         # Update pointers for next timestep
+-        p_q += H * K
+-        p_k += H * K
+         p_o += HV * V
+-        p_v += HV * V
+-        p_b += HV
+-        p_a += HV
++        if STRIDED:
++            p_q += stride_q_token
++            p_k += stride_k_token
++            p_v += stride_v_token
++            p_b += stride_b_token
++            p_a += stride_a_token
++        else:
++            p_q += H * K
++            p_k += H * K
++            p_v += HV * V
++            p_b += HV
++            p_a += HV
+ 
+ 
+ def fused_sigmoid_gating_delta_rule_update(
+@@ -200,11 +229,17 @@ def fused_sigmoid_gating_delta_rule_update(
+     use_qk_l2norm_in_kernel: bool = False,
+     is_kda: bool = False,
+     beta_scale: float = 1.0,
++    strided_qkv: bool = False,
+ ):
+     """
+     Fused triton implementation of sigmoid gating delta rule update.
+     This function uses a single fused kernel that combines both sigmoid gating
+     computation and the recurrent delta rule update for better performance.
++
++    meow E006b: `strided_qkv=True` (not with `is_kda`) reads q/k/v
++    (B, T, heads, dim) and a/b (..., T, HV) through their token and head
++    strides, so views into the packed conv output and ba projection need no
++    copies. A last-dim stride other than 1 is still copied. False: upstream.
+     """
+     B, T, H, K, V = *k.shape, v.shape[-1]
+     HV = v.shape[2]
+@@ -242,17 +277,32 @@ def fused_sigmoid_gating_delta_rule_update(
+     else:
+         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
+ 
++    strided = strided_qkv and not is_kda
++    if strided:
++        q, stride_q_token, stride_q_head = _qkv_strides(q)
++        k, stride_k_token, stride_k_head = _qkv_strides(k)
++        v, stride_v_token, stride_v_head = _qkv_strides(v)
++        a, stride_a_token, stride_a_head = _ab_strides(a)
++        b, stride_b_token, stride_b_head = _ab_strides(b)
++    else:
++        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
++        a, b = a.contiguous(), b.contiguous()
++        # Unused by the kernel when STRIDED is False.
++        stride_q_token = stride_q_head = stride_k_token = stride_k_head = 0
++        stride_v_token = stride_v_head = 0
++        stride_a_token = stride_a_head = stride_b_token = stride_b_head = 0
++
+     grid = (NK, NV, N * HV)
+     fused_sigmoid_gating_delta_rule_update_kernel[grid](
+         A_log=A_log,
+-        a=a.contiguous(),
+-        b=b.contiguous(),
++        a=a,
++        b=b,
+         dt_bias=dt_bias,
+         beta=beta,
+         threshold=threshold,
+-        q=q.contiguous(),
+-        k=k.contiguous(),
+-        v=v.contiguous(),
++        q=q,
++        k=k,
++        v=v,
+         o=o,
+         h0=initial_state,
+         ht=final_state,
+@@ -260,6 +310,16 @@ def fused_sigmoid_gating_delta_rule_update(
+         ssm_state_indices=ssm_state_indices,
+         num_accepted_tokens=num_accepted_tokens,
+         scale=scale,
++        stride_q_token=stride_q_token,
++        stride_q_head=stride_q_head,
++        stride_k_token=stride_k_token,
++        stride_k_head=stride_k_head,
++        stride_v_token=stride_v_token,
++        stride_v_head=stride_v_head,
++        stride_a_token=stride_a_token,
++        stride_a_head=stride_a_head,
++        stride_b_token=stride_b_token,
++        stride_b_head=stride_b_head,
+         N=N,
+         T=T,
+         B=B,
+@@ -277,8 +337,32 @@ def fused_sigmoid_gating_delta_rule_update(
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+         BETA_SCALE=beta_scale,
+         IS_KDA=is_kda,
++        STRIDED=strided,
+         num_warps=num_warps,
+         num_stages=num_stages,
+     )
+     o = o.squeeze(0)
+     return o, final_state
++
++
++def _qkv_strides(t: torch.Tensor) -> tuple[torch.Tensor, int, int]:
++    """(B, T, heads, dim) -> tensor, token stride, head stride (meow E006b).
++
++    The kernel reads one unit-stride row of `dim` per (token, head) and
++    addresses token `bos` of the flattened B*T axis, so B > 1 needs the
++    batch stride to equal T token strides.
++    """
++    if (
++        t.ndim != 4
++        or t.stride(-1) != 1
++        or (t.shape[0] > 1 and t.stride(0) != t.shape[1] * t.stride(1))
++    ):
++        t = t.contiguous()
++    return t, t.stride(1), t.stride(2)
++
++
++def _ab_strides(t: torch.Tensor) -> tuple[torch.Tensor, int, int]:
++    """(..., T, HV) gate inputs -> tensor, token stride, head stride."""
++    if t.ndim < 2 or t.stride(-1) != 1 or (t.ndim > 2 and t.shape[0] > 1):
++        t = t.contiguous()
++    return t, t.stride(-2), t.stride(-1)

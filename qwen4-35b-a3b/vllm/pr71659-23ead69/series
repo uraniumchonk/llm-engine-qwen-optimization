@@ -1,0 +1,26 @@
+# vLLM PR #71659 head 23ead69 (merge base 40455be); apply in this order
+E065a-gdn-mtp-no-pdl.patch
+E065b-dflash2-taps.patch
+E006a-in-proj-ba-small-m.patch
+E006b-gdn-spec-views.patch
+E006c-small-m-custom-op.patch
+E043-small-m-fast-reduce.patch
+E044-dflash-lm-head-quant.patch
+E045-mtp-local-argmax.patch
+E046-fast-text-embeds.patch
+E047-gdn-short-prefill-recurrent.patch
+E058-tp-rank0-bcast.patch
+E066-ple-async-reader.patch
+E067-dense-skinny-gemm.patch
+E068-moe-small-m.patch
+E069-moe-det-align.patch
+E070-moe-fused.patch
+E071-dense-epilogue.patch
+E072-ple-cache-overlap.patch
+E074-moe-fused-v2.patch
+E075-dense-l2-prefetch.patch
+E077-qwen4-serving.patch
+E080-decode-idle.patch
+E081-moe-fused-v3.patch
+E083-agent-turn.patch
+E084-retained-state-evict.patch

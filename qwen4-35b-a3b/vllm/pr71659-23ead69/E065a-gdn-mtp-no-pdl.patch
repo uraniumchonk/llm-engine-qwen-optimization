@@ -1,0 +1,30 @@
+From 3f8e5a8e66ec5380ca85012b18a7f9e65a6241d7 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E065a: pass enable_pdl to fused_gdn_decode_post_conv_mtp only
+ when it is set
+
+The PR head's wrapper always passes enable_pdl; the precompiled vLLM library of the merge base
+(40455be), which we run with this tree, has no such argument. PDL is an SM90+ feature, so on SM86
+the argument is always unset and is now left out.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E065a.
+---
+ vllm/_custom_ops.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/_custom_ops.py b/vllm/_custom_ops.py
+index 2a69952..f693f78 100644
+--- a/vllm/_custom_ops.py
++++ b/vllm/_custom_ops.py
+@@ -3032,7 +3032,9 @@ def fused_gdn_decode_post_conv_mtp(
+         scale,
+         norm_eps,
+         output_gate_activation,
+-        enable_pdl,
++        # meow sm86: the precompiled .so of the merge base has no enable_pdl
++        # argument; pass it only when it is set (SM90+ only).
++        *((enable_pdl,) if enable_pdl else ()),
+     )
+     return out
+ 
