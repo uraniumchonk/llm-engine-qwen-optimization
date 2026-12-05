@@ -170,8 +170,9 @@ Answers that memory gets wrong on this stack, all measured:
 - "Without NVLink, GeForce cards have no P2P, so turn custom all-reduce off." Our RTX 3090s
   have no NVLink bridge and run P2P at about 26 GB/s per direction through a PCIe switch, with
   NVIDIA's open kernel modules plus the GeForce P2P patch. On Qwen4-35B-A3B, PCIe IPC
-  all-reduce ran 10–15% above P2P off at 1 request (2026-12-04). Check `nvidia-smi topo -p2p r`
-  first; [hardware/pcie-p2p.md](hardware/pcie-p2p.md).
+  all-reduce ran 10–15% above P2P off at 1 request (2026-12-04). The reverse also happened:
+  memory-modded RTX 3080 20GB cards with a 256 MiB BAR1 reported peer access, then copied zeros or
+  hung NCCL. Check `nvidia-smi topo -p2p r` and BAR1 first; [hardware/pcie-p2p.md](hardware/pcie-p2p.md).
 - "Custom all-reduce runs on four GPUs." vLLM disables it on more than two PCIe-only GPUs.
 - "Speculative decoding always helps." Four prose streams on vLLM 0.33.0 ran 168.5 tok/s
   with DFlash2 and 240.8 tok/s without (E006).

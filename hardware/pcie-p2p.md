@@ -33,7 +33,9 @@ NVLink, measure your machine first (see "Check your machine" below).
    BIOS and a VBIOS that declares it). A card with a 256 MiB BAR1 passed a P2P copy test and
    then hung NCCL (trap 2 below).
 
-Not measured here: P2P through a CPU root complex without a switch, other GeForce generations,
+Not measured here: P2P through a CPU root complex without a switch on cards with a large BAR1
+(our only root-complex attempt used 256 MiB BAR1 cards, see the last section), other GeForce
+generations,
 other drivers, NVLink.
 
 ## Transport (2026-09-16, four RTX 3090, driver 610.43.02 open + P2P patch)
@@ -75,10 +77,13 @@ nvidia-smi topo -p2p r      # OK between the GPUs = the driver grants peer reads
 grep "Open Kernel Module" /proc/driver/nvidia/version     # present = open module loaded
 nvidia-smi -q | grep "GSP Firmware Version"               # a version number, not N/A
 nvidia-smi -q | grep -A1 "BAR1 Memory Usage"              # Total: tens of GiB, not 256 MiB
+sudo lspci -vvv -s <gpu> | grep -A2 "Resizable BAR"       # supported sizes past 256MB
 ```
 
 - `p2pBandwidthLatencyTest` from cuda-samples: P2P on should read far above P2P off (ours: 26.3
-  vs 10–11 GB/s).
+  vs 10–11 GB/s). A bandwidth number alone is not proof: run `simpleP2P` (it compares the data)
+  and start one NCCL all-reduce. Our 256 MiB BAR1 cards printed bandwidth while copying zeros
+  (last section).
 - vLLM start log: with P2P the all-reduce backends include `CUSTOM` (and
   `FLASHINFER_PCIE_IPC` when its switch is set); `Using ['PYNCCL']` alone means no P2P.
 - A path through the CPU root complex (`NODE`, `PHB`, `SYS` in `topo -m`) behaves differently
@@ -130,3 +135,36 @@ Rollback: copy the backed-up `.ko*` files back into `updates/dkms/`, `depmod -a`
 5. **The open module always runs GSP.** It ignores `NVreg_EnableGpuFirmware=0`; on our machine the
    stock module with that option ran without GSP and without P2P (trap 1). GSP errors (Xid 120, for example) need GSP
    to be running, so when you compare two crashes, check which module was loaded in each.
+
+## Cards that did not get P2P here: memory-modded RTX 3080 20GB (2026-07)
+
+Before the RTX 3090s, the same machine ran three RTX 3080 20GB cards sold as memory-modded
+(PCI `10DE:2206`, subsystem `10DE:146D`, VBIOS `94.02.27.00.14`, board project G132-0020) with
+the same patched open module 610.43.02. They never ran P2P correctly.
+
+- **BAR1 stayed at 256 MiB.** The cards' Resizable BAR capability listed 64, 128 and 256 MB
+  only. One card alone in a CPU x16 slot read the same, so the limit sat in the card, not in
+  the board or the slot split. NVIDIA's Resizable BAR firmware updater for Linux answered
+  "Unsupported by this tool, contact card vendor".
+- **No 20 GB VBIOS with Resizable BAR was found (2026-07-23).** All 8 public RTX 3080 20GB
+  entries on TechPowerUp's VGA BIOS database had the Resizable BAR flag off, including a
+  Colorful `94.02.27.00.2B` that a forum post said had it on. The ROM is signed, so turning the
+  flag on by hand means re-signing it, which we could not do (2026-07-20).
+- **On a CPU slot split (x4/x4/x4, `PHB`), 2026-07-15:** `canAccessPeer` was 1 on every pair
+  and `nvidia-smi topo -p2p r` read OK; `simpleP2P` failed its data check with all zeros,
+  `cudaMemcpyPeer` returned wrong data, and the bandwidth test still printed about
+  6.3–6.7 GB/s. The kernel log showed the two driver asserts of trap 2 (`kern_bus.c:298`,
+  `kern_bus_gm200.c:89`). Copies staged through host memory were correct.
+- **Behind the PCIe switch (`PXB`), 2026-07-23:** `p2pBandwidthLatencyTest` read 16.9 GB/s with
+  P2P on against 11.1 GB/s off (latency about 1.2 vs 17 µs). vLLM TP2 with NCCL P2P and custom
+  all-reduce on stopped after NCCL init in two starts (the first showed no progress for 4 minutes). With
+  `NCCL_P2P_DISABLE=1` and `--disable-custom-all-reduce` it started in 85 s, so those cards
+  served without P2P.
+
+Both cases on this machine where the patched module granted peer access and then failed had a
+256 MiB BAR1: these 3080 20GB cards, and the ASUS RTX 3090 in its Q-mode BIOS (trap 2). Both
+logged the same two asserts (on the 3080s read on 2026-07-15; the kernel log of 2026-07-23 was not
+read). Our reading, not isolated by a single-variable test: the patched module
+needs a large BAR1 for its peer mapping. With a 32 GiB BAR1 on the same switch and driver the
+RTX 3090s pass the data check (transport section). Other modded cards (RTX 4090 48 GB, RTX 2080
+Ti 22 GB, and so on) are not measured here; read their BAR1 and its supported sizes first.
