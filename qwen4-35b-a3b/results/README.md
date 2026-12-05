@@ -74,12 +74,14 @@ token stands in for n1.
 | realjob | 281.6 / 252.4 | 103.8* / 264.0 | 203.7* / 453.8 | 291.7 / 501.7 |
 | mixed | 164.7 / 419.9 | 123.5* / 393.8 | 258.1* / 661.7 | 299.6 / 787.6 |
 | prose | 129.6 / 285.8 | 124.2* / 399.3 | 267.2* / 626.4 | 260.2 / 693.1 |
-| chitchat | 106.2 / 202.8 | 114.2* / 344.2 | 146.9 / 524.0 | 238.1 / 473.3 |
+| chitchat | 106.2 / 202.8 | 114.2* / 344.2 | 224.5* / 524.0 | 238.1 / 473.3 |
 
 - The 35B full set is faster than the 27B on prose, mixed, chitchat and realjob at both levels,
   and slower on numeric and on code at 1 stream. Its code outputs stopped at 86–87 tokens (EOS).
 - The DFlash2 column carries neither E070–E081 nor LMCache, and its drafter is the public one,
   not trained on our traffic; it is not a like-for-like comparison with the full set.
+- Correction 2026-12-05: the DFlash2 chitchat n1 cell first read 146.9, an average of one
+  stream's decode value and the other repeat's aggregate stand-in; 224.5* is the aggregate for both repeats.
 - realjob and chitchat use our own records (see the method page), so those two rows are not
   reproducible outside our machine.
 
