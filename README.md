@@ -61,7 +61,10 @@ MTP 2 stays even across prompt types (238–335 tok/s). The 27B's DFlash2 drafte
 Clone the repo and point your agent at [`AGENTS.md`](AGENTS.md):
 
 ```text
-Read AGENTS.md and port this to my machine.
+Read AGENTS.md, what is this? is it safe?
+```
+```
+Port this, make no mistake. 
 ```
 
 [`AGENTS.md`](AGENTS.md) enforces three guardrails before touching anything:
