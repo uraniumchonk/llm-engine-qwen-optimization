@@ -71,6 +71,17 @@ are about to touch, then the layers directly above and below it.
    vs FlashInfer PCIe IPC 3.30 µs per 80 KB call (E022). Read before changing the
    tensor-parallel size, the all-reduce backend or the GPU topology.
 
+8. **Qwen4-35B-A3B (MoE, PLE table, MTP)** -> the
+   [model README](../../qwen4-35b-a3b/README.md) and its cards. What differs from the
+   layers above: 256 routed experts (8 per token) at M ≤ 32 per step, where the upstream
+   path is a chain of small launches (fused into one kernel by E070, E074, E081); BF16 dense
+   layers are the largest kernel class at one request (E067, E071); a 20.48 GB FP8 n-gram
+   table (PLE) is read from NVMe every step, and the read is hidden behind layer 0 with no
+   stream synchronize (E066, E072), which measured the same as holding the table in pinned
+   RAM; MTP 2 drafts with the model's own head instead of a separate drafter (DFlash2 was
+   faster on numeric prompts and slower at 2–8 requests, results page). The new KV group API
+   of the PR (GDN, PLE, QSA, indexer and MTP groups) needs LMCache E078.
+
 ## Related
 
 - Step breakdown with all tables: [step-anatomy.md](../../qwen3.8-27b/results/step-anatomy.md).

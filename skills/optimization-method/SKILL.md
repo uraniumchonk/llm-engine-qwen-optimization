@@ -94,6 +94,12 @@ Loop back from step 2 or 3 with the next largest item. Our order of gains is the
   the patch against the new tag's untouched files, apply it with zero fuzz, and
   re-measure. The old folder's patches and numbers stay as they are; carried-over
   numbers stay labelled with the version they were measured on.
+- 2026-12-04/05, Qwen4-35B-A3B: the same loop ran E065–E085 on an unreleased PR head. Three
+  additions held: measure the "true baseline" (no patches, speculation off) and the
+  settings a third party publishes for the same model, in the same window as the candidate;
+  on a MoE model measure the rerun floor before judging any quality difference (E069);
+  merge experiments into one candidate and re-measure the merged set before deploying (step
+  at one request 7.49 ms merged against 7.47 ms for the last separate stage; results page).
 
 ## Records
 

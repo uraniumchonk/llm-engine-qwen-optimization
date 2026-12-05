@@ -19,7 +19,16 @@ the repo root.
   `site-packages` of the installed wheel, or a source checkout at the tag.
 - vLLM and LMCache are separate folders; apply each to its own package. Our production
   runs [vllm/v0.33.0](../../qwen3.8-27b/vllm/v0.33.0/README.md) together with
-  [lmcache/v0.5.6](../../qwen3.8-27b/lmcache/v0.5.6/README.md).
+  [lmcache/v0.5.6](../../qwen3.8-27b/lmcache/v0.5.6/README.md) for the 27B, and
+  [vllm/pr71659-23ead69](../../qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) with
+  [lmcache/v0.5.6](../../qwen4-35b-a3b/lmcache/v0.5.6/README.md) for Qwen4-35B-A3B.
+- A `pr<N>-<sha7>` folder targets an unreleased pull-request head: `UPSTREAM` holds the full
+  commit id, and the tree root is a source checkout at that commit (we ran it on the
+  precompiled library of the PR's merge base; E065a exists for that). Its switches are in
+  the model README and on the cards, not in the tables of section 3.
+- A `series` line may be a relative path into another model's folder (the 35B LMCache
+  series starts with the 27B patches). Keep both folders; `apply.sh` and
+  `check-upstream.sh` follow the path.
 - LMCache 0.5.6 under torch 2.14: the PyPI wheel's CUDA extension fails to import and
   LMCache falls back to plain torch copies. Build 0.5.6 from the PyPI sdist against your
   torch first, then apply the patches to that install (error text in the LMCache card).

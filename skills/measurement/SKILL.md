@@ -6,7 +6,8 @@ description: Load before you time a decode step, compare two builds or switches,
 # Measurement
 
 These rules produced every number in
-[qwen3.8-27b/results](../../qwen3.8-27b/results/README.md). They were written for one
+[qwen3.8-27b/results](../../qwen3.8-27b/results/README.md) and
+[qwen4-35b-a3b/results](../../qwen4-35b-a3b/results/README.md). They were written for one
 model with a speculative drafter on a two-GPU rig; the definitions transfer, our numbers
 do not. Write each result as a measured sentence: what, setup, n, date, range.
 
@@ -17,6 +18,10 @@ do not. Write each result as a measured sentence: what, setup, n, date, range.
    inter-token latency (`server_itl_ms`). With several requests the drafts counter sums
    over requests, so `step_ms_wall` is per request-step; take the engine step from
    `server_itl_ms` or from CPU timestamps. Without speculation only `server_itl_ms` exists.
+   From a concurrency sweep, step = 1000 × (1 + accepted per step) ÷ per-stream decode tok/s
+   of the 1-request level. Use one definition for a whole table: on Qwen4-35B-A3B
+   (2026-12-05) two rungs of our step ladder had divided by aggregate tok/s, which includes
+   time to first token, and read 7.9 and 7.66 ms instead of 7.67 and 7.47 ms.
 2. **Default conditions.** `step_probe.py --types code,prose,mixed --max-tokens 300
    --conc 1`, `ignore_eos`, thinking off. `--sampling greedy` (temperature 0) compares step
    times. `--sampling prod` omits the temperature so the server's own sampling defaults
@@ -52,6 +57,14 @@ do not. Write each result as a measured sentence: what, setup, n, date, range.
    instance and KL 4.42e-4 over 915 tokens on the live server. Compare two builds only
    on the same kind of instance ([validation](references/validation.md)). The prefill
    `dump`/`cmp` mode does not reach kernels that only run at small M.
+   Mixture-of-experts targets need their own floor. On Qwen4-35B-A3B (2026-12-04/05) the same
+   request sent alone three times to one server matched in 0 of 560 prompt positions
+   (KL(top-5) mean 5.6e-2 to 6.1e-2), and two server starts differed by chat KL(top-5) 0.014 to
+   0.026: upstream Marlin MoE alignment orders routes with an atomic counter. Measure the
+   rerun floor with the same tool and token ids as the patch check (two starts of the same
+   build), and compare a patch with it, not with the dense-model levels above; a switch that
+   makes repeats identical (E069 `VLLM_MEOW_MOE_DET_ALIGN=1`) separates the MoE order from
+   the rest.
 
 ## A/B procedure
 

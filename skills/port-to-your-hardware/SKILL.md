@@ -85,6 +85,14 @@ Card details for every patch, including the "Keep when porting" lines:
 [vllm/v0.28.0](../../qwen3.8-27b/vllm/v0.28.0/README.md),
 [lmcache/v0.5.6](../../qwen3.8-27b/lmcache/v0.5.6/README.md).
 
+Qwen4-35B-A3B patches ([cards](../../qwen4-35b-a3b/vllm/pr71659-23ead69/README.md)): the
+fused MoE kernels (E070, E074, E081) are compiled with `-arch=sm_86` and laid out for 82 SMs
+and this model's expert shapes; the dense GEMM plans (E067) were measured per (N, K, M) on one
+RTX 3090. On another GPU or model, re-measure the plans and re-tune the kernels, or leave the
+switches unset. E066/E072 assume the PLE table on a disk with fast 4 KiB random reads; with
+enough host RAM, upstream `cpu_offload` measured the same speed for us. E065a is needed only
+on the merge base's precompiled library.
+
 ## 3. Where to start, top down
 
 1. Baseline on your rig: spec step, no-spec step, tokens per step per prompt type, KV
@@ -104,7 +112,8 @@ Card details for every patch, including the "Keep when porting" lines:
    validation by class in [measurement](../measurement/SKILL.md).
 
 What does not transfer: our step times, KV pools, KL values (measure your own noise
-floor), LMCache L2 directories (layout-specific), compile caches.
+floor; on a MoE model also your rerun floor between server starts, see
+[measurement](../measurement/SKILL.md) rule 8), LMCache L2 directories (layout-specific), compile caches.
 
 Not tried on our rig: locked memory clocks. 2026-11-28 correction: "power limits above
 250 W" and "unlocking the half-rate tensor mode" are superseded. GPU0/1 run at 300 W since
