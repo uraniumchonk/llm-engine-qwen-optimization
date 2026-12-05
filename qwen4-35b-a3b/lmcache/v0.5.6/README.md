@@ -22,6 +22,10 @@ Server flags we run: `--chunk-size 1088 --separate-object-groups --l1-size-gb 48
 side uses `LMCacheMPConnector` with `kv_load_failure_policy: recompute` (an upstream vLLM option;
 the default `fail` ends the request with an internal error when a retrieve fails).
 
+Python: LMCache 0.5.6 declares `requires-python = ">=3.10,<3.14"` (0.5.7 is the first tag that
+allows 3.14). We build and run it with Python 3.12.3; the series is untested on later LMCache
+versions.
+
 ## How the series was made and checked (2026-12-05)
 
 - Base: the LMCache 0.5.6 package files we run; the 12 existing files the series touches equal the

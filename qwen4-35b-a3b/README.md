@@ -10,7 +10,7 @@ Agents start at [`AGENTS.md`](../AGENTS.md). All experiments and measured tables
 
 - **Model:** Qwen4-35B-A3B — 40 layers (`10 × (3 GDN + 1 QSA)`), 256 routed experts (8 routed + 1 shared active per token), 10M-row PLE n-gram table, 1 MTP layer.
   - Checkpoint: [`Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE`](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) — routed experts INT4 (`compressed-tensors`, group 32), PLE table FP8 (20.48 GB), everything else BF16.
-- **Machine:** 2× RTX 3090 (`sm_86`), tensor parallel 2 over PCIe (no NVLink); PLE table read from an NVMe SSD.
+- **Machine:** 2× RTX 3090 (`sm_86`), tensor parallel 2 over PCIe with peer-to-peer on (no NVLink bridge: a PCIe switch between the cards and NVIDIA's open kernel modules with the GeForce P2P patch, [hardware/pcie-p2p.md](../hardware/pcie-p2p.md)); PLE table read from an NVMe SSD.
 
 Why these patches exist for this setup:
 
@@ -27,7 +27,7 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 | Engine | Folder | Patches | Status |
 |---|---|---|---|
-| **vLLM PR #71659**<br>*(head 23ead69)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | • Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New: E066–E075, E077, E080, E081, E083, E084 *(25 patches)* | Production<br>*(since 2026-12-05)* |
+| **vLLM PR #71659**<br>*(head 23ead69)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | • Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New: E066–E075, E077, E080, E081, E083, E084<br>• Fix: E091, not in the production build *(26 patches)* | Production<br>*(since 2026-12-05)* |
 | **LMCache 0.5.6** | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | • 27B set: E014, E030, E033, E034, E062<br>• New: E041, E078, E084, E085 *(9 patches)* | Production<br>*(since 2026-12-05)* |
 
 ### Summary of measured results (2026-12-05)
@@ -50,10 +50,11 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 
 | Component | Configuration |
 |---|---|
-| **GPUs** | 2× RTX 3090 (sm_86), TP2 over PCIe (no NVLink)<br>Same machine and GPU settings as [Qwen3.8-27B test rig](../qwen3.8-27b/README.md#test-rig) |
+| **GPUs** | 2× RTX 3090 (sm_86), TP2 over PCIe, no NVLink bridge<br>Same machine and GPU settings as [Qwen3.8-27B test rig](../qwen3.8-27b/README.md#test-rig) |
+| **GPU interconnect** | Both cards in x16 slots of a PCIe Gen4 switch (Broadcom PEX88096), `nvidia-smi topo` PXB; P2P OK, about 26 GB/s per direction<br>Driver 610.43.02, NVIDIA open kernel modules with the GeForce P2P patch ([hardware/pcie-p2p.md](../hardware/pcie-p2p.md)) |
 | **CPU / RAM** | Ryzen 9 5900X, 125 GB |
 | **Storage** | PLE table files on a separate PCIe 4.0 NVMe SSD;<br>rest of checkpoint on another NVMe |
-| **Engine stack** | vLLM PR #71659 tree on the merge base's precompiled library<br>PyTorch 2.14.0+cu132, FlashInfer 0.7.6 |
+| **Engine stack** | vLLM PR #71659 tree on the merge base's precompiled library<br>PyTorch 2.14.0+cu132, FlashInfer 0.7.6, Python 3.12.3<br>CUDA 13 toolkit for JIT builds from NVIDIA's pip wheels (`nvidia-cuda-nvcc`, `nvidia-cuda-runtime` 13.2, installed under `nvidia/cu13`) |
 | **KV connector** | LMCacheMPConnector (kv_both, kv_load_failure_policy: recompute) |
 | **LMCache L2** | nixl_store_dynamic (POSIX, direct I/O)<br>Production L1 48 GB *(measurements used a 40 GB test server)* |
 
@@ -91,7 +92,7 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 **vLLM process:**
 
 ```bash
-# PCIe all-reduce
+# PCIe all-reduce (needs P2P between the cards: nvidia-smi topo -p2p r)
 VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1
 NCCL_P2P_DISABLE=0
 NCCL_P2P_LEVEL=PXB
@@ -139,11 +140,51 @@ LMCACHE_MEOW_SYNC_EVICT=1
 
 > Our production engine also carries unpublished changes; none of them was switched on in the measurements on the results page. Measurements are single runs or two interleaved runs per arm on this rig under the dates given; same-config runs differ by up to about ±5% per level.
 
+
+### Before you change these for your machine
+
+What we measured on this rig for the settings readers change first (2026-12-04 and 12-05):
+
+- **P2P and the PCIe all-reduce.** These cards have no NVLink bridge and run P2P over a PCIe
+  switch. On the PR tree without our patches (MTP 1, one run per level), FlashInfer PCIe IPC
+  all-reduce ran 10–15% above `NCCL_P2P_DISABLE=1` + `--disable-custom-all-reduce` at 1 request
+  and 12.5–30.7% above it at 4, 6, 12, 16 and 24 requests (54.6% at 8, where the P2P-off arm read
+  below its own 6-request level). Run `nvidia-smi topo -p2p r` before you turn either
+  off; how our GeForce cards get P2P: [hardware/pcie-p2p.md](../hardware/pcie-p2p.md).
+- **KV cache dtype.** FP8 KV grew the pool from 343,188 to 563,055 tokens and ran 5.6–8.8% slower
+  at 1–8 requests ([results](results/README.md#speed-against-the-baselines-2026-12-05-one-window-one-run-per-level));
+  we run BF16 KV.
+- **MTP depth.** MTP 3 ran 224.99 / 350.15 / 611.56 / 852.87 tok/s against MTP 2's 232.18 /
+  372.75 / 635.00 / 1,001.93 at 1/2/4/8 requests (2026-12-04, PR tree with E045–E047, E058 and
+  E066, one window, one run per level). Depths 5–8 stop at an upstream assert on the QSA
+  draft-token ring (vLLM issue #54552 and fix PR #54912, both open on 2026-12-05).
+- **`--prefix-cache-retention-interval`.** vLLM requires a multiple of the scheduler block size
+  and prints both numbers when it is not. vLLM set the attention block to 1,088 tokens with BF16
+  KV and 2,176 with FP8 KV here; 4352 is a multiple of both.
+- **PLE table on NVMe or in RAM.** On this rig (Ryzen 9 5900X, 12 cores; WD SN850X), NVMe with
+  E066 + E072 matched pinned host RAM within the run spread
+  ([results](results/README.md#ple-table-on-nvme-vs-in-ram-2026-12-05-two-runs-per-arm)). The
+  reader goes through the OS page cache (buffered `pread`), and `VLLM_MEOW_PLE_THREADS` counts
+  threads per process (32 × 2 TP ranks = 64 here). Not tested: fewer CPU cores, other SSDs, a
+  host short of free RAM. A reader with an 8-core CPU reported pinned RAM 13–22% faster than
+  NVMe at 1–4 requests (Reddit comment, 2026-12-05; GPU model, SSD and switch settings not
+  stated).
+- **Python and LMCache.** LMCache 0.5.6 declares `requires-python = ">=3.10,<3.14"`; 0.5.7 is
+  the first tag that allows 3.14. Our LMCache patches are tested on 0.5.6 with Python 3.12.3 only.
+- **`libcudart.so` for JIT builds.** NVIDIA's CUDA 13 runtime pip wheel (`nvidia-cuda-runtime`,
+  installed under `nvidia/cu13`) ships `libcudart.so.13` without an unversioned `libcudart.so`. FlashInfer's JIT link of its sampling module failed with
+  `cannot find -lcudart` (2026-12-04); we added `lib/libcudart.so -> libcudart.so.13` and
+  `lib64 -> lib` inside `nvidia/cu13` of our venv. E070's build needed the same link until E091
+  (2026-12-05), which links the versioned library from its own cache.
+- **A newer vLLM.** PR #71659 merged as `937ab38` on 2026-12-04. On that commit's files, 24 of
+  the 26 patches apply with zero fuzz; E083 and E084 conflict (apply check only, 2026-12-05).
+
 ---
 
 ## Checked on 2026-12-05
 
 - **vLLM:** 25-patch series applies with zero fuzz to a clean checkout of `23ead69` and to GitHub's files at that commit (`check-upstream.sh`: 25/25 OK). The result equals our candidate tree in all 61 modified files under `vllm/`, apart from one unpublished experiment and comment-only rewrites ([details](vllm/pr71659-23ead69/README.md)).
+  - 2026-12-05 evening: E091 added (26 patches, `check-upstream.sh` 26/26 OK); our candidate tree carries the same change.
 - **LMCache:** 9-patch series applies with zero fuzz to `v0.5.6` (`check-upstream.sh`: 9/9 OK) and equals our candidate tree apart from three comment lines.
 - **Production match:** the candidate trees are the ones our production engine was frozen from on 2026-12-05.
 - **Not checked:** a source build of the vLLM tree; `kv_probe` (the 27B KV checksum test) on this model.
