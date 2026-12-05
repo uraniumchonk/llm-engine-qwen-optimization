@@ -1,0 +1,753 @@
+From 455af08e8cb41acc1f0a4d4e86217fff8f0beb94 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E078: LMCache for vLLM's new KV cache group API
+ (Qwen4-35B-A3B on PR #71659)
+
+Registers caches from the new KVCacheGroup API (GDN and PLE state = one-block recurrent window,
+QSA raw-key ring = scratch, the rest attention), gives E014 its checkpoint roles on those groups,
+and builds state stores from the boundary-state offers vLLM hands over in the scheduler output.
+Old-API groups (Qwen3.8-27B on vLLM 0.33.0) take the unchanged path. No switch.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E078.
+---
+ .../integration/vllm/kv_cache_group_edits.py  |  77 ++++++-
+ lmcache/integration/vllm/kv_cache_groups.py   |  38 +++-
+ .../integration/vllm/lmcache_mp_connector.py  | 211 ++++++++++++++++--
+ lmcache/integration/vllm/meow_checkpoint.py   |  18 ++
+ lmcache/integration/vllm/meow_vllm_groups.py  | 167 ++++++++++++++
+ 5 files changed, 490 insertions(+), 21 deletions(-)
+ create mode 100644 lmcache/integration/vllm/meow_vllm_groups.py
+
+diff --git a/lmcache/integration/vllm/kv_cache_group_edits.py b/lmcache/integration/vllm/kv_cache_group_edits.py
+index b10da92..4ef04f0 100644
+--- a/lmcache/integration/vllm/kv_cache_group_edits.py
++++ b/lmcache/integration/vllm/kv_cache_group_edits.py
+@@ -45,11 +45,40 @@ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+     KVCacheSpec,
+     KVCacheSpecKind,
+-    get_kv_cache_spec_kind,
+ )
+ import torch
+ 
++try:
++    # Third Party
++    from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
++except ImportError:  # E078: vLLM PR #71659 tree (kind lives in the manager)
++
++    def get_kv_cache_spec_kind(spec: KVCacheSpec) -> KVCacheSpecKind:
++        """Kind of a new-API leaf spec from its class.
++
++        New-API specs carry no sliding-window/chunked/sink class; such layers
++        report FULL_ATTENTION here, which the edits treat alike
++        (``_SUBPAGEABLE_ATTENTION_KINDS``).
++        """
++        kind = spec_kind_name(spec)
++        if kind == "mamba":
++            return KVCacheSpecKind.MAMBA
++        if kind == "mla":
++            return KVCacheSpecKind.MLA_ATTENTION
++        if kind == "attention":
++            return KVCacheSpecKind.FULL_ATTENTION
++        return KVCacheSpecKind.UNKNOWN
++
+ # First Party
++from lmcache.integration.vllm.meow_vllm_groups import (
++    group_is_cross_attention,
++    group_is_mamba,
++    group_is_scratch,
++    group_layer_specs,
++    group_mamba_prefix_caching,
++    is_managed_group,
++    spec_kind_name,
++)
+ from lmcache.logging import init_logger
+ from lmcache.v1.gpu_connector.kv_format.contiguity import (
+     attempt_permute_to_contiguous_view,
+@@ -152,6 +181,19 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
+         return
+     unsupported: list[str] = []
+     for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
++        if is_managed_group(group):
++            # E078 new API: the manager is the kind; scratch groups (ring
++            # buffers, non-transferable) are never stored and pass.
++            if group_is_scratch(group):
++                continue
++            if group_is_cross_attention(group):
++                unsupported.append(f"group {group_idx}: CrossAttentionManager")
++            elif group_is_mamba(group) and not group_mamba_prefix_caching(group):
++                unsupported.append(
++                    f"group {group_idx}: MambaManager without prefix caching "
++                    "(no per-block state snapshots to reuse)"
++                )
++            continue
+         for spec in _leaf_specs(group.kv_cache_spec):
+             kind = get_kv_cache_spec_kind(spec)
+             if kind == KVCacheSpecKind.CROSS_ATTENTION:
+@@ -626,6 +668,26 @@ class _SubpagedMLAAttentionViewEdit(KVCacheGroupEdit):
+         return kv_cache.view(shape)
+ 
+ 
++def _logical_to_physical_attention_view(
++    kv_cache: RegisteredKVCache, layout_hints: LayoutHints
++) -> RegisteredKVCache:
++    """E078: re-order a new-API attention view to LMCache's rank-4 order.
++
++    vLLM's PR #71659 tree hands every layer a logical ``[B, H, N, C]`` view
++    (``create_kv_cache_views``) whatever the physical layout. LMCache reads a
++    rank-4 cache as ``[NB, BS, NH, CS]`` under NHD/BLNHC and
++    ``[NB, NH, BS, CS]`` under HND/BLHNC, so under NHD/BLNHC the two middle
++    axes are swapped back to physical order (a pure permute of the same
++    storage; for one KV head it only relabels the axes). Other ranks and
++    HND/BLHNC pass unchanged.
++    """
++    if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim != 4:
++        return kv_cache
++    if layout_hints.get("kv_layout", "none") not in ("NHD", "BLNHC"):
++        return kv_cache
++    return kv_cache.permute(0, 2, 1, 3)
++
++
+ # Rule registry, in match priority order.
+ _EDITS: tuple[KVCacheGroupEdit, ...] = (
+     _MambaUnifiedViewEdit(),
+@@ -669,14 +731,23 @@ def apply_kv_cache_group_edits(
+     edited = dict(kv_caches)
+     counts: Counter[str] = Counter()
+     for group in kv_cache_config.kv_cache_groups:
+-        per_layer_specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
++        managed = is_managed_group(group)
++        if managed and group_is_scratch(group):
++            continue  # E078: never transferred (e.g. the QSA raw-key ring)
++        layer_specs = group_layer_specs(group)
+         for name in group.layer_names:
+-            spec = per_layer_specs[name] if per_layer_specs else group.kv_cache_spec
++            spec = layer_specs[name]
+             for edit in _EDITS:
+                 if edit.matches(spec, kv_caches[name]):
+                     edited[name] = edit.apply(spec, kv_caches[name], layout_hints)
+                     counts[edit.name] += 1
+                     break
++            if managed and not group_is_mamba(group):
++                # After the rules: they read the logical [B, H, N, C] order.
++                view = _logical_to_physical_attention_view(edited[name], layout_hints)
++                if view is not edited[name]:
++                    edited[name] = view
++                    counts["logical-bhnc-attention-view"] += 1
+     logger.info(
+         "KV cache group edits applied: %s",
+         dict(counts) if counts else "none",
+diff --git a/lmcache/integration/vllm/kv_cache_groups.py b/lmcache/integration/vllm/kv_cache_groups.py
+index 385fbf2..be1841d 100644
+--- a/lmcache/integration/vllm/kv_cache_groups.py
++++ b/lmcache/integration/vllm/kv_cache_groups.py
+@@ -13,6 +13,14 @@ if TYPE_CHECKING:
+     from lmcache.v1.gpu_connector.utils import LayoutHints
+ 
+ # First Party
++from lmcache.integration.vllm.meow_vllm_groups import (
++    group_block_size,
++    group_is_scratch,
++    group_mamba_prefix_caching,
++    group_sliding_window,
++    group_tokens_per_block as group_tokens_per_block_e078,
++    is_managed_group,
++)
+ from lmcache.logging import init_logger
+ from lmcache.v1.multiprocess.group_view import EngineGroupInfo
+ 
+@@ -117,6 +125,19 @@ def _resolve_per_layer_sw_sizes(
+     """
+     per_layer_sw_size = [-1] * num_layers
+     for group in vllm_groups:
++        if is_managed_group(group):
++            # E078 new API: the manager carries the kind. A prefix-caching
++            # Mamba group is a one-block window, like align mode.
++            if group_is_scratch(group):
++                continue
++            if group_mamba_prefix_caching(group):
++                window = group_block_size(group)
++            else:
++                window = group_sliding_window(group)
++            if window > 0:
++                for name in group.layer_names:
++                    per_layer_sw_size[layer_to_idx[name]] = window
++            continue
+         spec = getattr(group, "kv_cache_spec", None)
+         if spec is None:
+             continue
+@@ -196,6 +217,11 @@ def _resolve_per_layer_recurrent(
+     """
+     per_layer_recurrent = [False] * num_layers
+     for group in vllm_groups:
++        if is_managed_group(group):
++            if group_mamba_prefix_caching(group) and not group_is_scratch(group):
++                for name in group.layer_names:
++                    per_layer_recurrent[layer_to_idx[name]] = True
++            continue
+         spec = getattr(group, "kv_cache_spec", None)
+         if spec is None:
+             continue
+@@ -325,7 +351,11 @@ def create_engine_group_infos_from_vllm(
+     layer_index_groups = [
+         [layer_to_idx[name] for name in group.layer_names]
+         for group in vllm_groups
+-        if not is_scratch_spec(group.kv_cache_spec)
++        if not (
++            group_is_scratch(group)
++            if is_managed_group(group)
++            else is_scratch_spec(group.kv_cache_spec)
++        )
+     ]
+ 
+     # CacheBlend fused-aux (presence-gated): the pool joins detection as
+@@ -356,8 +386,10 @@ def create_engine_group_infos_from_vllm(
+             # this group's paged chunks (block IDs); the physical slot count
+             # per chunk is discovered later from the registered tensors.
+             # Under DCP the two diverge (see get_tokens_per_block).
+-            group_tokens_per_block[engine_group_id] = get_tokens_per_block(
+-                group.kv_cache_spec, dcp_size
++            group_tokens_per_block[engine_group_id] = (
++                group_tokens_per_block_e078(group, dcp_size)
++                if is_managed_group(group)
++                else get_tokens_per_block(group.kv_cache_spec, dcp_size)
+             )
+             if group_tokens_per_block[engine_group_id] == 0:
+                 continue
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index 0c5a890..96e944d 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Standard
+-from collections.abc import Iterable
++from collections.abc import Iterable, Sequence
+ from typing import TYPE_CHECKING, Any
+ import math
+ import os
+@@ -69,6 +69,15 @@ from lmcache.integration.vllm.meow_checkpoint import (
+     meow_ckpt_k_from_env,
+     roles_from_kv_cache_groups,
+ )
++from lmcache.integration.vllm.meow_vllm_groups import (
++    describe_groups,
++    group_is_scratch,
++    group_mamba_prefix_caching,
++    is_managed_group,
++)
++from lmcache.integration.vllm.meow_vllm_groups import (
++    group_tokens_per_block as group_tokens_per_block_e078,
++)
+ from lmcache.integration.vllm.lazy_offload_manager import LazyOffloadManager
+ from lmcache.integration.vllm.lmcache_mp_metadata import (
+     LMCacheMPConnectorMetadata,
+@@ -238,6 +247,10 @@ def _iter_kv_cache_specs(kv_cache_config: "KVCacheConfig | None") -> Iterable[An
+     if kv_cache_config is None:
+         return
+     for group in kv_cache_config.kv_cache_groups:
++        if is_managed_group(group):  # E078 new vLLM API
++            if not group_is_scratch(group):
++                yield from group.kv_cache_specs.values()
++            continue
+         group_spec = group.kv_cache_spec
+         per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
+         if isinstance(per_layer_specs, dict):
+@@ -246,6 +259,61 @@ def _iter_kv_cache_specs(kv_cache_config: "KVCacheConfig | None") -> Iterable[An
+             yield group_spec
+ 
+ 
++def _e078_mamba_prefix_group_indices(
++    kv_cache_config: "KVCacheConfig | None",
++) -> tuple[int, ...]:
++    """E078: indices of new-API Mamba groups with prefix caching (GDN, PLE).
++
++    Old-API configs (the 27B) return ``()``, so every E078 branch is off.
++    """
++    groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
++    return tuple(
++        i
++        for i, g in enumerate(groups)
++        if is_managed_group(g)
++        and group_mamba_prefix_caching(g)
++        and not group_is_scratch(g)
++    )
++
++
++def _e078_has_mamba_prefix_groups(kv_cache_config: "KVCacheConfig | None") -> bool:
++    return bool(_e078_mamba_prefix_group_indices(kv_cache_config))
++
++
++def e078_fill_state_block_ids(
++    block_ids: list[list[int]],
++    state_groups: Sequence[int],
++    offers: "dict[int, dict[int, int]]",
++    group_tokens_per_block: Sequence[int],
++    start: int,
++    end: int,
++) -> tuple[int, int]:
++    """E078: put each state group's offered block at its chunk positions.
++
++    Position ``p`` of a state group in ``[start, end)`` covers tokens
++    ``[p * tpb, (p + 1) * tpb)`` and is stored from the block vLLM offered
++    for the state after exactly ``(p + 1) * tpb`` tokens; a boundary vLLM
++    did not retain gets the null block (the server skips an all-null
++    object-group chunk under ``--separate-object-groups``). Mutates
++    ``block_ids`` in place.
++
++    Returns:
++        ``(used, missing)``: positions filled from an offer, nulled.
++    """
++    used = missing = 0
++    for g in state_groups:
++        tpb = group_tokens_per_block[g]
++        group_offers = offers.get(g, {})
++        ids = []
++        for boundary in range(start + tpb, end + 1, tpb):
++            block_id = group_offers.get(boundary, 0)
++            used += block_id != 0
++            missing += block_id == 0
++            ids.append(block_id)
++        block_ids[g] = ids
++    return used, missing
++
++
+ def get_group_tokens_per_block(
+     vllm_config: VllmConfig,
+     kv_cache_config: "KVCacheConfig | None",
+@@ -273,7 +341,10 @@ def get_group_tokens_per_block(
+         else ()
+     )
+     return [
+-        get_tokens_per_block(group.kv_cache_spec, dcp_size) for group in groups
++        group_tokens_per_block_e078(group, dcp_size)
++        if is_managed_group(group)
++        else get_tokens_per_block(group.kv_cache_spec, dcp_size)
++        for group in groups
+     ] or [vllm_config.cache_config.block_size * dcp_size]
+ 
+ 
+@@ -410,7 +481,9 @@ def validate_mamba_step_alignment(
+         ValueError: If Mamba groups have inconsistent block sizes or
+             ``max_num_batched_tokens < block_size``.
+     """
+-    if getattr(vllm_config.cache_config, "mamba_cache_mode", "none") != "align":
++    if getattr(
++        vllm_config.cache_config, "mamba_cache_mode", "none"
++    ) != "align" and not _e078_has_mamba_prefix_groups(kv_cache_config):
+         return
+     mamba_block_sizes = {
+         spec.block_size
+@@ -609,7 +682,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             vllm_config, kv_cache_config
+         )
+         mamba_cache_mode = getattr(vllm_config.cache_config, "mamba_cache_mode", "none")
+-        self._reserve_last_token_for_lookup = mamba_cache_mode in ("align", "all")
++        # E078: on the new vLLM API a prefix-caching Mamba group has align
++        # semantics; its store ids come from boundary-state offers.
++        self._e078_state_groups = _e078_mamba_prefix_group_indices(kv_cache_config)
++        self._reserve_last_token_for_lookup = mamba_cache_mode in (
++            "align",
++            "all",
++        ) or bool(self._e078_state_groups)
+         scheduler_block_size = get_vllm_scheduler_block_size(
+             vllm_config, kv_cache_config
+         )
+@@ -748,6 +827,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
+             )
+             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
++            # E078: per request, per state group, boundary tokens -> block id
++            # from vLLM's boundary_state_offloads (new API only).
++            self._e078_offers: dict[str, dict[int, dict[int, int]]] = {}
++            self._e078_stats = {"offers": 0, "used": 0, "missing": 0, "dropped": 0}
+             # Worker events aggregated per step, awaiting take_events().
+             self._kv_cache_events: list[KVCacheEvent] = []
+             # E062 (upstream LMCache #5938): requests whose request_finished
+@@ -813,6 +896,19 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         # the engine's base block size when no group metadata is available
+         # (single non-hybrid group).
+         self._group_tokens_per_block = group_tokens_per_block
++        # E078: state groups take no part in the store bound or slicing;
++        # their ids are filled from boundary offers after the op is built.
++        self._e078_store_tpb = [
++            0 if i in self._e078_state_groups else tpb
++            for i, tpb in enumerate(group_tokens_per_block)
++        ]
++        if self._e078_state_groups:
++            logger.info(
++                "E078 new vLLM KV cache API: groups %s; state groups %s store "
++                "from boundary-state offers",
++                describe_groups(kv_cache_config),
++                list(self._e078_state_groups),
++            )
+         cached_spans = [span for span in group_tokens_per_block if span > 0]
+         if not cached_spans or min(group_tokens_per_block) < 0:
+             raise ValueError(
+@@ -1525,6 +1621,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         self._delay_free_req_ids = set()
+ 
+         self._process_retrieve_requests(metadata)
++        if self._e078_state_groups:
++            self._e078_ingest_offers(scheduler_output)
+         self._process_new_requests(scheduler_output, metadata)
+         self._process_cached_requests(scheduler_output, metadata)
+ 
+@@ -1724,6 +1822,91 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+     ##############################
+     # Helper functions
+     ##############################
++    def _e078_ingest_offers(self, scheduler_output: SchedulerOutput) -> None:
++        """E078: record this step's boundary-state offers per request.
++
++        vLLM drains offers every step (``take_boundary_state_offloads``);
++        each names the exact block holding the state after
++        ``boundary_tokens`` tokens. Offers of a request that finished or was
++        preempted this step are dropped (its blocks may be reallocated), as
++        vLLM's own connectors do. Sub-block (partial-tail) boundaries cannot
++        land on the chunk grid and are ignored.
++        """
++        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
++        offloads = getattr(block_state, "boundary_state_offloads", None) or {}
++        gone = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
++        gone |= set(getattr(scheduler_output, "finished_req_ids", None) or ())
++        for req_id in gone:
++            self._e078_offers.pop(req_id, None)
++        stats = self._e078_stats
++        for req_id, entries in offloads.items():
++            if req_id in gone or req_id not in self.request_trackers:
++                stats["dropped"] += len(entries)
++                continue
++            per_req = self._e078_offers.setdefault(req_id, {})
++            for group_id, block_id, boundary in entries:
++                tpb = (
++                    self._group_tokens_per_block[group_id]
++                    if 0 <= group_id < len(self._group_tokens_per_block)
++                    else 0
++                )
++                if (
++                    group_id not in self._e078_state_groups
++                    or block_id == 0
++                    or tpb <= 0
++                    or boundary <= 0
++                    or boundary % tpb
++                ):
++                    stats["dropped"] += 1
++                    continue
++                per_req.setdefault(group_id, {})[boundary] = block_id
++                stats["offers"] += 1
++
++    def _e078_get_store_metadata(self, tracker, lmcache_tokens_per_chunk: int):
++        """``GetStoreMetadata``; on the new API state-group ids come from offers."""
++        if not self._e078_state_groups:
++            return LMCacheMPRequestMetadata.GetStoreMetadata(
++                tracker,
++                lmcache_tokens_per_chunk,
++                self._group_tokens_per_block,
++                save_decode_cache=self._save_decode_cache,
++            )
++        r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
++            tracker,
++            lmcache_tokens_per_chunk,
++            self._e078_store_tpb,
++            save_decode_cache=self._save_decode_cache,
++        )
++        if r_meta is None:
++            return None
++        op = r_meta.op
++        offers = self._e078_offers.get(tracker.request_id, {})
++        used, missing = e078_fill_state_block_ids(
++            op.block_ids,
++            self._e078_state_groups,
++            offers,
++            self._group_tokens_per_block,
++            op.start,
++            op.end,
++        )
++        # Boundaries at or below the stored range are never needed again.
++        for group_offers in offers.values():
++            for boundary in [b for b in group_offers if b <= op.end]:
++                del group_offers[boundary]
++        stats = self._e078_stats
++        stats["used"] += used
++        stats["missing"] += missing
++        logger.debug(
++            "E078 store req=%s [%d,%d) state ids used=%d null=%d totals=%s",
++            tracker.request_id,
++            op.start,
++            op.end,
++            used,
++            missing,
++            stats,
++        )
++        return r_meta
++
+     def _apply_meow_checkpoint(self, r_meta, tracker):
+         """Null non-checkpoint GDN and drafter block ids on a store op.
+ 
+@@ -1785,11 +1968,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             if not self._can_store:
+                 continue
+ 
+-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+-                request_tracker,
+-                lmcache_tokens_per_chunk,
+-                self._group_tokens_per_block,
+-                save_decode_cache=self._save_decode_cache,
++            r_meta = self._e078_get_store_metadata(
++                request_tracker, lmcache_tokens_per_chunk
+             )
+             r_meta = self._apply_meow_checkpoint(r_meta, request_tracker)
+             if r_meta is not None:
+@@ -1813,7 +1993,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+ 
+             # Update block ids
+             new_block_ids = cached_reqs.new_block_ids[idx] or ()
+-            if request_id not in cached_reqs.resumed_req_ids:
++            # The new vLLM API re-sends resumed requests as new requests and
++            # has no ``resumed_req_ids``.
++            if request_id not in getattr(cached_reqs, "resumed_req_ids", ()):
+                 request_tracker.append_block_ids(
+                     new_block_ids, self._mamba_relocation_window
+                 )
+@@ -1826,11 +2008,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             if not self._can_store:
+                 continue
+ 
+-            r_meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+-                request_tracker,
+-                lmcache_tokens_per_chunk,
+-                self._group_tokens_per_block,
+-                save_decode_cache=self._save_decode_cache,
++            r_meta = self._e078_get_store_metadata(
++                request_tracker, lmcache_tokens_per_chunk
+             )
+ 
+             r_meta = self._apply_meow_checkpoint(r_meta, request_tracker)
+@@ -1929,6 +2108,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             # state, i.e., PREFETCHING
+             if tracker.state != LMCacheMPRequestState.PREFETCHING:
+                 self.request_trackers.pop(request_id)
++                getattr(self, "_e078_offers", {}).pop(request_id, None)
+                 if self.lazy_offload:
+                     # The recreated tracker restarts at token zero, so its
+                     # manager discards overlapping buffered metadata.
+@@ -1949,6 +2129,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         This should be called when a request is finished to prevent memory leak.
+         """
+         # Clean up request tracker
++        getattr(self, "_e078_offers", {}).pop(request_id, None)
+         if self.request_trackers.pop(request_id, None):
+             logger.debug(
+                 "[KVConnector] Cleaned up request_tracker for request %s",
+diff --git a/lmcache/integration/vllm/meow_checkpoint.py b/lmcache/integration/vllm/meow_checkpoint.py
+index 972861f..0801693 100644
+--- a/lmcache/integration/vllm/meow_checkpoint.py
++++ b/lmcache/integration/vllm/meow_checkpoint.py
+@@ -40,6 +40,14 @@ class GroupRole:
+     window_tokens: int = 0
+ 
+ 
++# First Party
++from lmcache.integration.vllm.meow_vllm_groups import (
++    group_is_scratch,
++    group_mamba_prefix_caching,
++    is_managed_group,
++)
++
++
+ def meow_ckpt_k_from_env(raw: str | None = None) -> int:
+     """Return ``LMCACHE_MEOW_CKPT_K``.
+ 
+@@ -107,6 +115,16 @@ def roles_from_kv_cache_groups(groups: object) -> list[GroupRole]:
+     """
+     roles: list[GroupRole] = []
+     for group in groups or ():
++        if is_managed_group(group):
++            # E078 new vLLM API: the manager is the kind. A Mamba group with
++            # prefix caching is GDN (align semantics); scratch never stores.
++            if group_is_scratch(group):
++                roles.append(GroupRole(_SCRATCH))
++            elif group_mamba_prefix_caching(group):
++                roles.append(GroupRole(_GDN))
++            else:
++                roles.append(GroupRole(_ATTENTION))
++            continue
+         leaves = _leaf_specs(group)
+         if _is_scratch(leaves):
+             roles.append(GroupRole(_SCRATCH))
+diff --git a/lmcache/integration/vllm/meow_vllm_groups.py b/lmcache/integration/vllm/meow_vllm_groups.py
+new file mode 100644
+index 0000000..89e9977
+--- /dev/null
++++ b/lmcache/integration/vllm/meow_vllm_groups.py
+@@ -0,0 +1,167 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E078: KV cache group access for both vLLM KV cache APIs.
++
++Old API (vLLM <= 0.33, the live 27B): ``KVCacheGroupSpec`` with one
++``kv_cache_spec`` (possibly ``UniformTypeKVCacheSpecs``), the kind encoded in
++the spec class (``FullAttentionSpec``, ``SlidingWindowSpec``, ...), Mamba
++snapshot semantics in ``MambaSpec.mamba_cache_mode``.
++
++New API (vLLM PR #71659 tree, 0.35 dev, the Qwen4 candidate): ``KVCacheGroup``
++with ``kv_cache_specs`` (layer -> spec), a ``manager_config`` whose
++``manager_cls`` is the kind (``FullAttentionManager``, ``MambaManager``,
++``CircularBufferManager`` ...), ``prefix_cacheable`` / ``enable_kv_transfer``
++on the group, and Mamba prefix caching in ``MambaManager.Params``
++(``enable_prefix_caching``); ``mamba_cache_mode`` is gone. With prefix caching a
++Mamba group keeps align semantics: block-table slot p holds the state after
++exactly (p + 1) * block_size tokens (vllm/v1/core/sched/scheduler.py
++``_mamba_block_aligned_split``).
++
++Every helper returns the old-API answer unchanged for old-API groups, so the
++27B path keeps its behaviour. Checks are by attribute and class name so this
++module imports without vLLM.
++"""
++
++# Future
++from __future__ import annotations
++
++# Standard
++from typing import Any
++
++
++def is_managed_group(group: Any) -> bool:
++    """Whether ``group`` is a new-API ``KVCacheGroup`` (manager_config + specs)."""
++    return hasattr(group, "manager_config") and isinstance(
++        getattr(group, "kv_cache_specs", None), dict
++    )
++
++
++def config_is_managed(kv_cache_config: Any) -> bool:
++    """Whether a ``KVCacheConfig`` uses the new group API."""
++    groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
++    return any(is_managed_group(g) for g in groups)
++
++
++def _mro_names(obj_or_cls: Any) -> set[str]:
++    cls = obj_or_cls if isinstance(obj_or_cls, type) else type(obj_or_cls)
++    return {c.__name__ for c in cls.__mro__}
++
++
++def group_layer_specs(group: Any) -> dict[str, Any]:
++    """Layer name -> leaf spec, for either API."""
++    if is_managed_group(group):
++        return dict(group.kv_cache_specs)
++    spec = group.kv_cache_spec
++    per = getattr(spec, "kv_cache_specs", None)
++    return {n: (per[n] if isinstance(per, dict) else spec) for n in group.layer_names}
++
++
++def group_manager_name(group: Any) -> str:
++    """New API: the manager class name; old API: ``""``."""
++    if not is_managed_group(group):
++        return ""
++    return group.manager_config.manager_cls.__name__
++
++
++def group_is_mamba(group: Any) -> bool:
++    """New API: managed by ``MambaManager`` (or a subclass)."""
++    if not is_managed_group(group):
++        return False
++    return "MambaManager" in _mro_names(group.manager_config.manager_cls)
++
++
++def group_mamba_prefix_caching(group: Any) -> bool:
++    """New API: a Mamba group whose manager keeps per-block state snapshots."""
++    return group_is_mamba(group) and bool(
++        getattr(group.manager_config.params, "enable_prefix_caching", False)
++    )
++
++
++def group_is_scratch(group: Any) -> bool:
++    """New API: a group that no prefix hit can restore (ring buffers, groups
++    excluded from KV transfer). Old API: answered by the caller's spec check."""
++    if not is_managed_group(group):
++        return False
++    return not (
++        bool(getattr(group, "prefix_cacheable", True))
++        and bool(getattr(group, "enable_kv_transfer", True))
++    )
++
++
++def group_is_sliding(group: Any) -> bool:
++    """New API: managed by ``SlidingWindowManager`` (or a subclass)."""
++    if not is_managed_group(group):
++        return False
++    return "SlidingWindowManager" in _mro_names(group.manager_config.manager_cls)
++
++
++def group_sliding_window(group: Any) -> int:
++    """New API: the sliding window of a sliding-window group, else -1."""
++    if not group_is_sliding(group):
++        return -1
++    return int(getattr(group.manager_config.params, "sliding_window", -1) or -1)
++
++
++def group_is_cross_attention(group: Any) -> bool:
++    if not is_managed_group(group):
++        return False
++    return "CrossAttentionManager" in _mro_names(group.manager_config.manager_cls)
++
++
++def group_block_size(group: Any) -> int:
++    if is_managed_group(group):
++        return int(group.block_size)
++    return int(group.kv_cache_spec.block_size)
++
++
++def group_tokens_per_block(group: Any, dcp_size: int) -> int:
++    """New-API twin of ``kv_cache_groups.get_tokens_per_block``.
++
++    Scratch groups cover no tokens (0). Attention blocks span
++    ``block_size * dcp_size`` tokens under DCP; Mamba state stays at
++    ``block_size``.
++    """
++    if group_is_scratch(group):
++        return 0
++    block_size = group_block_size(group)
++    if dcp_size <= 1 or group_is_mamba(group):
++        return block_size
++    return block_size * dcp_size
++
++
++def spec_kind_name(spec: Any) -> str:
++    """Kind of a new-API leaf spec from its class (the manager is not known
++    here): ``"mamba"``, ``"mla"``, ``"attention"`` or ``"unknown"``. New-API
++    specs carry no sliding-window class; callers needing it use the group."""
++    names = _mro_names(spec)
++    if "MambaSpec" in names:
++        return "mamba"
++    if "MLAAttentionSpec" in names:
++        return "mla"
++    if "AttentionSpec" in names:
++        return "attention"
++    return "unknown"
++
++
++def group_role(group: Any) -> str:
++    """E014 role of a new-API group: ``gdn`` (recurrent state), ``drafter``
++    (sliding window) or ``attention`` (everything else, scratch included)."""
++    if group_is_mamba(group):
++        return "gdn"
++    if group_is_sliding(group):
++        return "drafter"
++    return "attention"
++
++
++def describe_groups(kv_cache_config: Any) -> list[str]:
++    """One short line per group, for the registration log."""
++    out = []
++    for i, g in enumerate(getattr(kv_cache_config, "kv_cache_groups", ()) or ()):
++        specs = group_layer_specs(g)
++        kinds = sorted({spec_kind_name(s) for s in specs.values()})
++        out.append(
++            f"g{i}:{group_manager_name(g) or type(getattr(g, 'kv_cache_spec', g)).__name__}"
++            f"/bs{group_block_size(g)}/n{len(specs)}/{'+'.join(kinds)}"
++            f"{'/scratch' if group_is_scratch(g) else ''}"
++            f"{'/mamba-pc' if group_mamba_prefix_caching(g) else ''}"
++        )
++    return out

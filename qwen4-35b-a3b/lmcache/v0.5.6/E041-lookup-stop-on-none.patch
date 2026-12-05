@@ -1,0 +1,103 @@
+From 5936b1580ffcfa59914610e4d0470d5b0237695d Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E041: stop the check_lookup_result wait loop at the first
+ None status reply
+
+With LMCACHE_MEOW_LOOKUP_WAIT_MS > 0 (E033), the vLLM-side adapter no longer keeps polling after
+the server has answered None, so a lookup without a result costs no further RPCs or wait.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E041.
+---
+ .../vllm/vllm_multi_process_adapter.py        | 53 ++++++++++++++-----
+ 1 file changed, 40 insertions(+), 13 deletions(-)
+
+diff --git a/lmcache/integration/vllm/vllm_multi_process_adapter.py b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+index 309ad81..64f1f82 100644
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -754,6 +754,9 @@ class LMCacheMPSchedulerAdapter:
+         self._lookup_params: dict[
+             str, tuple[list[int], str, dict[str, Any] | None]
+         ] = {}
++        # E041: request_ids whose initial lookup wait budget has already been
++        # used (either L2 prefetch is in flight or the wait budget expired).
++        self._meow_wait_exhausted: set[str] = set()
+ 
+         self.model_name = model_name
+         self.parallel_strategy = parallel_strategy
+@@ -967,30 +970,51 @@ class LMCacheMPSchedulerAdapter:
+ 
+     @_lmcache_nvtx_annotate
+     def check_lookup_result(self, request_id: str) -> int | None:
+-        """E033b: with LMCACHE_MEOW_LOOKUP_WAIT_MS > 0, keep polling for up to
+-        that many milliseconds (waiting on the outstanding ack or status reply
+-        between polls) so a lookup that the server answers at once is admitted
+-        in this scheduler step instead of two steps later. 0 (default) polls
+-        once, as upstream.
++        """E033b + E041: with LMCACHE_MEOW_LOOKUP_WAIT_MS > 0, wait on the
++        initial LOOKUP ack and at most one QUERY_PREFETCH_STATUS round up to
++        that budget so a fast L1/local lookup is admitted in one scheduler step.
++        If any server answers None (L2 prefetch still running) or the budget
++        expires, mark the request exhausted and return None immediately so we
++        never spin-resend status RPCs or stall subsequent decode steps.
++        0 (default) polls once, as upstream.
+         """
+         if _MEOW_LOOKUP_WAIT_S <= 0:
+             return self._check_lookup_result_once(request_id)
++        exhausted = getattr(self, "_meow_wait_exhausted", None)
++        if exhausted is None:
++            exhausted = self._meow_wait_exhausted = set()
++        if request_id in exhausted:
++            return self._check_lookup_result_once(request_id)
+         deadline = time.monotonic() + _MEOW_LOOKUP_WAIT_S
++        waited_status = False
+         while True:
+             result = self._check_lookup_result_once(request_id)
+-            remaining = deadline - time.monotonic()
+-            if result is not None or remaining <= 0:
++            if result is not None:
++                exhausted.discard(request_id)
+                 return result
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                exhausted.add(request_id)
++                return None
+             ack = self._unacked_lookups.get(request_id)
+-            pending = (
+-                list(ack.futures.values())
+-                if ack is not None
+-                else [f for f, _ in self._lookup_status.get(request_id, {}).values()]
+-            )
++            if ack is not None:
++                pending = list(ack.futures.values())
++            else:
++                pending = [
++                    f for f, _ in self._lookup_status.get(request_id, {}).values()
++                ]
++                if not pending or waited_status:
++                    # A status reply already returned None (L2 prefetch still
++                    # running) or we already waited one status round: bail out
++                    # immediately and poll non-blocking on future steps.
++                    exhausted.add(request_id)
++                    return None
++                waited_status = True
+             for fut in pending:
+                 remaining = deadline - time.monotonic()
+                 if remaining <= 0:
+-                    break
++                    exhausted.add(request_id)
++                    return None
+                 fut.wait(timeout=remaining)
+ 
+     def _check_lookup_result_once(self, request_id: str) -> int | None:
+@@ -1127,6 +1151,9 @@ class LMCacheMPSchedulerAdapter:
+         self._finished_lookup_results.pop(request_id, None)
+         self._per_server_hits.pop(request_id, None)
+         self._lookup_params.pop(request_id, None)
++        exhausted = getattr(self, "_meow_wait_exhausted", None)
++        if exhausted is not None:
++            exhausted.discard(request_id)
+ 
+     def reset_cache(self) -> bool:
+         """Ask every backing LMCache server to best-effort clear idle cache.

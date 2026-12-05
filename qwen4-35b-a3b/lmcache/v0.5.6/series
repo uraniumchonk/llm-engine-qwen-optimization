@@ -1,0 +1,10 @@
+# The Qwen3.8-27B LMCache 0.5.6 set first (same files, by relative path), then the Qwen4-35B-A3B additions
+../../../qwen3.8-27b/lmcache/v0.5.6/E014-checkpoint-store.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E030-l2-index-disk-sync.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E033-local-skip-lookup.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E034-reserve-fallback-sync-evict.patch
+../../../qwen3.8-27b/lmcache/v0.5.6/E062-delay-free-only-stored.patch
+E041-lookup-stop-on-none.patch
+E078-qwen4-kv-groups.patch
+E084-report-stored-states.patch
+E085-retrieve-relock.patch

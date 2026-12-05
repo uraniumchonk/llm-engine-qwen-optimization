@@ -1,0 +1,150 @@
+From 49a2f67feab6a82e0ff059281580feb1e931e033 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E085: RETRIEVE relocks keys below the E033 local-skip floor
+ behind LMCACHE_MEOW_RETRIEVE_RELOCK=1
+
+When vLLM's local hit shrinks between lookup and admission, the RETRIEVE takes its own read lock
+on the keys E033 left unlocked (if still in L1), instead of failing with "Some keys not found
+during retrieve!". Server side. Off when unset.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E085.
+---
+ lmcache/v1/distributed/storage_manager.py     | 20 ++++++
+ .../modules/lmcache_driven_transfer.py        | 71 +++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+
+diff --git a/lmcache/v1/distributed/storage_manager.py b/lmcache/v1/distributed/storage_manager.py
+index 7092062..b18d911 100644
+--- a/lmcache/v1/distributed/storage_manager.py
++++ b/lmcache/v1/distributed/storage_manager.py
+@@ -1392,6 +1392,26 @@ class StorageManager:
+         checks = [m.memcheck() for m in self._l1_managers_by_id.values()]
+         return all(checks)
+ 
++    def meow_relock_l1(self, keys: list[ObjectKey]) -> set[ObjectKey]:
++        """E085: take one read lock on each key that is resident in the single L1.
++
++        Used by a RETRIEVE for keys its lookup did not lock (E033 local skip).
++        The caller releases exactly the returned keys, once each.
++
++        Args:
++            keys: Keys to lock for one reader.
++
++        Returns:
++            The keys that are now read-locked for the caller; absent keys are
++            left out.
++
++        Raises:
++            ValueError: More than one L1 is configured.
++        """
++        self._require_single_l1()
++        result = self._l1_manager.reserve_read(keys, 1)
++        return {k for k, (err, _) in result.items() if err == L1Error.SUCCESS}
++
+     def prepare_read_completion(
+         self,
+         keys: list[ObjectKey],
+diff --git a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+index 3a47871..e136ea0 100644
+--- a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
++++ b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+@@ -4,6 +4,7 @@
+ # Standard
+ from dataclasses import dataclass
+ from typing import Any, Sequence
++import os
+ import threading
+ import time
+ 
+@@ -54,6 +55,14 @@ import lmcache.lmcache_native as lmcache_native
+ 
+ logger = init_logger(__name__)
+ 
++# E085: with LMCACHE_MEOW_LOCAL_SKIP (E033) the lookup returns the read locks of
++# the leading chunks vLLM held at lookup time. If vLLM's local hit shrinks before
++# the request is admitted (its cached blocks evicted while the lookup was in
++# flight), the RETRIEVE starts below that floor and reads unlocked keys
++# ("Some keys not found during retrieve!"). =1: the RETRIEVE takes its own read
++# lock on those keys when they are still in L1. Unset: upstream behaviour.
++_MEOW_RETRIEVE_RELOCK = os.environ.get("LMCACHE_MEOW_RETRIEVE_RELOCK") == "1"
++
+ 
+ def get_layout_desc(
+     cache_context: BaseCacheContext,
+@@ -306,6 +315,57 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                 l1_owners=self._ctx.get_read_owners(key.request_id),
+             )
+ 
++    def _meow_relock_skipped(
++        self,
++        key: IPCCacheServerKey,
++        obj_keys_per_obj_group: list[list[ObjectKey]],
++        group_skips: list[int],
++        skipped_groups: set[int],
++    ) -> set[ObjectKey]:
++        """E085: read-lock the RETRIEVE keys that its lookup left unlocked.
++
++        E033 releases the lookup locks of chunks ``< meow_skip_chunks`` (vLLM
++        held them at lookup time). A RETRIEVE starting below that floor owns
++        no lock on those keys; take one per key here so the read and the
++        final ``finish_read_by_owner`` (one lock per key) balance exactly.
++
++        Returns:
++            Keys below the floor that are not resident in L1 (not locked).
++        """
++        session = self._ctx.session_manager.get(key.request_id)
++        skip = meow_skip_chunks(session)
++        start_chunk = key.start // self._ctx.chunk_size
++        if skip <= start_chunk:
++            return set()
++        storage_manager = self._ctx.storage_manager
++        if storage_manager.is_multi_l1:
++            logger.warning(
++                "E085 relock skipped for request %s: multi-L1 is not supported",
++                key.request_id,
++            )
++            return set()
++        need: list[ObjectKey] = []
++        for group, keys in enumerate(obj_keys_per_obj_group):
++            if group in skipped_groups:
++                continue
++            for idx in range(group_skips[group], len(keys)):
++                if start_chunk + idx < skip:
++                    need.append(keys[idx])
++        if not need:
++            return set()
++        locked = storage_manager.meow_relock_l1(need)
++        missing = {k for k in need if k not in locked}
++        logger.warning(
++            "E085 relock: request %s RETRIEVE starts at chunk %d below the E033 "
++            "skip floor %d; locked %d/%d keys still in L1",
++            key.request_id,
++            start_chunk,
++            skip,
++            len(locked),
++            len(need),
++        )
++        return missing
++
+     def context_entries_snapshot(self) -> dict[int, ContextEntry]:
+         """Return a shallow copy of the registry for iteration or status.
+ 
+@@ -1029,6 +1089,17 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
+                 if group not in skipped_groups
+                 for obj_key in keys[group_skips[group] :]
+             ]
++            if _MEOW_RETRIEVE_RELOCK and retained_keys:
++                # E085: lock the keys below the E033 skip floor for this
++                # RETRIEVE; keys no longer in L1 fail the read below and are
++                # left out of the release (this RETRIEVE holds no lock on them).
++                relock_missing = self._meow_relock_skipped(
++                    key, obj_keys_per_obj_group, group_skips, skipped_groups
++                )
++                if relock_missing:
++                    retained_keys = [
++                        k for k in retained_keys if k not in relock_missing
++                    ]
+             # Capture every retained lock before enqueuing GPU work, including
+             # groups that a later transfer failure may leave unvisited.
+             read_completion = self._ctx.storage_manager.prepare_read_completion(

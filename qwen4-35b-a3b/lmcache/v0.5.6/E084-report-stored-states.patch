@@ -1,0 +1,431 @@
+From e3d32fd57cfc201a8e891bb3fe0f7f919e234c78 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:00:00 +0800
+Subject: [PATCH] E084: report stored GDN/PLE state blocks to vLLM behind
+ LMCACHE_MEOW_EVICT_STORED=1
+
+Per store op, the scheduler-side connector records the state blocks it reads and reports them
+once the op is confirmed, so vLLM's E084 B3 can evict those states first. Off when unset.
+
+Card: qwen4-35b-a3b/lmcache/v0.5.6/README.md, E084.
+---
+ .../integration/vllm/lmcache_mp_connector.py  | 202 ++++++++++++++++++
+ .../vllm/vllm_multi_process_adapter.py        |  85 ++++++++
+ 2 files changed, 287 insertions(+)
+
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index 96e944d..7798111 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -151,6 +151,31 @@ logger = lmcache_init_logger(__name__)
+ # hit, and an LMCache server with the same switch does not load or lock the
+ # chunks below it (they still count toward the hit).
+ _MEOW_LOCAL_SKIP = os.environ.get("LMCACHE_MEOW_LOCAL_SKIP") == "1"
++# E084: report stored retained GDN/PLE boundary states to vLLM
++# (take_stored_boundary_states) so VLLM_MEOW_KV_EVICT_STORED=1 can evict them
++# first. Unset: nothing is recorded and the method returns [].
++_MEOW_EVICT_STORED = os.environ.get("LMCACHE_MEOW_EVICT_STORED") == "1"
++# E084: bound on reports waiting for vLLM to take them (vLLM drains every
++# step; the bound only matters when VLLM_MEOW_KV_EVICT_STORED is not set).
++_E084_READY_CAP = 1 << 16
++
++
++def _e084_writer_count(parallel_strategy) -> int:
++    """E084: workers that store KV, so send one receipt per store op."""
++    world = max(1, int(getattr(parallel_strategy, "vllm_world_size", 1) or 1))
++    try:
++        from dataclasses import replace as _replace
++
++        return max(
++            1,
++            sum(
++                1
++                for w in range(world)
++                if _replace(parallel_strategy, vllm_worker_id=w).is_kv_writer
++            ),
++        )
++    except Exception:  # noqa: BLE001
++        return world
+ 
+ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
+ _MAX_LCM_EXPANSION_FACTOR = 4
+@@ -936,6 +961,34 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         # Smallest token count aligned to every group's paged-chunk
+         # boundary; used to round down vLLM APC hit counts.
+         self._hit_alignment_tokens = math.lcm(*cached_spans)
++        # E084: (group, block id, boundary tokens) of the state blocks each
++        # submitted store op reads. They move to ``_e084_ready`` when every
++        # worker reports that op's store complete, or at the latest when the
++        # request's finished_sending arrives.
++        self._e084_on = _MEOW_EVICT_STORED and bool(self._e078_state_groups)
++        self._e084_inflight: dict[str, list[int]] = {}
++        self._e084_ready: list[tuple[int, int, int]] = []
++        # Per store op: request -> ops submitted; (request, op) -> its entries;
++        # "request\0op" -> workers that reported the op's store complete.
++        self._e084_seq: dict[str, int] = {}
++        self._e084_ops: dict[tuple[str, int], list[tuple[int, int, int]]] = {}
++        self._e084_done: dict[str, int] = {}
++        # (group, block) -> recorded ops not yet settled that read it, and the
++        # newest stored entry of such a block waiting for the others.
++        self._e084_refs: dict[tuple[int, int], int] = {}
++        self._e084_held: dict[tuple[int, int], tuple[int, int, int]] = {}
++        self._e084_workers = _e084_writer_count(parallel_strategy)
++        self._e084_stats = {
++            "recorded": 0, "stored": 0, "failed": 0, "unconfirmed": 0,
++            "dropped": 0, "reported": 0, "overflow": 0,
++        }
++        self._e084_log_at = 0.0
++        self._e084_logged: tuple = ()
++        if self._e084_on:
++            logger.info(
++                "E084 LMCACHE_MEOW_EVICT_STORED=1: stored state blocks are "
++                "reported to vLLM after the request's stores complete"
++            )
+         if self.role == KVConnectorRole.SCHEDULER:
+             # Chunk boundaries must land on every group's paged-chunk
+             # boundary so per-group block-id slicing stays aligned.
+@@ -1237,6 +1290,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+ 
+     def build_connector_worker_meta(self):
+         if not self.lazy_offload:
++            # E084: per store op receipts, keyed "request\0op" (op = this
++            # request's n-th store, in metadata order on every rank).
++            completed = (
++                self.worker_adapter.take_e084_completed()
++                if _MEOW_EVICT_STORED
++                else None
++            )
++            if completed:
++                return LMCacheMPWorkerMetadata(completed_store_requests=completed)
+             return None
+         completed_store_requests = self.worker_adapter.get_completed_store_requests()
+         failed_store_requests = self.worker_adapter.get_failed_store_requests()
+@@ -1654,6 +1716,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             # One aggregated batch per step keeps the workers' event order.
+             self._kv_cache_events.extend(kv_cache_events.aggregate().get_all_events())
+ 
++        if self._e084_on:
++            meta = connector_output.kv_connector_worker_meta
++            if not self.lazy_offload and isinstance(meta, LMCacheMPWorkerMetadata):
++                self._e084_op_completions(meta.completed_store_requests)
++            # Every worker has finished every store of these requests
++            # (vLLM aggregates finished_sending over the workers).
++            for request_id in connector_output.finished_sending or ():
++                self._e084_release(request_id)
++
+         if not self.lazy_offload:
+             return
+         meta = connector_output.kv_connector_worker_meta
+@@ -1728,8 +1799,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+ 
+         # Notify LMCache to end the session for this request
+         self.scheduler_adapter.end_session(request.request_id)
++        self._e084_seq.pop(request.request_id, None)
+         if delay_free:
+             self._delay_free_req_ids.add(request.request_id)
++        elif self._e084_on:
++            # No finished_sending will come: never report these (a store from
++            # before a preemption may still be reading them).
++            for seq in list(self._e084_inflight.get(request.request_id, ())):
++                self._e084_finish_op(request.request_id, seq, False, "dropped")
+         return delay_free, (return_params or None)
+ 
+     def request_finished_all_groups(
+@@ -1907,6 +1984,127 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         )
+         return r_meta
+ 
++    def _e084_record_store(self, request_id: str, op) -> None:
++        """E084: remember the state blocks this store op reads.
++
++        Position ``j`` of state group ``g`` holds the state after
++        ``op.start + (j + 1) * tokens_per_block[g]`` tokens (see
++        ``e078_fill_state_block_ids``); nulled positions (no offer, or not a
++        checkpoint chunk) are not stored and are skipped.
++        """
++        seq = self._e084_seq.get(request_id, 0) + 1
++        self._e084_seq[request_id] = seq
++        entries = []
++        for g in self._e078_state_groups:
++            tpb = self._group_tokens_per_block[g]
++            for j, block_id in enumerate(op.block_ids[g]):
++                if block_id:
++                    entries.append((g, block_id, op.start + (j + 1) * tpb))
++        self._e084_stats["recorded"] += len(entries)
++        if entries:
++            self._e084_ops[(request_id, seq)] = entries
++            self._e084_inflight.setdefault(request_id, []).append(seq)
++            for g, block_id, _ in entries:
++                key = (g, block_id)
++                self._e084_refs[key] = self._e084_refs.get(key, 0) + 1
++
++    def _e084_finish_op(
++        self, request_id: str, seq: int, stored: bool, reason: str
++    ) -> None:
++        """E084: settle one store op. Only a stored op's states are reported,
++        and a (group, block) only once no other unsettled op reads it; until
++        then the newest stored entry of that block waits in ``_e084_held``."""
++        self._e084_done.pop(f"{request_id}\0{seq}", None)
++        seqs = self._e084_inflight.get(request_id)
++        if seqs is not None and seq in seqs:
++            seqs.remove(seq)
++            if not seqs:
++                del self._e084_inflight[request_id]
++        entries = self._e084_ops.pop((request_id, seq), None)
++        if not entries:
++            return
++        self._e084_stats[reason] += len(entries)
++        for entry in entries:
++            key = (entry[0], entry[1])
++            left = self._e084_refs.get(key, 1) - 1
++            if stored:
++                self._e084_held[key] = entry
++            if left > 0:
++                self._e084_refs[key] = left
++                continue
++            self._e084_refs.pop(key, None)
++            held = self._e084_held.pop(key, None)
++            if held is None:
++                continue
++            if len(self._e084_ready) >= _E084_READY_CAP:
++                if not self._e084_stats["overflow"]:
++                    logger.warning(
++                        "E084: %d stored-state reports are waiting; is "
++                        "VLLM_MEOW_KV_EVICT_STORED=1 set? Dropping new ones.",
++                        len(self._e084_ready),
++                    )
++                self._e084_stats["overflow"] += 1
++                continue
++            self._e084_ready.append(held)
++            self._e084_stats["reported"] += 1
++
++    def _e084_release(self, request_id: str) -> None:
++        """E084: finished_sending arrived. Every op confirmed by receipts has
++        already been settled (receipts come no later than finished_sending,
++        and update_connector_output reads them first); what is left was not
++        confirmed (unhealthy drain, no receipt) and is never reported."""
++        for seq in list(self._e084_inflight.get(request_id, ())):
++            self._e084_finish_op(request_id, seq, False, "unconfirmed")
++
++    def _e084_op_completions(self, completed: dict[str, int]) -> None:
++        """E084: per-op store receipts from the workers: ``request\\0op`` when
++        a worker's store of that op succeeded, ``request\\0op\\0x`` when it
++        failed. An op counts as stored once every writer worker succeeded."""
++        for key, count in completed.items():
++            failed = key.endswith("\0x")
++            if failed:
++                key = key[:-2]
++            request_id, sep, seq_str = key.rpartition("\0")
++            if not sep or not seq_str.isdigit():
++                continue
++            seq = int(seq_str)
++            if (request_id, seq) not in self._e084_ops:
++                continue  # op without states, or already settled
++            if failed:
++                self._e084_finish_op(request_id, seq, False, "failed")
++                continue
++            done = self._e084_done.get(key, 0) + count
++            if done < self._e084_workers:
++                self._e084_done[key] = done
++                continue
++            self._e084_finish_op(request_id, seq, True, "stored")
++
++    def take_stored_boundary_states(self) -> list[tuple[int, int, int]]:
++        """E084: ``(group_id, block_id, boundary_tokens)`` of boundary states
++        whose store has completed since the last call (vLLM's
++        VLLM_MEOW_KV_EVICT_STORED=1 polls this each step). The block ids are
++        the ones vLLM offered; vLLM checks that each block still holds that
++        state before it acts. Empty unless LMCACHE_MEOW_EVICT_STORED=1.
++        """
++        ready = self._e084_ready
++        self._e084_ready = []
++        if self._e084_on:
++            now = time.monotonic()
++            if now - self._e084_log_at >= 60.0:
++                snap = tuple(self._e084_stats.values())
++                if snap != self._e084_logged:
++                    logger.info(
++                        "E084 stats %s ops=%d refs=%d held=%d workers=%d",
++                        self._e084_stats,
++                        len(self._e084_ops),
++                        len(self._e084_refs),
++                        len(self._e084_held),
++                        self._e084_workers,
++                    )
++                    self._e084_logged = snap
++                self._e084_log_at = now
++        return ready
++
+     def _apply_meow_checkpoint(self, r_meta, tracker):
+         """Null non-checkpoint GDN and drafter block ids on a store op.
+ 
+@@ -1979,6 +2177,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                 else:
+                     metadata.add_request_metadata(r_meta)
+                     request_tracker.store_scheduled = True
++                    if self._e084_on:
++                        self._e084_record_store(request_tracker.request_id, r_meta.op)
+ 
+     def _process_cached_requests(
+         self,
+@@ -2020,6 +2220,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                 else:
+                     metadata.add_request_metadata(r_meta)
+                     request_tracker.store_scheduled = True
++                    if self._e084_on:
++                        self._e084_record_store(request_tracker.request_id, r_meta.op)
+ 
+     def _report_block_allocation_deltas(
+         self,
+diff --git a/lmcache/integration/vllm/vllm_multi_process_adapter.py b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+index 64f1f82..605c328 100644
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -1491,6 +1491,18 @@ class LMCacheMPWorkerAdapter:
+ 
+         # Request futures
+         self.store_futures: dict[str, MessagingFuture[StoreResult]] = {}
++        # E084 (LMCACHE_MEOW_EVICT_STORED=1): a request's earlier store futures
++        # (with their events) still pending when a newer store replaced them
++        # in ``store_futures``. The request is reported finished only once all
++        # of them and the newest have completed; without the switch an earlier
++        # completion could report it while the newest store still reads.
++        self._e084_fix = os.environ.get("LMCACHE_MEOW_EVICT_STORED") == "1"
++        self._e084_older: dict[str, list[tuple[Any, Any]]] = {}
++        # Per-op receipts for the scheduler: request -> stores submitted, and
++        # request -> [(op, future)] not yet complete; "request\0op" -> 1.
++        self._e084_seq: dict[str, int] = {}
++        self._e084_pending: dict[str, list[tuple[int, Any]]] = {}
++        self._e084_completed: dict[str, int] = {}
+         # request_id -> (future, block_ids)
+         self.retrieve_futures: dict[
+             str, tuple[MessagingFuture[RetrieveResult], list[int]]
+@@ -1874,6 +1886,11 @@ class LMCacheMPWorkerAdapter:
+                 the IPC key.
+         """
+         self._ensure_heartbeat_started()
++        if self._e084_fix and not self.lazy_offload:
++            # E084: number every store op of the request, as the scheduler does,
++            # even when it is dropped below, so later receipts keep their op.
++            seq = self._e084_seq.get(request_id, 0) + 1
++            self._e084_seq[request_id] = seq
+ 
+         if not self.is_kv_writer:
+             # Non-writer ranks (MLA) never store anything.
+@@ -1915,6 +1932,15 @@ class LMCacheMPWorkerAdapter:
+             event,
+             self.blocks_in_chunk,
+         )
++        if self._e084_fix and not self.lazy_offload:
++            self._e084_pending.setdefault(request_id, []).append((seq, future))
++            previous = self.store_futures.get(request_id)
++            if previous is not None and not previous.query():
++                self._e084_older.setdefault(request_id, []).append(
++                    (previous, self.store_events.get(request_id))
++                )
++            # A newer store is pending: an earlier completion must not count.
++            self.finished_stores.discard(request_id)
+         self.store_futures[request_id] = future
+         if event is not None:
+             self.store_events[request_id] = event
+@@ -2106,6 +2132,53 @@ class LMCacheMPWorkerAdapter:
+         self._returned_finished.update(ret_stores)
+         return ret_stores
+ 
++    def _e084_poll_ops(self) -> None:
++        """E084: record per-op receipts for every completed store future."""
++        if not self.is_healthy:
++            # Stores dropped by the unhealthy drain: failure receipts.
++            for request_id, pending in self._e084_pending.items():
++                for seq, _future in pending:
++                    self._e084_completed[f"{request_id}\0{seq}\0x"] = 1
++            self._e084_pending.clear()
++            return
++        for request_id in list(self._e084_pending):
++            left = []
++            for seq, future in self._e084_pending[request_id]:
++                if future.query():
++                    try:
++                        ok = bool(future.result(timeout=60))
++                    except Exception:  # noqa: BLE001
++                        ok = False
++                    # A failed store gets a "\0x" receipt: its states stay.
++                    key = f"{request_id}\0{seq}" + ("" if ok else "\0x")
++                    self._e084_completed[key] = 1
++                else:
++                    left.append((seq, future))
++            if left:
++                self._e084_pending[request_id] = left
++            else:
++                del self._e084_pending[request_id]
++
++    def take_e084_completed(self) -> dict[str, int] | None:
++        """E084: per-op store receipts since the last call."""
++        if not self._e084_completed:
++            return None
++        completed = self._e084_completed
++        self._e084_completed = {}
++        return completed
++
++    def _e084_older_done(self, request_id: str) -> bool:
++        """E084: whether every earlier store future of the request is done."""
++        older = self._e084_older.get(request_id)
++        if not older:
++            return True
++        pending = [entry for entry in older if not entry[0].query()]
++        if pending:
++            self._e084_older[request_id] = pending
++            return False
++        del self._e084_older[request_id]
++        return True
++
+     @_lmcache_nvtx_annotate
+     def get_finished(
+         self, finished_req_ids_from_engine: set[str]
+@@ -2134,6 +2207,12 @@ class LMCacheMPWorkerAdapter:
+         """
+         if self.dispatcher is not None:
+             dispatch(self.dispatcher, "reclaim")
++        if self._e084_fix:
++            self._e084_poll_ops()
++            # No store op follows a request's engine finish; its pending
++            # futures keep their own op numbers.
++            for request_id in finished_req_ids_from_engine:
++                self._e084_seq.pop(request_id, None)
+ 
+         # If unhealthy, drain all pending futures immediately
+         if not self.is_healthy:
+@@ -2147,6 +2226,7 @@ class LMCacheMPWorkerAdapter:
+                 self.error_block_ids.update(r_block_ids)
+                 self._failed_request_ids.add(request_id)
+             self.store_futures.clear()
++            self._e084_older.clear()
+             self.retrieve_futures.clear()
+             self.store_events.clear()
+             self.retrieve_events.clear()
+@@ -2177,6 +2257,8 @@ class LMCacheMPWorkerAdapter:
+         for request_id, s_future in self.store_futures.items():
+             if not s_future.query():
+                 continue
++            if self._e084_older and not self._e084_older_done(request_id):
++                continue
+ 
+             s_result = s_future.result(timeout=60)
+             finished_stores.add(request_id)
+@@ -2281,6 +2363,7 @@ class LMCacheMPWorkerAdapter:
+                 self.error_block_ids.update(r_block_ids)
+                 self._failed_request_ids.add(request_id)
+             self.store_futures.clear()
++            self._e084_older.clear()
+             self.retrieve_futures.clear()
+             self.store_events.clear()
+             self.retrieve_events.clear()
+@@ -2307,6 +2390,8 @@ class LMCacheMPWorkerAdapter:
+         for request_id, s_future in self.store_futures.items():
+             if not s_future.query():
+                 continue
++            if self._e084_older and not self._e084_older_done(request_id):
++                continue
+ 
+             s_result = s_future.result(timeout=60)
+             finished_stores.add(request_id)
