@@ -2,7 +2,7 @@
 
 vLLM and LMCache patches for Qwen3.8-27B, a hybrid Gated DeltaNet (GDN) model, served
 with a DFlash2 speculative drafter. In our production since 2026-11-04 (E031 and E033 since 2026-11-13, E034 since 2026-11-14,
-patch set v2 = E042–E047, E052 and E053 since 2026-11-28, E058 since 2026-11-29, E062 since 2026-12-02).
+patch set v2 = E042–E047, E052 and E053 since 2026-11-28, E058 and E059 since 2026-11-29, E062 since 2026-12-02).
 
 Agents start at [AGENTS.md](../AGENTS.md). Every experiment behind these patches:
 [results](results/README.md); where a decode step's time goes:
@@ -43,7 +43,7 @@ enough detail to port it yourself.
 
 | Engine | Folder | Patches | Tested |
 |---|---|---|---|
-| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053; E058 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 since 2026-11-29) |
+| vLLM 0.33.0 | [`vllm/v0.33.0`](vllm/v0.33.0/README.md) | v1: E003, E005, E006a, E006b, E006c, E031; v2 adds E042, E043, E044, E045, E046, E047, E052, E053; E058; E059 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 and E059 since 2026-11-29) |
 | vLLM 0.28.0 | [`vllm/v0.28.0`](vllm/v0.28.0/README.md) | E003 | A/B on 2026-11-03 |
 | LMCache 0.5.6 | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | E014, E030, E033, E034, E062, plus kv_probe (test only) | in our production since 2026-11-04 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
 
@@ -62,12 +62,13 @@ enough detail to port it yourself.
 | E052 | The target's FlashInfer decode plan is built for every candidate page count before the sequence-length sync, and a GPU kernel selects the matching one | `VLLM_E052_PLAN_NO_WAIT=1` | decode step −0.47 to −0.52 ms at 16K to 128K context; output bitwise identical |
 | E053 | Marlin W4A16 GEMMs with M ≤ 8 launch with one block per group of whole output columns (extension library built from `ext/meow_wc/`) | `VLLM_MEOW_MARLIN_WC=1`, `VLLM_MEOW_MARLIN_LIB=<meow_wc.so>` | decode step −0.29 to −0.46 ms at 16K to 128K context |
 | E058 | TP rank 0's draft tokens and sampler results are broadcast to the other ranks, so a per-rank difference in the drafter's compiled RMSNorm cannot split the ranks' KV lengths | `VLLM_MEOW_TP_SAMPLE_BCAST=1` | +0.08 ms per step at 1 request; length desyncs 2 in 4 inconsistent-cache runs without it, 0 with it; reported as vllm-project/vllm#70528 |
+| E059 | Per-request removal of one refusal direction from every residual-stream write (x − a·r(rᵀx)), so one process serves a normal and an uncensored model name; direction file in [`vllm/v0.33.0/directions/`](vllm/v0.33.0/directions/) | `VLLM_MEOW_ABL_VEC=<file>`, then `vllm_xargs {"meow_abl": a}` per request | judge-rated refusal, English harmful (n 100) 91% → 12%; harmless KL(top-20) 0.0048; +0.28 to +0.33 ms per step with the switch loaded |
 | E014 | LMCache stores GDN and drafter state only at checkpoint chunks; attention KV is stored for every chunk | `LMCACHE_MEOW_CKPT_K=4` | L2 bytes −43% on our workload |
 | E033 | LMCache lookups count the chunks vLLM already holds without loading or locking them, and vLLM waits a few ms for the lookup answer instead of two scheduler steps | `LMCACHE_MEOW_LOCAL_SKIP=1` (server and vLLM), `LMCACHE_MEOW_LOOKUP_WAIT_MS=5` (vLLM) | request after a 10K-token store 152 → 66 ms and 433 → 0 MB read; 4 parallel agent chains: logged lookup 396 → 31 ms, TTFT p90 5.5 → 4.1 s |
 | E034 | LMCache keeps stored chunks in L1 (`--l2-store-policy default`); a failed L1 allocation evicts unlocked objects at once and retries, and a reservation that still fails shortens the hit to an earlier checkpoint instead of dropping it to 0 | `LMCACHE_MEOW_RESERVE_FALLBACK=1`, `LMCACHE_MEOW_SYNC_EVICT=1` (server) | after vLLM drops a 10K-token prefix: 433.4 MB disk read, 372-390 ms -> 0 MB, 300-307 ms; 1 GB L1 stress: hits dropped to 0 twice upstream, never with E034 |
 | E062 | Backport of upstream LMCache #5938: the connector delays freeing a finished request's blocks only when a store was scheduled for it, so a request that only loaded KV no longer reaches vLLM's scheduler as both loaded and stored, which tripped a scheduler assert when its load failed or was aborted | none (on when applied) | fault-injected test: unpatched engine died at the 1st failed load and at the 2nd aborted load; patched 0 deaths in 6 failed and 80 aborted loads; decode step 16.08 → 16.07 ms (production, median) |
 
-With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052, E053 and E058 leave
+With the switch unset, E003, E005, E014, E031, E033, E034, E042–E047, E052, E053, E058 and E059 leave
 upstream behaviour unchanged. E062 has no switch: it is upstream LMCache's own fix, backported. Patch set v2 also sets upstream's own `VLLM_GDN_DECODE_KERNEL=triton`.
 The v2 switch lines in the table plus that one are the ten v2 switches (E053 contributes two variables); E058 adds an eleventh on 2026-11-29.
 
@@ -126,6 +127,14 @@ each card. The cards give ranges, not means.
   (KL 4.52e-4 over 973 tokens, top-1 agreement 99.38%, step 18.08 ms vs 18.27 ms). Versions
   are compared on one kind of instance. Six unit groups (E042, E043, E044, E047, E052, E053)
   passed on the v2 tree. kv_probe was not run on v2.
+
+## Checked on 2026-12-06
+
+- E059 added to the vLLM v0.33.0 series (16 patches); `scripts/check-upstream.sh` 16/16 OK.
+  The 16 patches applied to the files of the vLLM 0.33.0 PyPI wheel equal the files of our E059
+  commit, from which the 2026-11-29 production tree was built (29 files compared, 0 differ),
+  after the comment rewrites of 2026-11-29 and two E059 comment lines (an internal project name
+  removed).
 
 ## Upstream changes related to our patches (pages read 2026-11-28)
 

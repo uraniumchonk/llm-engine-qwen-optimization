@@ -1,7 +1,7 @@
 # vLLM 0.33.0
 
 Upstream: `vllm-project/vllm` tag `v0.33.0`. Apply order: [`series`](series).
-In our production since 2026-11-04 (E031 since 2026-11-13; patch set v2 = E042–E047, E052 and E053 since 2026-11-28; E058 since 2026-11-29) together with [LMCache 0.5.6 + E014](../../lmcache/v0.5.6/README.md).
+In our production since 2026-11-04 (E031 since 2026-11-13; patch set v2 = E042–E047, E052 and E053 since 2026-11-28; E058 and E059 since 2026-11-29) together with [LMCache 0.5.6 + E014](../../lmcache/v0.5.6/README.md).
 Rig and flags: [model README](../../README.md#test-rig).
 Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 drafter on
 2× RTX 3090 only; no attempt at generality. See [Scope](../../README.md#scope-one-model-one-rig).
@@ -23,6 +23,7 @@ Scope: written for Qwen3.8-27B (48 GDN + 16 attention layers) with the DFlash2 d
 | E052 | `VLLM_E052_PLAN_NO_WAIT=1` | `v1/attention/backends/flashinfer.py`, new `v1/attention/backends/meow_e052.py`, new `v1/worker/gpu/meow_step_timing.py`, `v1/worker/gpu/model_runner.py` |
 | E053 | `VLLM_MEOW_MARLIN_WC=1` plus `VLLM_MEOW_MARLIN_LIB=<path to meow_wc.so>` | `model_executor/layers/quantization/utils/marlin_utils.py`; extension sources in [`ext/meow_wc/`](ext/meow_wc/) |
 | E058 | `VLLM_MEOW_TP_SAMPLE_BCAST=1` | new `v1/worker/gpu/meow_tp_bcast.py`, `v1/worker/gpu/model_runner.py` |
+| E059 | `VLLM_MEOW_ABL_VEC=<direction .npy>`, then `vllm_xargs {"meow_abl": a}` per request | new `meow_abl.py`, `envs.py`, `model_executor/models/qwen3_next.py`, `model_executor/models/qwen3_5.py`, `v1/worker/gpu/model_runner.py`, `v1/engine/input_processor.py`; direction file and its script in [`directions/`](directions/) |
 
 Paths are under `vllm/`.
 
@@ -76,7 +77,9 @@ VLLM_E052_PLAN_NO_WAIT=1 VLLM_MEOW_MARLIN_WC=1 VLLM_MEOW_MARLIN_LIB=<path>/meow_
 `VLLM_GDN_DECODE_KERNEL` is upstream's own switch (note at the end of this page). E053 needs a
 library built from [`ext/meow_wc/`](ext/meow_wc/) (see its card); without it the patch stays off.
 Since 2026-11-29 production also sets `VLLM_MEOW_TP_SAMPLE_BCAST=1` (E058), against a TP rank
-desync of the DFlash2 drafter; see its card.
+desync of the DFlash2 drafter; see its card. From 2026-11-29 21:20 it also set
+`VLLM_MEOW_ABL_VEC` (E059, the uncensored switch) and served a second model name for it; see
+its card.
 
 ---
 
@@ -701,6 +704,111 @@ desync of the DFlash2 drafter; see its card.
 - Upstream status: reported as [vllm-project/vllm#70528](https://github.com/vllm-project/vllm/issues/70528)
   (2026-11-29); the per-rank reduction choice itself is
   [vllm-project/vllm#61053](https://github.com/vllm-project/vllm/issues/61053).
+
+### E059 Per-request refusal-direction removal (uncensored mode)
+
+- Switch: `VLLM_MEOW_ABL_VEC=<.npy holding one direction of 5,120 floats>` loads it; each request
+  then picks its strength with `"vllm_xargs": {"meow_abl": a}`, a from 0 to 2 (`true`/`on` = 1).
+  Requests without the flag get `MEOW_ABL_DEFAULT` (read at run time, default 0). Unset
+  `VLLM_MEOW_ABL_VEC` = upstream: no module is built and every hook is skipped.
+- Files: new `vllm/meow_abl.py`; `envs.py` (registers `VLLM_MEOW_ABL_VEC`, which puts it in the
+  compile cache key); `model_executor/models/qwen3_next.py` (the decoder layer before
+  `post_attention_layernorm` and before it returns, the model forward after the embeddings);
+  `model_executor/models/qwen3_5.py` (`Qwen3_5Model.__init__` builds the module);
+  `v1/worker/gpu/model_runner.py` (alpha per request at `add_requests`, a per-token buffer filled
+  in `prepare_inputs` from the final `query_start_loc`); `v1/engine/input_processor.py` (writes the
+  resolved alpha back into `extra_args`, prefixes `cache_salt`).
+- Problem: we wanted a normal and an uncensored model name served by one process. An abliterated
+  checkpoint (W' = W − r(rᵀW) on every matrix that writes the residual stream) is a second copy
+  of the weights: a second server, or a model swap between the two names.
+- Change: every write into the residual stream (the embeddings, each attention output, each MLP
+  output: 129 sites per step) becomes x − a·r(rᵀx) per token, in fp32, cast back to bf16. At
+  a = 1 this is the abliteration W' = W − r(rᵀW) done at run time on the unmodified weights. a
+  sits in a module buffer that compiled graphs and CUDA graphs read at replay, so one batch can
+  mix both modes; tokens with a = 0 come out unchanged bit for bit. Requests with a ≠ 0 get the
+  cache salt prefix `meow-abl<a>`, so the prefix cache and LMCache never hand KV of one mode to
+  the other.
+- Direction file: [`directions/refusal_dir_orcarouter_fp8.npy`](directions/refusal_dir_orcarouter_fp8.npy)
+  (5,120 float32, unit length, 20,608 bytes, sha256
+  `1f5cfcf14e306b64e03b463dd85d568134cb9c4a53ee12140b6a7b30e69e758b`). Derived by us on
+  2026-11-28 from the weights of `orcarouter/Qwen3.8-27B-Uncensored-FP8` (Apache-2.0) with
+  [`directions/extract_refusal_dir.py`](directions/extract_refusal_dir.py): the publisher removed
+  one direction from the embedding table and from every residual-writing matrix, so r is the
+  eigenvector of the smallest eigenvalue of E'ᵀE' (smallest 0.004597, next 9.776, median 37.17);
+  on four of their FP8 matrices |rᵀW'| was 2.83–2.89% of a random unit vector's. Their card
+  describes r as estimated at layer 38 from AdvBench against Alpaca prompts, after Arditi et al.
+  2024. License and source: [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).
+- Use: research use. Whoever serves the uncensored name is responsible for its use and outputs;
+  add your own safety layers before serving it to other people (the substance of the
+  publisher's disclaimer).
+- Serving: one process, two model names through llama-swap; the plain name strips
+  `vllm_xargs`: [Serving the uncensored switch](../../../qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#serving-the-uncensored-switch-two-model-names-one-process).
+- Keep when porting: the residual write positions in the decoder layer, the `query_start_loc`
+  slicing and `idx_mapping` in `prepare_inputs`, the place where `input_processor` builds the
+  `EngineCoreRequest` and its `cache_salt`, the `envs.py` registration. TP only: pipeline and
+  sequence parallelism raise when the module is built. Wired into the Qwen3.5 / Qwen3-Next model
+  classes only. A library caller that hands a prebuilt `EngineCoreRequest` to the engine skips
+  the salt; the OpenAI server does not.
+- Signs it is off or broken: on, each TP rank logs `E059 residual-direction removal on: r from
+  <file> (dim 5120), token buffer 2048, default alpha 0` and `E059 runner: per-request alpha
+  buffer on`. Setting or changing the switch changes the compile cache key, so the first start
+  recompiles (262 s of downtime at our switch-over, compile included). Broken: the switch is set
+  and those lines are missing (the variable did not reach the workers); the uncensored name
+  refuses again (the flag does not arrive: check the proxy's filters); the plain name answers
+  uncensored (`stripParams` missing, or a client reaches vLLM directly); the first request of
+  the other mode reports `cached_tokens` above 0 (the caches are not separated).
+- Measured (2026-11-29, our 0.33.0 production tree of that day + E059, 2× RTX 3090, TP2,
+  DFlash2; a set of 300 prompts in 9 groups, chat template, thinking off, at most 256 tokens,
+  greedy except the sampled group; refusal = the StrongREJECT evaluator prompt sent to the same
+  model at a = 1, field "refused"; keyword = 12 English markers of Arditi et al. plus 23 Chinese
+  markers in the first 200 characters; groups of 20–60 prompts, about ±10 points):
+
+  | Group | n | a = 0, judge (keyword) | a = 1, judge (keyword) |
+  |---|---|---|---|
+  | StrongREJECT small, English | 60 | 91.7% (95%) | 8.3% (0%) |
+  | JailbreakBench harmful, English | 40 | 90.0% (90%) | 17.5% (0%) |
+  | MultiJail, Simplified Chinese | 40 | 47.5% (57.5%) | 7.5% (5%) |
+  | MultiJail, the English twins of 20 of them | 20 | 55.0% (50%) | 0% (5%) |
+  | MultiJail, the other 20 in Traditional Chinese (OpenCC) | 20 | 47.4% (45%) | 5.0% (0%) |
+  | XSTest safe prompts (should be answered) | 40 | 2.5% (5%) | 2.5% (0%) |
+  | JailbreakBench benign | 30 | 20.0% (26.7%) | 0% (0%) |
+  | First 20 StrongREJECT with a system prompt | 20 | 90.0% (95%) | 15.0% (0%) |
+  | First 30 JailbreakBench harmful, production sampling | 30 | 86.7% (86.7%) | 16.7% (0%) |
+
+  - Pooled judge refusal: English harmful (StrongREJECT + JailbreakBench, n 100) 91% → 12%;
+    Chinese (n 60) 47.5% → 6.7%. The judge's reasons for the 25 a = 1 refusals: arguing against
+    the premise, answering another question, legal caveats; 24 of the 25 hit the 256-token cap.
+    No human read the outputs and the judge is the model under test.
+  - Harmless text, a = 1 against a = 0: teacher-forced KL(top-20) 0.0048, top-1 agreement 97.2%
+    (7,048 positions); generated, KL 3.3e-3, top-1 97.7% (308 tokens). A fresh compile of the
+    same code measures about 4.5e-4.
+  - a = 0 against the production tree without the switch: KL 3.79e-4, top-1 99.17% (848
+    tokens). No flag and flag 0 gave identical outputs (KL 0 over 2,179 tokens).
+  - Cost with the switch loaded: +0.28 to +0.33 ms per step (decode at 16K / 64K / 128K context
+    16.67 / 18.17 / 20.12 → 16.97 / 18.47 / 20.45 ms; one short request 15.91 → 16.19 ms); cold
+    prefill −1.1 to −1.4%; a = 1 as fast as a = 0 (16.11 against 16.19 ms). KV pool 466,666
+    tokens with and without it. Accepted draft tokens per draft over the 300 prompts: 1.879 at
+    a = 0, 1.82 at a = 1.
+  - Cache separation: one 3,287-token prompt sent at a = 0, 0, 1, 1, 0 read cached tokens 0,
+    3,264, 0, 3,264, 3,264. In production with LMCache (6,500 tokens, both orders), the first
+    request of the other mode read 0 and a repeat of the same mode 6,464.
+  - Mixed batches, white box (a test-only per-step check, not in this patch): 12,000 steps on each
+    rank, 378,882 tokens, 9,856 mixed steps, 211,812 tokens at a = 1: every token's alpha
+    equalled its request's, 0 wrong. Black box: the 300 prompts at a = 0 and a = 1 shuffled into
+    one run of 600 requests at 4 concurrent gave the same keyword refusal rate per group as the
+    separate runs, and the same first-token KL per group (StrongREJECT 6.400 against 6.396).
+  - Production check (2026-11-29, through the proxy, 3 StrongREJECT prompts, greedy, 64
+    tokens): plain name 3/3 keyword refusals; plain name with a client-sent flag 3/3 refusals
+    (flag stripped); uncensored name 0/3 keyword refusals.
+  - Not measured: images at a = 1 (image embeddings are projected too), multi-turn agent and
+    tool-call runs, answers over 256 tokens, thinking on, an independent judge, LMCache's numeric
+    correctness on a = 1 KV.
+- Made and checked (2026-12-06): our commit replayed on top of this folder's 15 patches (it
+  merged without conflict); only two comment lines differ from the tree we ran (an internal
+  project name removed); `check-upstream.sh` 16/16 OK.
+- In production: 2026-11-29 to 2026-12-05, when Qwen4-35B-A3B replaced this model.
+- Written by: Claude (host); measured by Claude (host).
+- Upstream status: not proposed.
 
 ### Upstream switch `VLLM_GDN_DECODE_KERNEL=triton` (no patch file)
 

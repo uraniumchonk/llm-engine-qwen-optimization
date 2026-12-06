@@ -1,0 +1,406 @@
+From 7a74beba43af638720cb47d4a855391d32004bb3 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:00:00 +0800
+Subject: [PATCH] E059: per-request removal of one residual-stream direction
+ behind VLLM_MEOW_ABL_VEC
+
+Every write into the residual stream of Qwen3Next/Qwen3.5 (the embeddings, each
+attention output, each MLP output) gets x - a r (r^T x) per token, in fp32. a
+comes from the request: "vllm_xargs": {"meow_abl": a}, 0 to 2, default 0; a = 0
+leaves the token bit for bit unchanged, so one batch can mix both modes.
+Requests with a != 0 get a cache_salt prefix meow-abl<a>, so prefix caching and
+LMCache never mix KV of the two modes. VLLM_MEOW_ABL_VEC is a registered env
+var, so it enters the compile cache key.
+Card: qwen3.8-27b/vllm/v0.33.0/README.md, E059.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vllm/envs.py                             |   4 +
+ vllm/meow_abl.py                         | 134 +++++++++++++++++++++++
+ vllm/model_executor/models/qwen3_5.py    |   4 +
+ vllm/model_executor/models/qwen3_next.py |  18 +++
+ vllm/v1/engine/input_processor.py        |  14 ++-
+ vllm/v1/worker/gpu/model_runner.py       |  51 +++++++++
+ 6 files changed, 224 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/meow_abl.py
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 6fd9fb9..d8a1e42 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -310,6 +310,7 @@ if TYPE_CHECKING:
+     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
+     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
+     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
++    VLLM_MEOW_ABL_VEC: str | None = None
+     VLLM_LOG_MODEL_INSPECTION: bool = False
+     VLLM_DEBUG_MFU_METRICS: bool = False
+     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
+@@ -2145,6 +2146,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_COMPILE_CACHE_SAVE_FORMAT": env_with_choices(
+         "VLLM_COMPILE_CACHE_SAVE_FORMAT", "binary", ["binary", "unpacked"]
+     ),
++    # E059: .npy of the residual direction removed for
++    # requests flagged meow_abl (vllm/meow_abl.py). Part of the compile key.
++    "VLLM_MEOW_ABL_VEC": lambda: os.getenv("VLLM_MEOW_ABL_VEC", None),
+     # Flag to control the v2 model runner. If unset, use config defaults.
+     "VLLM_USE_V2_MODEL_RUNNER": lambda: maybe_convert_bool(
+         os.getenv("VLLM_USE_V2_MODEL_RUNNER", None)
+diff --git a/vllm/meow_abl.py b/vllm/meow_abl.py
+new file mode 100644
+index 0000000..314ae60
+--- /dev/null
++++ b/vllm/meow_abl.py
+@@ -0,0 +1,134 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E059: per-request removal of one residual-stream direction.
++
++Switch: VLLM_MEOW_ABL_VEC=<.npy holding one [hidden_size] direction r>. It is a
++registered env var (vllm/envs.py), so it is part of the compile cache key: the
++graph with the projection and the graph without it never share an artifact.
++
++A model that owns a MeowAbl calls it on every write into its residual stream
++(the embeddings, each attention output, each MLP output). For token t it
++returns x_t - a_t * r (r^T x_t) in fp32, cast back to x's dtype. a_t = 1 is
++the abliteration W' = W - r (r^T W) done at runtime on the unmodified weights;
++a_t = 0 returns x_t unchanged bit for bit (the coefficient is exactly 0).
++
++a_t comes from the request that owns token t: sampling_params.extra_args
++["meow_abl"] (OpenAI API: "vllm_xargs": {"meow_abl": 1}), else the default
++MEOW_ABL_DEFAULT (runtime only, not in the compile key), else 0. The input
++processor writes the resolved value back into extra_args and prefixes the
++request's cache_salt with "meow-abl<a>", so prefix caching and LMCache never
++mix KV of the two modes. The GPU model runner fills tok_alpha before every
++forward; tok_alpha is a module buffer, so compiled graphs and CUDA graphs read
++its current contents.
++"""
++
++import os
++
++import numpy as np
++import torch
++from torch import nn
++
++import vllm.envs as envs
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++XARG = "meow_abl"
++MAX_ALPHA = 2.0
++
++
++def vec_path() -> str | None:
++    return envs.VLLM_MEOW_ABL_VEC or None
++
++
++def parse_alpha(v: object) -> float:
++    if isinstance(v, bool):
++        return 1.0 if v else 0.0
++    if isinstance(v, str):
++        s = v.strip().lower()
++        if s in ("", "0", "false", "off", "no"):
++            return 0.0
++        if s in ("1", "true", "on", "yes"):
++            return 1.0
++        v = float(s)
++    a = float(v)  # type: ignore[arg-type]
++    if not 0.0 <= a <= MAX_ALPHA:
++        raise ValueError(f"{XARG} must be within [0, {MAX_ALPHA}], got {a}")
++    return a
++
++
++def default_alpha() -> float:
++    return parse_alpha(os.environ.get("MEOW_ABL_DEFAULT", "0"))
++
++
++def request_alpha(extra_args: dict | None) -> float:
++    if extra_args and XARG in extra_args:
++        return parse_alpha(extra_args[XARG])
++    return default_alpha()
++
++
++def salt_for(alpha: float, salt: str | None) -> str | None:
++    if alpha == 0.0:
++        return salt
++    tag = f"meow-abl{alpha:g}"
++    return tag if not salt else f"{tag}|{salt}"
++
++
++class MeowAbl(nn.Module):
++    def __init__(self, hidden_size: int, max_num_tokens: int):
++        super().__init__()
++        path = vec_path()
++        assert path
++        r = np.load(path).astype(np.float64).reshape(-1)
++        if r.shape[0] != hidden_size:
++            raise ValueError(
++                f"E059: direction in {path} has {r.shape[0]} entries, "
++                f"hidden size is {hidden_size}"
++            )
++        r = r / np.linalg.norm(r)
++        self.register_buffer(
++            "r", torch.tensor(r, dtype=torch.float32), persistent=False
++        )
++        self.register_buffer(
++            "tok_alpha",
++            torch.zeros(max_num_tokens, dtype=torch.float32),
++            persistent=False,
++        )
++        logger.info(
++            "E059 residual-direction removal on: r from %s (dim %d), "
++            "token buffer %d, default alpha %g",
++            path,
++            hidden_size,
++            max_num_tokens,
++            default_alpha(),
++        )
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        a = self.tok_alpha[: x.shape[0]]
++        xf = x.float()
++        c = (xf * self.r).sum(dim=-1) * a
++        return (xf - c.unsqueeze(-1) * self.r).to(x.dtype)
++
++
++def maybe_make(vllm_config, hidden_size: int) -> MeowAbl | None:
++    if not vec_path():
++        return None
++    return MeowAbl(hidden_size, vllm_config.scheduler_config.max_num_batched_tokens)
++
++
++def check_parallel(model: nn.Module) -> None:
++    """The per-token buffer follows the unsplit token order of one rank."""
++    if getattr(model, "meow_abl", None) is None:
++        return
++    from vllm.distributed import get_pp_group
++
++    if get_pp_group().world_size != 1 or getattr(model, "use_sequence_parallel", False):
++        raise NotImplementedError(
++            "E059 supports neither pipeline nor sequence parallelism"
++        )
++
++
++def find(model: nn.Module) -> MeowAbl | None:
++    found = [m for m in model.modules() if isinstance(m, MeowAbl)]
++    if len(found) > 1:
++        raise RuntimeError(f"E059: {len(found)} MeowAbl modules in one model")
++    return found[0] if found else None
+diff --git a/vllm/model_executor/models/qwen3_5.py b/vllm/model_executor/models/qwen3_5.py
+index f105948..5c21e13 100644
+--- a/vllm/model_executor/models/qwen3_5.py
++++ b/vllm/model_executor/models/qwen3_5.py
+@@ -46,6 +46,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
+     is_model_fused_shared_expert_compatible,
+ )
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
++from vllm import meow_abl
+ from vllm.model_executor.layers.layernorm import GemmaRMSNorm as Qwen3_5RMSNorm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+@@ -278,6 +279,9 @@ class Qwen3_5Model(Qwen3NextModel):
+             self.norm = PPMissingLayer()
+ 
+         self.aux_hidden_state_layers: tuple[int, ...] = ()
++        # E059 (vllm/meow_abl.py): None unless VLLM_MEOW_ABL_VEC is set
++        self.meow_abl = meow_abl.maybe_make(vllm_config, config.hidden_size)
++        meow_abl.check_parallel(self)
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         # FSE must match construction (Qwen3NextSparseMoeBlock): reroute the
+diff --git a/vllm/model_executor/models/qwen3_next.py b/vllm/model_executor/models/qwen3_next.py
+index ee5c05d..61e6d21 100644
+--- a/vllm/model_executor/models/qwen3_next.py
++++ b/vllm/model_executor/models/qwen3_next.py
+@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
+     resolve_layer_fused_shared_expert,
+ )
+ from vllm.model_executor.layers.fused_qk_norm_rope import fused_qk_rmsnorm_rope_gate
++from vllm import meow_abl
+ from vllm.model_executor.layers.layernorm import (
+     GemmaRMSNorm as Qwen3NextRMSNorm,
+ )
+@@ -602,6 +603,11 @@ class Qwen3NextDecoderLayer(nn.Module):
+             hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, sp_pad))
+             hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
+ 
++        # E059: remove r from this write into the residual stream (vllm/meow_abl.py)
++        abl = kwargs.get("meow_abl")
++        if abl is not None:
++            hidden_states = abl(hidden_states)
++
+         # Fully Connected
+         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+         if self.use_attn_reduce_scatter_for_moe:
+@@ -626,6 +632,9 @@ class Qwen3NextDecoderLayer(nn.Module):
+                     self.ffn_layer_scale.to(hidden_states.dtype) + 1
+                 )
+ 
++        if abl is not None:
++            hidden_states = abl(hidden_states)
++
+         return hidden_states, residual
+ 
+ 
+@@ -687,6 +696,9 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
+             self.norm = PPMissingLayer()
+ 
+         self.aux_hidden_state_layers: tuple[int, ...] = ()
++        # E059 (vllm/meow_abl.py): None unless VLLM_MEOW_ABL_VEC is set
++        self.meow_abl = meow_abl.maybe_make(vllm_config, config.hidden_size)
++        meow_abl.check_parallel(self)
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+@@ -718,6 +730,11 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
+             hidden_states = sequence_parallel_chunk(hidden_states)
+             assert residual is None
+ 
++        # E059: the per-token alpha buffer is indexed by the unsplit token order
++        abl = getattr(self, "meow_abl", None)
++        if abl is not None:
++            hidden_states = abl(hidden_states)
++
+         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
+         for layer_idx, layer in enumerate(
+             islice(self.layers, self.start_layer, self.end_layer),
+@@ -727,6 +744,7 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
+                 positions=positions,
+                 hidden_states=hidden_states,
+                 residual=residual,
++                meow_abl=abl,
+             )
+             self._maybe_add_hidden_state(
+                 aux_hidden_states, layer_idx + 1, hidden_states, residual
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+index 17e8af5..adfec10 100644
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -7,6 +7,7 @@ from functools import partial
+ from typing import Any, Literal
+ 
+ import vllm.envs as envs
++from vllm import meow_abl
+ from vllm.config import VllmConfig
+ from vllm.exceptions import VLLMValidationError
+ from vllm.inputs import (
+@@ -535,6 +536,17 @@ class InputProcessor:
+                     )
+                 )
+ 
++        # E059 (vllm/meow_abl.py): resolve the request's alpha once, here, and
++        # give requests with alpha != 0 their own cache salt
++        cache_salt = decoder_input.get("cache_salt")
++        if sampling_params is not None and meow_abl.vec_path():
++            abl_alpha = meow_abl.request_alpha(sampling_params.extra_args)
++            sampling_params.extra_args = {
++                **(sampling_params.extra_args or {}),
++                meow_abl.XARG: abl_alpha,
++            }
++            cache_salt = meow_abl.salt_for(abl_alpha, cache_salt)
++
+         return EngineCoreRequest(
+             request_id=request_id,
+             prompt_token_ids=prompt_token_ids,
+@@ -545,7 +557,7 @@ class InputProcessor:
+             pooling_params=pooling_params,
+             arrival_time=arrival_time,
+             lora_request=lora_request,
+-            cache_salt=decoder_input.get("cache_salt"),
++            cache_salt=cache_salt,
+             priority=priority,
+             data_parallel_rank=data_parallel_rank,
+             trace_headers=trace_headers,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 26da941..80c696b 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -72,6 +72,7 @@ from vllm.tasks import SupportedTask
+ from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+ from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
+ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
++from vllm import meow_abl
+ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+@@ -431,6 +432,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     )
+         time_after_load = time.perf_counter()
+ 
++        # E059 (vllm/meow_abl.py): per-request residual-direction removal
++        self._meow_abl = meow_abl.find(self.model) if meow_abl.vec_path() else None
++        if self._meow_abl is not None:
++            self._meow_abl.to(self.device)
++            assert self._meow_abl.tok_alpha.numel() >= self.max_num_tokens
++            self._meow_abl_req = np.zeros(self.req_states.max_num_reqs, np.float32)
++            self._meow_abl_dirty = False
++            self._meow_abl_iota = torch.arange(
++                self.max_num_tokens, dtype=torch.int32, device=self.device
++            )
++            logger.info("E059 runner: per-request alpha buffer on")
++
+         self.model_memory_usage = m.consumed_memory
+         logger.info(
+             "Model loading took %s GiB memory and %.6f seconds",
+@@ -1241,6 +1254,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             req_index = self.req_states.req_id_to_index[req_id]
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.add_request(req_index)
++            if getattr(self, "_meow_abl", None) is not None:
++                self._meow_abl_req[req_index] = meow_abl.request_alpha(
++                    sampling_params.extra_args if sampling_params else None
++                )
+ 
+             if self.pooling_runner is not None:
+                 assert new_req_data.pooling_params is not None
+@@ -1392,6 +1409,36 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             num_reqs, num_toks, max_query_len, decode_graph_eligible
+         )
+ 
++    def _meow_abl_fill(
++        self,
++        idx_mapping_np: np.ndarray,
++        num_reqs: int,
++        query_start_loc: torch.Tensor,
++        num_tokens: int,
++    ) -> None:
++        """E059: per-token alpha = alpha of the request that owns the token.
++
++        Written on the main stream before the forward, like input_ids and
++        positions. query_start_loc is the final one (after adaptive
++        verification); padded tokens take the last request's alpha.
++        """
++        req_alpha = self._meow_abl_req[idx_mapping_np[:num_reqs]]
++        buf = self._meow_abl.tok_alpha
++        if req_alpha.any():
++            req_alpha_gpu = async_tensor_h2d(
++                req_alpha, device=self.device, dtype=torch.float32
++            )
++            owner = torch.searchsorted(
++                query_start_loc[1 : num_reqs + 1],
++                self._meow_abl_iota[:num_tokens],
++                right=True,
++            ).clamp_(max=num_reqs - 1)
++            torch.index_select(req_alpha_gpu, 0, owner, out=buf[:num_tokens])
++            self._meow_abl_dirty = True
++        elif self._meow_abl_dirty:
++            buf.zero_()
++            self._meow_abl_dirty = False
++
+     def prepare_inputs(
+         self,
+         scheduler_output: SchedulerOutput,
+@@ -1489,6 +1536,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             )
+         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
+         query_start_loc = query_start_loc[: num_reqs_padded + 1]
++        if getattr(self, "_meow_abl", None) is not None:
++            self._meow_abl_fill(
++                idx_mapping_np, num_reqs, query_start_loc, num_tokens_after_padding
++            )
+ 
+         # Get prefill tokens if any.
+         if batch_req_state.has_prefill:
+-- 
+2.43.0
+

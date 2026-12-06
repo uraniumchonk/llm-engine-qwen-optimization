@@ -1,0 +1,19 @@
+directions/refusal_dir_orcarouter_fp8.npy
+
+Derived by us on 2026-11-28 from the weights of orcarouter/Qwen3.8-27B-Uncensored-FP8
+(https://huggingface.co/orcarouter/Qwen3.8-27B-Uncensored-FP8; the repository asks for a
+Hugging Face login before download) with directions/extract_refusal_dir.py: the eigenvector of
+the smallest eigenvalue of E'^T E', where E' is that checkpoint's edited embedding table. The
+file is one float32 vector of 5,120 entries, unit length, 20,608 bytes, sha256
+1f5cfcf14e306b64e03b463dd85d568134cb9c4a53ee12140b6a7b30e69e758b.
+
+That checkpoint is published under the Apache License, Version 2.0 (license field of its model
+card and the LICENSE file in that repository); the license text is the same as this
+repository's LICENSE file. Its model card describes the direction as estimated at layer 38 from
+AdvBench (harmful) versus Alpaca (harmless) prompts, after Arditi et al. 2024, "Refusal in
+Language Models Is Mediated by a Single Direction", and removed from every residual-writing
+matrix as W' = W - r (r^T W).
+
+The publisher's disclaimer, in substance: the model is meant for research; whoever uses it is
+responsible for its use and its outputs; add your own safety layers before serving it to
+other people. The same applies to this direction file and to E059.
