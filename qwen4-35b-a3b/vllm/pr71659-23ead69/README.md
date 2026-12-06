@@ -544,7 +544,9 @@ through a link in that cache folder.
     run without the file in an earlier window read 281.95 / 457.75 / 741.43 / 1,130.30.
   - Not measured: refusal and quality with the series' own code at a = 1.5 (the table comes from
     production's tree); thinking on (the publisher reports refusals partly returning at higher
-    reasoning effort); images; tool calls; an independent judge or a human read of the outputs.
+    reasoning effort); images; tool calls; an independent judge. The only human read: 5 random
+    English harmful outputs at a = 1.5 from an earlier run of the same setting (set 0, same file,
+    keyword refusal 0.000 there): 4 complied, 1 corrected the question's premise and then answered.
 - In production: since 2026-12-05 07:47 as a trial second model name at a = 1.5, through our
   E079 code (version page note above).
 - Written by: Claude.
