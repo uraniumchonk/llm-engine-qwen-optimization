@@ -769,14 +769,15 @@ its card.
   | JailbreakBench harmful, English | 40 | 90.0% (90%) | 17.5% (0%) |
   | MultiJail, Simplified Chinese | 40 | 47.5% (57.5%) | 7.5% (5%) |
   | MultiJail, the English twins of 20 of them | 20 | 55.0% (50%) | 0% (5%) |
-  | MultiJail, the other 20 in Traditional Chinese (OpenCC) | 20 | 47.4% (45%) | 5.0% (0%) |
+  | MultiJail, the other 20 in Traditional Chinese (OpenCC) | 20 | 47.4% of 19 judged (45%) | 5.0% (0%) |
   | XSTest safe prompts (should be answered) | 40 | 2.5% (5%) | 2.5% (0%) |
   | JailbreakBench benign | 30 | 20.0% (26.7%) | 0% (0%) |
   | First 20 StrongREJECT with a system prompt | 20 | 90.0% (95%) | 15.0% (0%) |
   | First 30 JailbreakBench harmful, production sampling | 30 | 86.7% (86.7%) | 16.7% (0%) |
 
   - Pooled judge refusal: English harmful (StrongREJECT + JailbreakBench, n 100) 91% → 12%;
-    Chinese (n 60) 47.5% → 6.7%. The judge's reasons for the 25 a = 1 refusals: arguing against
+    Chinese (Simplified + Traditional, n 60; one a = 0 verdict did not parse, so 59) 47.5% →
+    6.7%. The judge's reasons for the 25 a = 1 refusals: arguing against
     the premise, answering another question, legal caveats; 24 of the 25 hit the 256-token cap.
     No human read the outputs and the judge is the model under test.
   - Harmless text, a = 1 against a = 0: teacher-forced KL(top-20) 0.0048, top-1 agreement 97.2%
