@@ -79,6 +79,7 @@ set. Later patches, one condition each; the cards have the rest.
 | E033 | skip chunks the engine already holds | the connector must send `meow.local_hit_tokens` |
 | E034 | keep stored chunks in the in-memory tier | fetching policy `prefix`; unset is upstream |
 | E062 | LMCache MP connector with kv role `kv_both` on an LMCache without upstream #5938 | drop it when your `lmcache_mp_connector.py` has `store_scheduled` (0.5.9rc3 has it) |
+| E059 (2026-12-06) | a direction file for your exact model: the shipped 27B file has 5,120 entries for Qwen3.8-27B, the 35B file 40 × 2,048 for Qwen4-35B-A3B | another model needs its own direction (the 27B script recovers one from an abliterated checkpoint's weights; the 35B port reads a heretic-format file); re-measure refusal and harmless-text KL against your own rerun floor, the 35B did not pass our quality gate |
 
 Card details for every patch, including the "Keep when porting" lines:
 [vllm/v0.33.0](../../qwen3.8-27b/vllm/v0.33.0/README.md),
@@ -91,7 +92,9 @@ and this model's expert shapes; the dense GEMM plans (E067) were measured per (N
 RTX 3090. On another GPU or model, re-measure the plans and re-tune the kernels, or leave the
 switches unset. E066/E072 assume the PLE table on a disk with fast 4 KiB random reads; with
 enough host RAM, upstream `cpu_offload` measured the same speed for us. E065a is needed only
-on the merge base's precompiled library.
+on the merge base's precompiled library. E059 there projects only the six attention outputs its
+file weights; the hook sits after out_proj's all-reduce and needs TP without pipeline,
+prefill-context or sequence parallelism.
 
 ## 3. Where to start, top down
 

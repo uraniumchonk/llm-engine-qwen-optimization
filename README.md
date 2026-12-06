@@ -10,7 +10,7 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 ## Qwen4-35B-A3B
 
-26 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4; 25 plus the E091 build fix of 2026-12-05) + 4 new LMCache 0.5.6 patches stacked on the 27B set. Full setup in [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md); complete tables in [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md).
+27 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4; 25, the E091 build fix of 2026-12-05 and the E059 uncensored switch of 2026-12-06) + 4 new LMCache 0.5.6 patches stacked on the 27B set. Full setup in [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md); complete tables in [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md).
 
 ![Qwen4-35B-A3B on 2x RTX 3090: upstream vs our patches, tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261205.svg)
 
@@ -54,6 +54,10 @@ MTP 2 stays even across prompt types (238–335 tok/s). The 27B's DFlash2 drafte
 
 </details>
 
+### Uncensored switch (E059)
+
+One process serves a normal and an uncensored model name: each request can remove published refusal directions from the residual stream at run time (`vllm_xargs {"meow_abl": a}`), and a llama-swap filter gives the second name its flag while stripping it from the plain name. Both direction files ship with their sources and licenses. On the 35B at a = 1.5 (2026-12-05), keyword refusal on 100 English harmful prompts fell from 90% to 1%, but chat KL(top-5) against a = 0 was 0.14 with a rerun floor of 0.017: it did not pass our own quality gate, and we serve it as a trial. On the 27B (2026-11-29), judge-rated refusal fell from 91% to 12% at a harmless-text KL of 0.0048. Cards and serving setup: [35B](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#e059-per-request-refusal-direction-removal-uncensored-mode-redone-for-qwen4), [27B](qwen3.8-27b/vllm/v0.33.0/README.md#e059-per-request-refusal-direction-removal-uncensored-mode).
+
 ---
 
 ## Use it with your coding agent
@@ -95,7 +99,7 @@ Port this, make no mistake.
 
 ## Previous stack: Qwen3.8-27B
 
-Production stack until 2026-12-05 (15 vLLM 0.33.0 patches across sets v1/v2 + 5 LMCache 0.5.6 patches, compared against the unpatched vLLM 0.33.0 wheel on 2026-11-28, Ryzen 9 5900X, 300 W GPU limit).
+Production stack until 2026-12-05 (15 vLLM 0.33.0 patches across sets v1/v2 + 5 LMCache 0.5.6 patches, compared against the unpatched vLLM 0.33.0 wheel on 2026-11-28, Ryzen 9 5900X, 300 W GPU limit). The folder now holds a 16th patch, the E059 uncensored switch (in production from 2026-11-29).
 
 - **Decode step (1 req, greedy):** 25.11–26.03 ms → **15.81–15.84 ms** *(6 runs)*
 - **Per-stream decode (`typev2`, 6 types):** **+57–65%** at 1 stream, **+29–44%** at 4 streams *(numeric 312 → 507, code 269 → 434 tok/s)*
@@ -137,10 +141,10 @@ v2 output is not bitwise identical to v1: top-20 decode logit KL is 4.4–4.7e-4
 | [`scripts/`](scripts/) | apply.sh (zero-fuzz patcher on scratch copy first) and check-upstream.sh |
 | [`skills/`](skills/) | Agent skills: apply-patch-set, port-to-your-hardware, optimization-method, measurement, engine-internals |
 | [`hardware/pcie-p2p.md`](hardware/pcie-p2p.md) | PCIe P2P on GeForce RTX 3090 without NVLink: PCIe switch, open kernel modules with the P2P patch, measured gains, traps |
-| [`qwen4-35b-a3b/vllm/pr71659-23ead69/`](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 26 zero-fuzz patches on vLLM PR #71659 head 23ead69, with per-patch cards |
+| [`qwen4-35b-a3b/vllm/pr71659-23ead69/`](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 27 zero-fuzz patches on vLLM PR #71659 head 23ead69, with per-patch cards; E059's direction file |
 | [`qwen4-35b-a3b/lmcache/v0.5.6/`](qwen4-35b-a3b/lmcache/v0.5.6/README.md) | 27B LMCache set (by relative path) + E041, E078, E084, E085 |
 | [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md) | 35B baselines, step ladder, typev2 vs 27B, PLE FP8 vs BF16 & NVMe vs RAM, MoE noise, turns, restores |
-| [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 15 zero-fuzz vLLM 0.33.0 patches:<br>v1 (E003, E005, E006a/b/c, E031), v2 (E042–E047, E052, E053), E058 |
+| [`qwen3.8-27b/vllm/v0.33.0/`](qwen3.8-27b/vllm/v0.33.0/README.md) | 16 zero-fuzz vLLM 0.33.0 patches:<br>v1 (E003, E005, E006a/b/c, E031), v2 (E042–E047, E052, E053), E058, E059; E059's direction file |
 | [`qwen3.8-27b/lmcache/v0.5.6/`](qwen3.8-27b/lmcache/v0.5.6/README.md) | 5 LMCache 0.5.6 patches (E014, E030, E033, E034, E062) + bitwise kv_probe test patch |
 | [`qwen3.8-27b/vllm/v0.28.0/`](qwen3.8-27b/vllm/v0.28.0/README.md) | Earlier vLLM 0.28.0 E003 patch, superseded by 0.33.0 |
 | [`qwen3.8-27b/results/`](qwen3.8-27b/results/README.md) | Every 27B experiment (adopted, dead, blocked, open) + [step-anatomy.md](qwen3.8-27b/results/step-anatomy.md) |

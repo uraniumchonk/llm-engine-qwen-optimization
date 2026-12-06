@@ -104,6 +104,7 @@ the table above.
 | E052 | vLLM env | `VLLM_E052_PLAN_NO_WAIT=1` | per-step `seq_lens.cpu()` sync |
 | E053 | vLLM env | `VLLM_MEOW_MARLIN_WC=1` and `VLLM_MEOW_MARLIN_LIB=<path to meow_wc.so>` | upstream `marlin_gemm` |
 | upstream, not a patch | vLLM env | `VLLM_GDN_DECODE_KERNEL=triton` | default `cuda` when that path is supported |
+| E059 (optional, both vLLM folders since 2026-12-06) | vLLM env, plus a proxy filter | `VLLM_MEOW_ABL_VEC=<version folder>/directions/<file>`; requests choose with `vllm_xargs {"meow_abl": a}`, or a second model name adds it (the card's serving section) | no module, upstream path |
 
 `meow_wc.so` is built from `qwen3.8-27b/vllm/v0.33.0/ext/meow_wc/`. `apply.sh` does not
 build it and does not copy it. A library rebuilt there loads; its sha256 differs from
@@ -136,6 +137,7 @@ whatever the step time says.
 | GDN kernel | `GDN spec decode kernel: triton` | the line says `cuda`, or it is absent |
 | LMCache build | server start log lists kernel groups GDN `hs=560` ×3, attention `kv=2 hs=512`, drafter `nh=4 hs=256` | an `undefined symbol` import error of `lmcache.cuda_ops`: rebuild from the sdist |
 | PCIe IPC | `Using ['FLASHINFER_PCIE_IPC', 'CUSTOM', 'PYNCCL'] all-reduce backends` | only `CUSTOM, PYNCCL`: the variable is not in the engine's environment |
+| E059 | per rank: `E059 residual-direction removal on:` (27B) or `E059 direction removal on:` (35B), then `E059 runner: per-request alpha buffer on` | no such lines with the variable set: it did not reach the workers. Then check the modes: the plain model name must refuse with a client-sent flag, the second name must not, and the first request of the other mode must report 0 cached tokens |
 
 The `about 488,000 tokens` cell for E005 is E005 alone, without LMCache, on 2026-11-03.
 On 2026-11-28 the start log read 393,229 unpatched (no LMCache), 486,666 with patch set

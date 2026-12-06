@@ -14,10 +14,10 @@ one Qwen model at a time, plus the method we used to make and measure them.
 
 | Model | Folder | Engine version | Patches | Status |
 |---|---|---|---|---|
-| Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058 | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 since 2026-11-29) |
+| Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058; E059 (uncensored switch, with its direction file) | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 and E059 since 2026-11-29) |
 | | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production since 2026-11-04, with vLLM 0.33.0 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
-| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP 2, 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build) | in our production since 2026-12-05 (the switches in its model README) |
+| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP 2, 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06) | in our production since 2026-12-05 (the switches in its model README; production runs E059's mode through unpublished research code, E079) |
 | | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production since 2026-12-05 |
 
 What the Qwen3.8-27B set did on our rig (one request, greedy; details in
@@ -134,6 +134,7 @@ and a wrong answer sounds as sure as a right one. Answer from the repo:
 | What does this layer, flag or backend do here? | [engine-internals](skills/engine-internals/SKILL.md) index, then its reference |
 | Is my number comparable to yours? | [measurement](skills/measurement/SKILL.md) rules, [traps](skills/measurement/references/traps.md) |
 | Can my GPUs do peer-to-peer without NVLink, and what is it worth? | [hardware/pcie-p2p.md](hardware/pcie-p2p.md) |
+| How do I serve a normal and an uncensored model name from one process? | the E059 cards ([27B](qwen3.8-27b/vllm/v0.33.0/README.md#e059-per-request-refusal-direction-removal-uncensored-mode), [35B](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#e059-per-request-refusal-direction-removal-uncensored-mode-redone-for-qwen4)) and [Serving the uncensored switch](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#serving-the-uncensored-switch-two-model-names-one-process) |
 
 **Assume you do not know.** Treat your own knowledge of kernels and GPU features as
 unverified for this stack. When the repo does not settle a question, tell your human you
@@ -197,6 +198,8 @@ scripts/check-upstream.sh               apply one version folder to the upstream
 <model>/<engine>/v<X.Y.Z>/*.patch       git diffs against the untouched upstream files of that tag
 <model>/<engine>/v<X.Y.Z>/README.md     one card per patch
 <model>/<engine>/v<X.Y.Z>/ext/          sources built beside the series, not applied by apply.sh (v0.33.0: ext/meow_wc/ for E053, since 2026-11-28)
+<model>/<engine>/v<X.Y.Z>/directions/   direction files that E059 loads (VLLM_MEOW_ABL_VEC), with the 27B's extraction script (2026-12-06)
+<model>/<engine>/v<X.Y.Z>/THIRD-PARTY-LICENSES  source and license of third-party code and files in that folder
 <model>/<engine>/v<X.Y.Z>/test-only/    patches used only for testing, not in series
 <model>/results/README.md               every experiment: question, outcome, deciding numbers
 <model>/results/step-anatomy.md         where one decode step's time goes
@@ -237,13 +240,22 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   the upstream path). The vLLM 0.33.0 series is 14 lines. Patch set v2 also sets
   upstream's `VLLM_GDN_DECODE_KERNEL=triton`. The switch list is the model README's
   patch table. E062 (2026-12-02) has no switch: it backports upstream LMCache #5938.
+  E059 (2026-12-06, both vLLM folders): with `VLLM_MEOW_ABL_VEC` unset no module is built and
+  the upstream path runs; with it set, requests without `vllm_xargs {"meow_abl": a}` run at a = 0
+  (bit-identical rows) and every step pays the hooks' cost (card).
 
 ## How patches are checked
 
 - 2026-12-05, Qwen4-35B-A3B: the vLLM series (25 patches; 26 with E091, added the same evening,
   `check-upstream.sh` 26/26) applies with zero fuzz to PR #71659 head 23ead69 and the LMCache series (9 patches, 5 of them the 27B set) to v0.5.6
   (`check-upstream.sh` all OK); the patched files equal our candidate trees apart from one
-  unpublished experiment and comment-only rewrites (version pages). On this MoE model the
+  experiment then unpublished (E059) and comment-only rewrites (version pages).
+- 2026-12-06: E059, the uncensored switch, added to both vLLM series (Qwen3.8-27B 16 patches,
+  `check-upstream.sh` 16/16; Qwen4-35B-A3B 27 patches, 27/27). The 35B series now equals our
+  candidate tree in all 61 files, E059 included, apart from comment-only rewrites. Our 35B
+  production tree also carries research code we do not publish (E079: direction files with
+  several candidate sets, activation capture, norm-preserving and rank-k projection rows); its
+  options were off in every number we publish. On this MoE model the
   quality reference is a rerun floor measured with the same tool (results page, noise section):
   chat KL(top-5) between two server starts was 0.014–0.026, far above the 27B levels below.
 - Every series applies with zero fuzz to its upstream tag (`check-upstream.sh`). The
