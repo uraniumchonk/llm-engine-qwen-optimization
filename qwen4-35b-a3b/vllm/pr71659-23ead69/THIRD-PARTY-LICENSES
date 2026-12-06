@@ -25,3 +25,23 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+----------------------------------------------------------------------------------------------
+
+directions/heretic-ablation.safetensors
+
+The file heretic-ablation.safetensors of satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated at
+revision 705fdb414a57053b37f3e62c7386c9b785e0e4f0 (2026-12-04), unchanged:
+https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated/blob/705fdb414a57053b37f3e62c7386c9b785e0e4f0/heretic-ablation.safetensors
+656,152 bytes, sha256 89cab6205d54e299dbf88b17de77687924d5afadca4821fd94bcde421e646b86 (the
+Git LFS hash Hugging Face lists for that revision). The model card at that revision gives the
+license as Apache-2.0 (the license text is the same as this repository's LICENSE file) and
+says the exact directions and weights are included in this file for reproducibility. Later
+revisions of that repository ship a different file under the same name; E059 was measured
+with this one.
+
+Contents: dir_attn and dir_mlp [40, 2048] float32, w_attn and w_mlp [40] float32. w_attn is
+3.0, 3.0, 2.8, 2.4, 2.4, 2.4 at layers 24, 25, 26, 36, 37, 38 and 0 elsewhere; w_mlp is all 0.
+The card calls it a Heretic-style abliteration (Heretic: https://github.com/p-e-w/heretic):
+per-layer refusal directions orthogonalized against harmless activations, applied by the
+publisher as W' = W - w r (r^T W) to those six linear_attn.out_proj matrices.

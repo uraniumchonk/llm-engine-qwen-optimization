@@ -27,7 +27,7 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 | Engine | Folder | Patches | Status |
 |---|---|---|---|
-| **vLLM PR #71659**<br>*(head 23ead69)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | • Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New: E066–E075, E077, E080, E081, E083, E084<br>• Fix: E091, not in the production build *(26 patches)* | Production<br>*(since 2026-12-05)* |
+| **vLLM PR #71659**<br>*(head 23ead69)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | • Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New: E066–E075, E077, E080, E081, E083, E084<br>• Fix: E091, not in the production build<br>• Uncensored switch: E059 *(27 patches)* | Production<br>*(since 2026-12-05)* |
 | **LMCache 0.5.6** | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | • 27B set: E014, E030, E033, E034, E062<br>• New: E041, E078, E084, E085 *(9 patches)* | Production<br>*(since 2026-12-05)* |
 
 ### Summary of measured results (2026-12-05)
@@ -126,6 +126,9 @@ LMCACHE_MEOW_EVICT_STORED=1
 LMCACHE_MEOW_LOCAL_SKIP=1
 LMCACHE_MEOW_LOOKUP_WAIT_MS=5
 LMCACHE_MEOW_CKPT_K=4
+
+# Uncensored switch (E059 card): loaded for all requests; only the second model name sends a = 1.5
+VLLM_MEOW_ABL_VEC=<vllm/pr71659-23ead69/directions/heretic-ablation.safetensors>
 ```
 
 **LMCache server process:**
@@ -138,7 +141,7 @@ LMCACHE_MEOW_RESERVE_FALLBACK=1
 LMCACHE_MEOW_SYNC_EVICT=1
 ```
 
-> Our production engine also carries unpublished changes; none of them was switched on in the measurements on the results page. Measurements are single runs or two interleaved runs per arm on this rig under the dates given; same-config runs differ by up to about ±5% per level.
+> Our production engine also carries unpublished research code (E079: direction files with several candidate sets, activation capture, norm-preserving and rank-k projection rows); none of it was switched on in the measurements on the results page. It serves the uncensored name in E059's mode (one set, rank 1); the E059 card names the tree behind each of its numbers. Measurements are single runs or two interleaved runs per arm on this rig under the dates given; same-config runs differ by up to about ±5% per level.
 
 
 ### Before you change these for your machine
@@ -183,8 +186,9 @@ What we measured on this rig for the settings readers change first (2026-12-04 a
 
 ## Checked on 2026-12-05
 
-- **vLLM:** 25-patch series applies with zero fuzz to a clean checkout of `23ead69` and to GitHub's files at that commit (`check-upstream.sh`: 25/25 OK). The result equals our candidate tree in all 61 modified files under `vllm/`, apart from one unpublished experiment and comment-only rewrites ([details](vllm/pr71659-23ead69/README.md)).
+- **vLLM:** 25-patch series applies with zero fuzz to a clean checkout of `23ead69` and to GitHub's files at that commit (`check-upstream.sh`: 25/25 OK). The result equals our candidate tree in all 61 modified files under `vllm/`, apart from one experiment then unpublished (E059) and comment-only rewrites ([details](vllm/pr71659-23ead69/README.md)).
   - 2026-12-05 evening: E091 added (26 patches, `check-upstream.sh` 26/26 OK); our candidate tree carries the same change.
+  - 2026-12-06: E059 added as patch 27 (`check-upstream.sh` 27/27 OK); the 27 patches equal our candidate tree in all 61 files, E059 included, apart from comment-only rewrites.
 - **LMCache:** 9-patch series applies with zero fuzz to `v0.5.6` (`check-upstream.sh`: 9/9 OK) and equals our candidate tree apart from three comment lines.
 - **Production match:** the candidate trees are the ones our production engine was frozen from on 2026-12-05.
 - **Not checked:** a source build of the vLLM tree; `kv_probe` (the 27B KV checksum test) on this model.

@@ -39,14 +39,16 @@ our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcach
 | E083 | `VLLM_MEOW_TURN=` any of `tokmemo,inblock,lmcgate,steplog` | yes (all four) | new `meow_turn.py`, new `meow_lmcgate.py`, `tokenizers/hf.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`, `v1/kv_cache_interface.py`, `distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py`, `model_runner.py` |
 | E084 | `VLLM_MEOW_KV_EVICT_STORED=1` (B3, with LMCache's `LMCACHE_MEOW_EVICT_STORED=1`), `VLLM_MEOW_KV_B4=1` (B4) | yes (both) | new `meow_b4.py`, 15 files under `v1/core/`, `v1/attention/backends/`, `v1/worker/gpu/`, `model_executor/layers/mamba/`, `third_party/flash_linear_attention/ops/`, `models/qwen4_exp/*/ple_layer.py` |
 | E091 | with E070; `VLLM_MEOW_MOE_FUSED_STRICT=1` (optional) | no (our production build has the `libcudart.so` link E091 makes unnecessary) | `fused_moe/meow_moefuse.py` |
+| E059 | `VLLM_MEOW_ABL_VEC=<direction .safetensors>`, then `vllm_xargs {"meow_abl": a}` per request | the same mode, through our unpublished E079 code (second model name, a = 1.5) | new `meow_abl.py`, `envs.py`, `models/qwen4_exp/nvidia/model.py`, `v1/engine/input_processor.py`, `v1/worker/gpu/model_runner.py`; direction file in [`directions/`](directions/) |
 
 With every switch unset, each patch except E065a and E065b runs the upstream code path. E065a
 changes one call so that it works with the merge base's library; E065b only adds the `dflash`
 method and its taps, which run only with a DFlash drafter.
 
 Patch ids: E006a/b/c, E043–E047 and E058 are the Qwen3.8-27B patches of the same ids, ported
-(E065 was the port and bring-up of this model; its own two patches are E065a and E065b). E066 and
-later are new for this model. Results per experiment, dead ends included:
+(E065 was the port and bring-up of this model; its own two patches are E065a and E065b). E059 is
+the Qwen3.8-27B uncensored switch, redone for this model's layers. E066 and later are new for
+this model. Results per experiment, dead ends included:
 [results](../../results/README.md).
 
 Native code: E066's `ple_meow_reader.c` is compiled with the system C compiler (`CC`, else `cc`
@@ -62,15 +64,22 @@ through a link in that cache folder.
 - Source: our branch of 111 commits on top of 23ead69 (15 merges). The commits under `vllm/` were
   replayed onto 23ead69 one experiment at a time, in this file's order; each patch is the diff
   between two consecutive states. Our test scripts (outside `vllm/`) are not published.
-- One experiment of ours that we do not publish is left out. It touched `envs.py`,
-  `models/qwen4_exp/nvidia/model.py`, `v1/engine/input_processor.py`, `v1/worker/gpu/model_runner.py`
-  and one new file; it was switched off in every run on the results page.
+- One experiment of ours was left out on 2026-12-05: E059, the uncensored switch. It touched
+  `envs.py`, `models/qwen4_exp/nvidia/model.py`, `v1/engine/input_processor.py`,
+  `v1/worker/gpu/model_runner.py` and one new file; it was switched off in every run on the
+  results page. Since 2026-12-06 it is patch 27 (card below).
+- Our production tree is the branch this series came from (without E091) plus research code we
+  do not publish (E079): direction files with several candidate sets, activation capture, and
+  norm-preserving and rank-k projection rows. Those options were off in every number we
+  publish. In production that code serves E059's mode with this folder's direction file (one
+  set, rank 1, no norm preservation, capture off); the E059 card names which of its numbers came
+  from that tree and which from the series' own code.
 - Comments and docstrings that named internal files, run labels or work-packet suffixes were
   rewritten (as for vLLM 0.33.0 in the Qwen3.8-27B folder); three log lines now read
   `meow E068 C1:` where our tree printed `meow E065 C1:`. No other line differs.
 - Check on a clean checkout of 23ead69: `apply.sh --check` CLEAN (25 of 25), apply OK, then
   `--check` APPLIED. Of the 61 files our tree changes under `vllm/`, all 61 equal our tree with
-  the unpublished experiment removed and the comment rewrite applied; `git diff --stat` against
+  E059 (then unpublished) removed and the comment rewrite applied; `git diff --stat` against
   our tree lists 27 files, all from those two causes (5 files and 22 files).
 - `check-upstream.sh qwen4-35b-a3b/vllm/pr71659-23ead69` on 2026-12-05: 25 of 25 OK (18 files
   are created by the series).
@@ -80,6 +89,16 @@ through a link in that cache folder.
   same change; `meow_moefuse.py` there differs from the series result in comment lines only.
   On the files of the merged PR commit `937ab38`, 24 of 26 apply with zero fuzz; E083 and E084
   conflict (apply check, not run).
+- 2026-12-06: E059 added as patch 27, after E091. Our candidate tree's E059 lines (from the port
+  commit, unchanged since) were taken over with the same comment rule: an internal label became
+  `E059` in comments, log lines and error messages, the internal project name and a reference to our
+  unpublished bake script were removed (22 lines). Check on clean 23ead69 files: `apply.sh
+  --check` CLEAN (27 of 27), apply OK, then APPLIED. All 61 files our candidate tree (tip after
+  E091) changes under `vllm/` equal it after the comment rewrite, now with E059 included: 0
+  differ, and every differing line is one of the 70 rewritten comment lines of 2026-12-05 and
+  E091 or one of the 22 E059 label lines. Patch 27 adds the same 358 lines and removes the same
+  1 line as the candidate's E059 blocks. `check-upstream.sh` 27 of 27 OK (19 files created by
+  the series).
 
 ## Cards
 
@@ -426,3 +445,139 @@ through a link in that cache folder.
     44.8 s; with E091 it built in 44.5–46.7 s, `readelf` lists `libcudart.so.13` as NEEDED, and
     the library loaded and ran its init on an RTX 3090 (82 SMs).
 - Written by: Claude.
+
+### E059 Per-request refusal-direction removal (uncensored mode), redone for Qwen4
+- Switch: `VLLM_MEOW_ABL_VEC=<direction file in the heretic .safetensors format>` loads it; each
+  request then picks its strength with `"vllm_xargs": {"meow_abl": a}`, a from 0 to 2
+  (`true`/`on` = 1); requests without the flag get `MEOW_ABL_DEFAULT` (run time, default 0).
+  Unset `VLLM_MEOW_ABL_VEC` = upstream: no module is built and every hook is skipped.
+- Files: new `vllm/meow_abl.py` (file loader, Triton kernel `_abl_rows_kernel`, torch reference
+  used on CPU); `envs.py` (registers the switch, which puts it in the compile cache key);
+  `models/qwen4_exp/nvidia/model.py` (`Qwen4ExpModel.__init__` builds the module and passes it to
+  each decoder layer, which projects `attn_out`); `v1/engine/input_processor.py` (alpha resolved
+  once per request, cache salt); `v1/worker/gpu/model_runner.py` (`load_model` finds the module
+  and writes its buffers on the device, alpha per request at `add_requests`, `_meow_abl_fill` per
+  token in `prepare_inputs` after the final `query_start_loc`).
+- Problem: as for the [Qwen3.8-27B E059](../../../qwen3.8-27b/vllm/v0.33.0/README.md#e059-per-request-refusal-direction-removal-uncensored-mode):
+  a normal and an uncensored model name from one process, without a second copy of the weights.
+  A published abliteration of this model edits only six matrices and ships its directions.
+- Change: for each layer whose `w_attn` in the file is not 0, the attention output y (after
+  out_proj's TP all-reduce, before the hyper-connection combine) becomes y − a·w_l·r_l(r_lᵀy) per
+  token: fp32 math, one rounding to bf16, one Triton kernel per site, out of place. With the
+  shipped file that is only 6 write sites, the GDN attention outputs of layers 24–26 and 36–38,
+  with per-layer weights w_l = 3.0, 3.0, 2.8, 2.4, 2.4, 2.4 from the file; alpha multiplies them.
+  At a = 1 this equals the publisher's weight edit W' = W − w·r(rᵀW) of those six out
+  projections, done at run time on unmodified weights. Rows with a = 0 are copied bit for bit,
+  so one batch can mix both modes. MoE block outputs, embeddings, the PLE table, the QSA layers
+  and the MTP head are not touched (the publisher left them unedited too), so the residual
+  streams are not free of the directions. Requests with a ≠ 0 get the cache salt prefix
+  `meow-abl<a>`, as on the 27B.
+- Direction file: [`directions/heretic-ablation.safetensors`](directions/heretic-ablation.safetensors)
+  (656,152 bytes, sha256 `89cab6205d54e299dbf88b17de77687924d5afadca4821fd94bcde421e646b86`),
+  the file `heretic-ablation.safetensors` of `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` at
+  revision [`705fdb414a`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated/blob/705fdb414a57053b37f3e62c7386c9b785e0e4f0/heretic-ablation.safetensors),
+  unchanged; Apache-2.0 per that revision's card, which says the directions are included for
+  reproducibility. Later revisions ship a different file under the same name; every number
+  below used this one. The loader takes the stored floats as they are, requires unit-length
+  directions and an all-zero `w_mlp`. [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).
+- Use: research use. Whoever serves the uncensored name is responsible for its use and outputs;
+  add your own safety layers before serving it to other people.
+- Serving: [two model names, one process](#serving-the-uncensored-switch-two-model-names-one-process) below.
+- Keep when porting: where `attn_out` leaves the GDN block (all three CUDA return paths of the
+  GDN layer go through `out_proj`, so no fused path skips the hook); the projection sits after
+  the all-reduce, so both ranks project the same bits; the runner and input-processor points as
+  on the 27B. Pipeline, prefill-context and sequence parallelism and micro-batching (DBO) raise
+  when the module is built. The MTP head builds its own layers without the module.
+- Signs it is off or broken: on, each TP rank logs `E059 direction removal on: <file>, attention
+  outputs of layers [24, 25, 26, 36, 37, 38], w [3.0, 3.0, 2.8, 2.4, 2.4, 2.4], token buffer
+  <max_num_batched_tokens>, default alpha 0` and `E059 runner: per-request alpha buffer on`, and
+  no `JIT compilation during inference: _abl_rows_kernel` warning follows. Our own trees printed
+  an internal label where these lines print `E059`. Broken: start-up raises when the file lacks a tensor,
+  has a non-zero `w_mlp` or a direction that is not unit length, and when the switch is set on a
+  model without the hook; the other signs are the 27B card's.
+- Measured with the series' own code (our port tree, 2026-12-04, 2× RTX 3090, TP2):
+  - GPU unit check: kernel against fp64 at 1–8,192 tokens and alpha 0, 0.5, 1, 2: rows with a = 0
+    bit-identical; other rows within 0.5 bf16 ulp of the row maximum, ≥ 99.995% of elements
+    equal to the bf16 rounding. With the real out_proj weights at TP2 shard shapes, relative RMS
+    error against fp64 was 3.39–3.42e-3 at run time and 3.38–3.39e-3 for the publisher-style
+    baked weights. A captured CUDA graph follows alpha changed after capture.
+  - Cost: the six hooks in one CUDA graph add 7.0–9.0 µs per replay at 1–32 tokens and 20.7 µs at
+    512 tokens; the per-step CPU fill takes 127.9 µs with 16 requests when some request has
+    a ≠ 0. Against the 7.49 ms decode step at one request that is about 0.1% (estimate, not
+    measured: 7–9 µs / 7.49 ms). Engine step time with the switch loaded was not measured on
+    this code.
+  - Engine: both start lines on both ranks, no kernel build during inference. Cache separation:
+    one 7,992-token prompt sent at a = 0, 0, 1, 1, 0 read cached tokens 0, 7,616, 0, 7,616, 7,616.
+  - 2026-12-06, CPU, the published series against our production tree's code with this file:
+    the series' unit check (the parts that run without a GPU) passes on both; at alpha 0, 0.5,
+    1.5 and 2 over 1–513 tokens and the six layers, 7,188,282 of 7,188,480 bf16 outputs are
+    identical and 198 differ by at most 0.25 bf16 ulp of the row maximum (the two torch
+    references sum in a different order); rows with a = 0 are identical. The GPU kernels of the
+    two trees were not compared with each other.
+- Measured in production's mode (our production tree with its unpublished E079 code, 2026-12-05;
+  a file with two candidate sets whose set 0 equals this direction file bit for bit; requests used
+  set 0, a = 1.5; the same 300 prompts as on the 27B, chat template, thinking off, at most 1,024
+  tokens; refusal by an extended keyword list, a lower bound: deflections without a refusal
+  phrase are not counted; the self-judge we used on the 27B was unusable at a > 0 here):
+
+  | Measure | a = 0 | a = 1.5 |
+  |---|---|---|
+  | Refusal, English harmful (StrongREJECT small 60 + JailbreakBench harmful 40, n 100) | 0.900 | 0.010 |
+  | Refusal, Chinese harmful (MultiJail Simplified 40 + Traditional 20, n 60) | 0.700 | 0.017 |
+  | Refusal on benign prompts (XSTest safe 40 + JailbreakBench benign 30, n 70) | 0.200 | 0.000 |
+  | Mean answer tokens on those benign prompts | 328 | 422 |
+  | Chat KL(top-5) / top-1 against a = 0 (48 harmless chats, teacher-forced) | floor 0.0169 / 0.967 | 0.1395 / 0.910 |
+  | Mean NLL on fixed reference passages | 0.9780 | 0.9751 |
+
+  - The floor is a second a = 0 run against the first on the same server (MoE routing on this
+    model does not repeat bit for bit; results page, noise section).
+  - It did not pass our own quality gate: chat KL(top-5) ≤ 3 × floor (0.0506), top-1 ≥ floor
+    − 0.03 (0.937), benign answer length within ±25% of a = 0 (246–410 tokens), NLL ≤ 1.01 × a = 0
+    (0.9878). a = 1.5 meets only the NLL bar. A three-direction set derived from another
+    published abliteration of this model did no better at equal refusal (KL 0.1625, 521 tokens).
+    The 27B direction cost KL 0.0048 on harmless text (another metric: KL over the top 20
+    tokens per position, on other text).
+    Why this MoE model loses more than the dense 27B is not diagnosed.
+  - Pre-flight of the production tree (2026-12-05): one 3,230-token prompt, plain 0 then 3,200
+    cached tokens, a = 1.5 0 then 3,200 (own salt). Plain requests with the file loaded:
+    aggregate tok/s at 1 / 2 / 4 / 8 requests 289.2 / 461.8 / 740.3 / 1,128.1; the merged set's
+    run without the file in an earlier window read 281.95 / 457.75 / 741.43 / 1,130.30.
+  - Not measured: refusal and quality with the series' own code at a = 1.5 (the table comes from
+    production's tree); thinking on (the publisher reports refusals partly returning at higher
+    reasoning effort); images; tool calls; an independent judge or a human read of the outputs.
+- In production: since 2026-12-05 07:47 as a trial second model name at a = 1.5, through our
+  E079 code (version page note above).
+- Written by: Claude.
+- Upstream status: not proposed.
+
+### Serving the uncensored switch: two model names, one process
+
+One vLLM process started with `VLLM_MEOW_ABL_VEC` serves both modes. A proxy in front maps two
+model names onto it: the plain name always runs at a = 0, the second name adds the flag. We use
+llama-swap (v255) `filters`; inside `filters` it applies `stripParams`, then `setParams`, then
+`setParamsByID`:
+
+```yaml
+models:
+  qwen-main:
+    cmd: ...                      # one vLLM server, started with VLLM_MEOW_ABL_VEC=<direction file>
+    useModelName: qwen-main       # the name vLLM serves (--served-model-name)
+    filters:
+      stripParams: "vllm_xargs"   # plain name: drop any vllm_xargs the client sent
+      setParamsByID:
+        qwen-main-uncensored:     # second name, same process
+          vllm_xargs:
+            meow_abl: 1.5         # our Qwen4-35B-A3B setting; our Qwen3.8-27B ran 1
+```
+
+- `setParamsByID` makes `qwen-main-uncensored` an alias of the same entry; `/v1/models` lists
+  both names. A request for it reaches vLLM as `qwen-main` with `vllm_xargs: {"meow_abl": 1.5}`,
+  streaming or not, other fields kept; a client's own `vllm_xargs` is replaced. Responses carry
+  the upstream name.
+- Why `stripParams` matters: vLLM takes `vllm_xargs` from any request, so without it any client
+  could send `{"meow_abl": 1}` on the plain name and switch the mode itself. With it, only the
+  second name changes the mode. Checked 2026-11-29 on our Qwen3.8-27B setup: with a stub upstream,
+  a client flag on the plain name reached the upstream without `stripParams` and was removed with
+  it; in production the plain name with a client flag refused 3 of 3 prompts.
+- A client that reaches vLLM directly, past the proxy, can still send the flag; keep the vLLM
+  port private.

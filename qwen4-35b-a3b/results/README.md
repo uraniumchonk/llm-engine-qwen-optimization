@@ -15,7 +15,10 @@ Conventions on this page:
 - Same-config repeats in one window differ by up to about ±5% per level; we treat smaller
   differences as not separated.
 - All runs: one machine, one pair of RTX 3090 on PCIe (no NVLink), vLLM PR #71659 tree. The
-  measured trees also held one unpublished change of ours, switched off in every run here.
+  measured trees also held E059, published since 2026-12-06 as patch 27, switched off in every
+  run here. Our production tree also carries research code we do not publish (E079: direction
+  files with several candidate sets, activation capture, norm-preserving and rank-k rows); it
+  was not switched on in any run here.
 
 ## Speed against the baselines (2026-12-05, one window, one run per level)
 
@@ -179,6 +182,7 @@ we did not examine why.
 
 | Id | Question | Outcome | Deciding numbers |
 |---|---|---|---|
+| E059 | Uncensored switch: the 27B's per-request direction removal at six GDN attention outputs, with a published direction file | in production as a trial second name (a = 1.5, through our E079 code); did not pass our quality gate | keyword refusal en 0.900 → 0.010 (n 100), zh 0.700 → 0.017 (n 60); chat KL(top-5) 0.1395 against a floor of 0.0169; E059 card |
 | E065 | Bring-up and port of the Qwen3.8-27B set to PR #71659 | adopted: E065a, E045, E046, E047, E058; not adopted: E006a/b/c, E043 (no gain, side-stream overlap upstream), E044 (DFlash only); not ported (not applicable to this model or already upstream): E003, E005, E031, E042, E052, E053 | step ladder rows 1–2 |
 | E065b | DFlash2 instead of MTP | measured, not in production | E065b card; typev2 table |
 | E066 | Async PLE row reader | adopted | E066 card |
