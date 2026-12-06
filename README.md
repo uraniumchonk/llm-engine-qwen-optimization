@@ -4,7 +4,7 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 > **Live in production (since 2026-12-05):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP 2). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
 
-[Qwen4-35B-A3B](#qwen4-35b-a3b) · [Use with your coding agent](#use-it-with-your-coding-agent) · [Key findings & traps](#key-findings--traps) · [Previous stack (27B)](#previous-stack-qwen38-27b) · [Repo map](#whats-inside)
+[Qwen4-35B-A3B](#qwen4-35b-a3b) · [Other builds](#other-builds) · [Use with your coding agent](#use-it-with-your-coding-agent) · [Key findings & traps](#key-findings--traps) · [Previous stack (27B)](#previous-stack-qwen38-27b) · [Repo map](#whats-inside)
 
 ---
 
@@ -57,6 +57,42 @@ MTP 2 stays even across prompt types (238–335 tok/s). The 27B's DFlash2 drafte
 ### Uncensored switch (E059)
 
 One process serves a normal and an uncensored model name: each request can remove published refusal directions from the residual stream at run time (`vllm_xargs {"meow_abl": a}`), and a llama-swap filter gives the second name its flag while stripping it from the plain name. Both direction files ship with their sources and licenses. On the 35B at a = 1.5 (2026-12-05), keyword refusal on 100 English harmful prompts fell from 90% to 1%, but chat KL(top-5) against a = 0 was 0.14 with a rerun floor of 0.017: it did not pass our own quality gate, and we serve it as a trial. On the 27B (2026-11-29), judge-rated refusal fell from 91% to 12% at a harmless-text KL of 0.0048. Cards and serving setup: [35B](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#e059-per-request-refusal-direction-removal-uncensored-mode-redone-for-qwen4), [27B](qwen3.8-27b/vllm/v0.33.0/README.md#e059-per-request-refusal-direction-removal-uncensored-mode).
+
+---
+
+## Other builds (quick lookup)
+
+<a id="other-builds"></a>
+Builds on similar consumer GPUs, ours and other people's. Each row links to its details below. Numbers come from each build's own page and benchmark, so compare them roughly.
+
+| Build | GPUs | Model | Weights · KV | Drafter | 1 request | Uses patches from here |
+|---|---|---|---|---|---|---|
+| [This repo, live](#ob-ours-35b) | 2× 3090, PCIe, no NVLink | Qwen4-35B-A3B | W4A16 experts + FP8 PLE · BF16, 597K | MTP 2 | 282 tok/s | — |
+| [This repo, previous](#ob-ours-27b) | 2× 3090, PCIe, no NVLink | Qwen3.8-27B | AWQ-INT4 · FP8, 467K | DFlash2 W4A16, K=7 | 130–507 tok/s | — |
+| [TheInfamousJrod 27B, 4 GPUs](#ob-jrod-27b) | 4× 3090, 2 NVLink pairs | Qwen3.8-27B | BF16 · BF16, 262K | DFlash2 Kapitsa W4A16, k=11 | 327 tok/s | yes (8 patches) |
+| [TheInfamousJrod 27B, 2 GPUs](#ob-jrod-27b) | 2× 3090, 1 NVLink pair | Qwen3.8-27B | official FP8 · BF16, 131K | DFlash2 Kapitsa W4A16, k=11 | 330 tok/s | yes (8 patches) |
+| [TheInfamousJrod 35B, 2 GPUs](#ob-jrod-35b) | 2× 3090, 1 NVLink pair | Qwen4-35B-A3B | NVFP4 + INT8 dense · BF16, 602K | DFlash2, k=7 | 340 tok/s | no |
+| [TheInfamousJrod 35B, 4 GPUs](#ob-jrod-35b) | 4× 3090, 2 NVLink pairs, EP 4 | Qwen4-35B-A3B | NVFP4 + INT8 dense · BF16, 1.13M | DFlash2, k=7 | 334 tok/s | no |
+| [TheInfamousJrod 35B, RTX 5090](#ob-jrod-35b) | 1× RTX 5090 | Qwen4-35B-A3B | NVFP4 · NVFP4 QSA, 1.12M | DFlash2, k=7 | 480 tok/s | no |
+
+<details>
+<summary>Details and sources</summary>
+
+<a id="ob-ours-35b"></a>
+**This repo, live (Qwen4-35B-A3B).** Decode tok/s at 1 request from the throughput table [above](#qwen4-35b-a3b) (2026-12-05, one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
+
+<a id="ob-ours-27b"></a>
+**This repo, previous (Qwen3.8-27B).** Range over the six `typev2` prompt types at 1 stream (prose 130, numeric 507); details [below](#previous-stack-qwen38-27b). Patch set: [`qwen3.8-27b/`](qwen3.8-27b/).
+
+<a id="ob-jrod-27b"></a>
+**TheInfamousJrod, Qwen3.8-27B** ([repo](https://github.com/TheInfamousJrod/qwen38-27b-sm86-tuning), read 2026-12-06). vLLM 0.34.0rc1; 1-request numbers are LocalMaxxing `reasoning-v1` with the Kapitsa drafter quantized by their own W4A16 packer (`code-v1`: 149–154 tok/s). Their page also has a stock-vLLM 8-bit shootout on 2× 3090 (official FP8, INT8 W8A16, SmoothQuant W8A8 with MMLU-1140) and user-space NVLink collectives. They credit this repo for E006, E042, E043, E044, E045, E046, E052 and E058.
+
+<a id="ob-jrod-35b"></a>
+**TheInfamousJrod, Qwen4-35B-A3B** ([repo](https://github.com/TheInfamousJrod/qwen4-35b-a3b-sm86-sm120-tuning), read 2026-12-06). Weights `RadixArk/Qwen4-35B-A3B-NVFP4` (Marlin W4A16 MoE on the 3090s) with dense layers in INT8 ("Turbo v4"); 1-request numbers are SPEED-Bench 1k at concurrency 1. Their table also covers 6× 3090 BF16, FP8 with FP8 KV, and a 1× 3090 GGUF build. These builds use their own patches, not ours.
+
+Missing a build? Open an issue with the link.
+
+</details>
 
 ---
 
