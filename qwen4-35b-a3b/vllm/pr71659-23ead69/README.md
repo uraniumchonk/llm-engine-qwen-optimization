@@ -884,8 +884,19 @@ ms within a window). Whole-stack numbers against the previous production stack a
   partial hit ends in one of them reports more blocks than the pool has (the form of the existing
   Mamba guard), so it waits one schedule call.
 - Keep when porting: upstream vLLM PR #69899 ("Track unmaterialized blocks in BlockPool to prevent
-  same-step CoW hazards", merged 2026-12-10) fixes both forms; this patch is its deferral half. Use
-  the upstream fix when your vLLM has it.
+  same-step CoW hazards", merged 2026-12-10) fixes both forms; this patch is its deferral half,
+  without the marking at hash insertion (Known gap below). Use the upstream fix when your vLLM
+  has it.
+- Known gap (found 2026-12-11, after this card was first published): the guard marks a block
+  when it is taken from the pool. With speculative decoding the scheduler asks for
+  `num_lookahead_tokens` more slots, so a prefill chunk that ends on a block boundary also takes
+  the next block; the chunk that fills that block keys it under its full-block hash one or more
+  schedule calls later. A new request whose partial hit ends in that block, looked up in the
+  keying call, is not held and copies slots that are not written yet (no assertion). Seen only
+  on the CPU replay rig, with a scripted third request; 0 events of that shape in our live
+  engines' logs (a week of v1, the first hour of v2). Upstream #69899 also marks a block when its
+  hash is inserted, which covers it; the same addition on top of this patch (one line in
+  `BlockPool._insert_block_hash`) passed our CPU checks and is not published yet.
 - Signs it is off or broken: with it off and two requests as above, the assertion above on both
   ranks.
 - Measured (2026-12-11):

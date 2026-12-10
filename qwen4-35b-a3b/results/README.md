@@ -240,7 +240,7 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 | **E091** | E070 retried nvcc per layer after failed build | Fixed in series (12-05); prod build already has libcudart.so link | nvcc runs 41 → 1 on failing stub; E091 card |
 | **E100** | Fused MoE round 4: mf6_fused at M ≤ 8 | Bit 32 adopted (v2); bits 1, 2, 4, 8, 16, 64 not adopted | 40 layers M=1 ~−3%, M=4 −2.1% *(microbench)*; E100 card |
 | **E105** | DFlash2 vs MTP after lossless changes; levers found along the way | DFlash2 trails MTP 3.8–5.1% (not adopted)<br>Adopted (v2): E105c, f, g, h, i, k, n<br>Not adopted: E105b (tools), d, e, j, l, m | v2 levers table; cards |
-| **E106** | AssertionError: Chained block copies at 4 requests | Cause found (shared prefix ending mid-block in one schedule call); guard adopted (v2) | CPU replay 43 chains → 0; engine repro alive 10/10 with guard; E106 card |
+| **E106** | AssertionError: Chained block copies at 4 requests | Cause found (shared prefix ending mid-block in one schedule call); guard adopted (v2); a lookahead sub-case it misses was found the same day on the CPU rig (card, Known gap) | CPU replay 43 chains → 0; engine repro alive 10/10 with guard; E106 card |
 
 ## Not tested
 

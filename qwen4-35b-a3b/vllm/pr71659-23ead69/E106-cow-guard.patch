@@ -3,9 +3,11 @@ From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 12:00:00 +0800
 Subject: [PATCH] E106: a prefix-cache hit ending inside a block taken in the same schedule call waits a step
 
-Guards the scheduler race behind `AssertionError: Chained block copies` and the silent case
-next to it (a copy-on-write copy out of a block the step has not written yet). The deferral half
-of upstream vLLM PR #69899 (merged 2026-12-10). VLLM_MEOW_COW_GUARD, default on; 0 = upstream.
+Guards the scheduler race behind `AssertionError: Chained block copies` and the silent copy
+out of a block taken in the same schedule call. Not covered: a block taken one call earlier by
+the speculative-decoding lookahead allocation and keyed in the call (card, Known gap). The
+deferral half of upstream vLLM PR #69899 (merged 2026-12-10). VLLM_MEOW_COW_GUARD, default on;
+0 = upstream.
 
 Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106.
 ---

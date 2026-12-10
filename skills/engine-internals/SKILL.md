@@ -91,7 +91,9 @@ are about to touch, then the layers directly above and below it.
    at 16 heads) are most of what is left of that op (0.070 ms of 0.315 ms at M=4 over 30
    layers). Engine-core scheduler: a copy-on-write copy for a partial prefix hit is queued at
    schedule time and runs before the step's forward, so a block taken in the same schedule
-   call is not written yet when it is copied (E106, vLLM #69899).
+   call is not written yet when it is copied (E106, vLLM #69899). With speculative decoding the
+   lookahead allocation also takes a block one call before the chunk that fills and keys it, so a
+   guard has to mark blocks when they are keyed as well as when they are taken.
 
 ## Related
 
