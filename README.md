@@ -2,7 +2,7 @@
 
 vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwen models (Gated DeltaNet + attention) with speculative decoding on **2× RTX 3090 (PCIe peer-to-peer through a switch, no NVLink)**.
 
-> **Live in production (since 2026-12-05):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP 2). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
+> **Live in production (since 2026-12-05; v2 since 2026-12-11):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP with 4 probabilistic drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
 
 [Qwen4-35B-A3B](#qwen4-35b-a3b) · [Other builds](#other-builds) · [Use with your coding agent](#use-it-with-your-coding-agent) · [Key findings & traps](#key-findings--traps) · [Previous stack (27B)](#previous-stack-qwen38-27b) · [Repo map](#whats-inside)
 
@@ -10,9 +10,22 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 ## Qwen4-35B-A3B
 
-27 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4; 25, the E091 build fix of 2026-12-05 and the E059 uncensored switch of 2026-12-06) + 4 new LMCache 0.5.6 patches stacked on the 27B set. Full setup in [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md); complete tables in [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md).
+43 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4; 25, the E091 build fix of 2026-12-05, the E059 uncensored switch of 2026-12-06 and the 16 v2 patches of 2026-12-11, E100–E106) + 4 new LMCache 0.5.6 patches stacked on the 27B set. Full setup in [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md); complete tables in [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md).
 
 ![Qwen4-35B-A3B on 2x RTX 3090: upstream vs our patches, tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261205.svg)
+
+### v2 against v1 (2026-12-11, same window)
+
+v2 (production since 2026-12-11) against v1 (production 2026-12-05 to 12-11), aggregate tok/s over the same six bench prompts, temperature 0:
+
+| Requests | v1 | v2 | v2 / v1 |
+|---:|---:|---:|---:|
+| **1** | TBD(f35) | TBD(f35) | TBD(f35) |
+| **2** | TBD(f35) | TBD(f35) | TBD(f35) |
+| **4** | TBD(f35) | TBD(f35) | TBD(f35) |
+| **8** | TBD(f35) | TBD(f35) | TBD(f35) |
+
+What v2 changed, lever by lever (all lossless by construction): [results](qwen4-35b-a3b/results/README.md#v2-against-v1-2026-12-11-one-window).
 
 ### Throughput (2026-12-05, same window, one run per level)
 
@@ -67,7 +80,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 
 | Build | GPUs | Model | Weights · KV | Drafter | 1 request | Uses patches from here |
 |---|---|---|---|---|---|---|
-| [This repo, live](#ob-ours-35b) | 2× 3090, PCIe, no NVLink | Qwen4-35B-A3B | W4A16 experts + FP8 PLE · BF16, 597K | MTP 2 | 282 tok/s | — |
+| [This repo, live](#ob-ours-35b) | 2× 3090, PCIe, no NVLink | Qwen4-35B-A3B | W4A16 experts + FP8 PLE · BF16, TBD(f35) | MTP 4, probabilistic | TBD(f35) | — |
 | [This repo, previous](#ob-ours-27b) | 2× 3090, PCIe, no NVLink | Qwen3.8-27B | AWQ-INT4 · FP8, 467K | DFlash2 W4A16, K=7 | 130–507 tok/s | — |
 | [TheInfamousJrod 27B, 4 GPUs](#ob-jrod-27b) | 4× 3090, 2 NVLink pairs | Qwen3.8-27B | BF16 · BF16, 262K | DFlash2 Kapitsa W4A16, k=11 | 327 tok/s | yes (8 patches) |
 | [TheInfamousJrod 27B, 2 GPUs](#ob-jrod-27b) | 2× 3090, 1 NVLink pair | Qwen3.8-27B | official FP8 · BF16, 131K | DFlash2 Kapitsa W4A16, k=11 | 330 tok/s | yes (8 patches) |
@@ -79,7 +92,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 <summary>Details and sources</summary>
 
 <a id="ob-ours-35b"></a>
-**This repo, live (Qwen4-35B-A3B).** Decode tok/s at 1 request from the throughput table [above](#qwen4-35b-a3b) (2026-12-05, one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
+**This repo, live (Qwen4-35B-A3B, v2).** Aggregate tok/s at 1 request and the KV pool from the v2 table [above](#qwen4-35b-a3b) (2026-12-11, temperature 0). Until 2026-12-11 this row read 597K and 282 tok/s with MTP 2 (2026-12-05, one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
 
 <a id="ob-ours-27b"></a>
 **This repo, previous (Qwen3.8-27B).** Range over the six `typev2` prompt types at 1 stream (prose 130, numeric 507); details [below](#previous-stack-qwen38-27b). Patch set: [`qwen3.8-27b/`](qwen3.8-27b/).

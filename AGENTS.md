@@ -17,7 +17,7 @@ one Qwen model at a time, plus the method we used to make and measure them.
 | Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058; E059 (uncensored switch, with its direction file) | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 and E059 since 2026-11-29) |
 | | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production since 2026-11-04, with vLLM 0.33.0 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
-| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP 2, 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06) | in our production since 2026-12-05 (the switches in its model README; production runs E059's mode through unpublished research code, E079) |
+| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP (v2: 4 probabilistic drafts at 1–2 requests, 2 from 3 up), 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06); v2 (2026-12-11): E100, E105a–n, E106, research tools among them off | in our production since 2026-12-05, v2 since 2026-12-11 (the switches in its model README; production runs E059's mode through unpublished research code, E079) |
 | | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production since 2026-12-05 |
 
 What the Qwen3.8-27B set did on our rig (one request, greedy; details in
@@ -37,7 +37,8 @@ requests, one run per level; details in [results](qwen4-35b-a3b/results/README.m
 222.3 / 387.1 / 630.7 on the unpatched PR tree with MTP off, 173.1 / 293.1 / 523.7 / 779.4 with
 the third-party settings for a pair without NVLink, 282.0 / 457.8 / 741.4 / 1,130.3 with our
 vLLM and LMCache sets; decode step at one request 7.49 ms with MTP 2; KV pool 597,328 tokens at a
-262,144-token context limit.
+262,144-token context limit. v2 against v1 (2026-12-11, one window, aggregate tok/s at 1/2/4/8):
+TBD(f35).
 
 ## Guardrails
 
@@ -181,6 +182,11 @@ Answers that memory gets wrong on this stack, all measured:
   alone three times matched in 0 of 560 prompt positions (KL(top-5) mean 6.1e-2); the upstream
   Marlin MoE alignment orders routes with an atomic counter. E069's test switch makes repeats
   identical at an 18–23% speed cost.
+- "A crash that shows up only under concurrent load is a GPU timing problem." `AssertionError:
+  Chained block copies` on Qwen4-35B-A3B (2026-12-11) did not come back when step timing was
+  perturbed (0 of 5 runs); a CPU replay of the real scheduler found the trigger in the arrival
+  pattern (two requests with a shared cached prefix ending inside a block in one schedule call).
+  E106 card; upstream fixed the same race in vLLM #69899.
 
 ## Repo map
 
@@ -197,7 +203,7 @@ scripts/check-upstream.sh               apply one version folder to the upstream
 <model>/<engine>/v<X.Y.Z>/series        patch file names in apply order (# starts a comment); a name may be a relative path into another model's folder of the same engine version
 <model>/<engine>/v<X.Y.Z>/*.patch       git diffs against the untouched upstream files of that tag
 <model>/<engine>/v<X.Y.Z>/README.md     one card per patch
-<model>/<engine>/v<X.Y.Z>/ext/          sources built beside the series, not applied by apply.sh (v0.33.0: ext/meow_wc/ for E053, since 2026-11-28)
+<model>/<engine>/v<X.Y.Z>/ext/          sources built beside the series, not applied by apply.sh (v0.33.0: ext/meow_wc/ for E053, since 2026-11-28; pr71659-23ead69: ext/meow_gdn_split/ for E105f, since 2026-12-11)
 <model>/<engine>/v<X.Y.Z>/directions/   direction files that E059 loads (VLLM_MEOW_ABL_VEC), with the 27B's extraction script (2026-12-06)
 <model>/<engine>/v<X.Y.Z>/THIRD-PARTY-LICENSES  source and license of third-party code and files in that folder
 <model>/<engine>/v<X.Y.Z>/test-only/    patches used only for testing, not in series
@@ -243,6 +249,11 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   E059 (2026-12-06, both vLLM folders): with `VLLM_MEOW_ABL_VEC` unset no module is built and
   the upstream path runs; with it set, requests without `vllm_xargs {"meow_abl": a}` run at a = 0
   (bit-identical rows) and every step pays the hooks' cost (card).
+  2026-12-11, 35B v2 patches: unset means the upstream path for E100 and E105b–n; E105a changes
+  the DFlash2 probabilistic draft path; E106 is on by default (`VLLM_MEOW_COW_GUARD=0` turns it
+  off). `VLLM_MEOW_GDN_SPLIT=1` (E105f) needs `_meow_gdn_split.so` built from
+  `qwen4-35b-a3b/vllm/pr71659-23ead69/ext/meow_gdn_split/` first; `VLLM_MEOW_DRAFT_VOCAB`
+  (E105c) needs your own token list.
 
 ## How patches are checked
 
@@ -258,6 +269,12 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   options were off in every number we publish. On this MoE model the
   quality reference is a rerun floor measured with the same tool (results page, noise section):
   chat KL(top-5) between two server starts was 0.014–0.026, far above the 27B levels below.
+- 2026-12-11: the 35B v2 patches (E100, E105a–n, E106) added as patches 28–43
+  (`check-upstream.sh` 43/43). They change the 27-patch tree exactly as our v2 production
+  commits changed our 2026-12-05 production tree, apart from comment and log-line rewrites and
+  six lines where v2 code read the unpublished E079 code (model README, "Checked on
+  2026-12-11"). Research tools on that branch are published with their switches off. The v2
+  levers are lossless by construction; each card names its exactness check.
 - Every series applies with zero fuzz to its upstream tag (`check-upstream.sh`). The
   model README gives the date of the last check and whether the patched files equal the
   ones our production engine runs. Checked 2026-11-07: vLLM 0.33.0 wheel, 7 files;
