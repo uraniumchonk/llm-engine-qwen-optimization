@@ -40,10 +40,15 @@ no unpublished code switched on. Details: [results](results/README.md#v2-against
 
 | Metric | v1 | v2 |
 |---|---|---|
-| **Aggregate tok/s**<br>*(1 / 2 / 4 / 8 req)* | TBD(f35) | TBD(f35) |
-| **Decode step**<br>*(1 req)* | TBD(f35) | TBD(f35) |
-| **Accepted draft tokens per step**<br>*(1 req)* | TBD(f35) | TBD(f35) |
-| **KV pool** | TBD(f35) | TBD(f35) |
+| **Decode tok/s, sampled replay of our traffic**<br>*(1 req, 41 agent requests, not published)* | 339.7 | **387.9** (+14.2%) |
+| **Decode step**<br>*(same replay)* | 8.56 ms | **8.24 ms** |
+| **Accepted draft tokens per step**<br>*(same replay)* | 1.919 | **2.211** |
+| **Aggregate tok/s at temperature 0**<br>*(six bench prompts, 1 / 2 / 4 / 8 req)* | 322.3 / 488.5 / 781.1 / 1,171.2 | 340.1 / 481.0 / 817.5 / 1,171.2 |
+| **KV pool**<br>*(production engine, 262,144 max context)* | 584,403 tokens | 561,182 tokens |
+
+One run per version. The replay and the typev2 suite (results page) are the v2-vs-v1 comparison;
+the temperature-0 sweep repeats the 2026-12-05 method and undersells v2, whose probabilistic
+drafts lose about 10% on temperature-0 requests (E105g card).
 
 ### Summary of measured results (2026-12-05)
 
@@ -176,7 +181,7 @@ LMCACHE_MEOW_RESERVE_FALLBACK=1
 LMCACHE_MEOW_SYNC_EVICT=1
 ```
 
-> v2 (2026-12-11) runs the same production tree layout: the 43 patches minus E091 (our venv has the `libcudart.so` link instead) plus the unpublished E079 code below. The vLLM process also sets two switches of an LMCache change from 2026-12-08 that this repo does not have yet (`LMCACHE_MEOW_OFFER_PIN=1`, `LMCACHE_MEOW_HIT_OFFER=1`); LMCache in the v2 window: TBD(f35).
+> v2 (2026-12-11) runs the same production tree layout: the 43 patches minus E091 (our venv has the `libcudart.so` link instead) plus the unpublished E079 code below. The vLLM process also sets two switches of an LMCache change from 2026-12-08 that this repo does not have yet (`LMCACHE_MEOW_OFFER_PIN=1`, `LMCACHE_MEOW_HIT_OFFER=1`); In the v1/v2 window both versions ran with the same test LMCache server pair.
 >
 > Our production engine also carries unpublished research code (E079: direction files with several candidate sets, activation capture, norm-preserving and rank-k projection rows); none of it was switched on in the measurements on the results page. It serves the uncensored name in E059's mode (one set, rank 1); the E059 card names the tree behind each of its numbers. Measurements are single runs or two interleaved runs per arm on this rig under the dates given; same-config runs differ by up to about ±5% per level.
 

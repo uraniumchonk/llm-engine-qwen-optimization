@@ -37,8 +37,10 @@ requests, one run per level; details in [results](qwen4-35b-a3b/results/README.m
 222.3 / 387.1 / 630.7 on the unpatched PR tree with MTP off, 173.1 / 293.1 / 523.7 / 779.4 with
 the third-party settings for a pair without NVLink, 282.0 / 457.8 / 741.4 / 1,130.3 with our
 vLLM and LMCache sets; decode step at one request 7.49 ms with MTP 2; KV pool 597,328 tokens at a
-262,144-token context limit. v2 against v1 (2026-12-11, one window, aggregate tok/s at 1/2/4/8):
-TBD(f35).
+262,144-token context limit. v2 against v1 (2026-12-11, one window, one run): sampled replay of our traffic at 1 request
+387.9 vs 339.7 decode tok/s (+14.2%), step 8.24 vs 8.56 ms; temperature-0 sweep at 1/2/4/8
+340.1 / 481.0 / 817.5 / 1,171.2 vs 322.3 / 488.5 / 781.1 / 1,171.2 (undersells v2, E105g card);
+KV pool 561,182 tokens (v1 584,403).
 
 ## Guardrails
 

@@ -28,39 +28,77 @@ v1 = our production from 2026-12-05 to 2026-12-11 (27 patches; MTP 3 drafts at 1
 from 3 up, greedy drafts with local argmax); v2 = production since 2026-12-11 (43 patches, switches
 in the [model README](../README.md#production-environment-switches); MTP 4 drafts at 1–2 requests
 and 2 from 3 up, probabilistic drafts, block verification). Both on the production model folder
-(Qwen's 2026-12-07 MTP weights), in one window, with no unpublished code switched on. Window and
-LMCache settings: TBD(f35).
+(Qwen's 2026-12-07 MTP weights), in one window (2026-12-11, 06:15–06:45, v1 first, each a fresh
+engine), with no unpublished code switched on and the same test LMCache server pair for both. One
+run per version. The machine carried its usual other work: 1-minute load about 8–18.
 
-Sweep over the six bench prompts (conventions above):
+**Sampled replay of our own traffic** (41 agent requests at their own sampling settings, not
+published; 1 request at a time, no added load). This and typev2 are the v2-vs-v1 comparison.
 
-| Arm | 1 | 2 | 4 | 8 | per-stream at 1 | accepted / step | step at 1 | KV pool (tokens) |
-|---|---|---|---|---|---|---|---|---|
-| v1 | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) |
-| v2 | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) |
+| Arm | decode tok/s | step | accepted / step | 1-minute load at start |
+|---|---|---|---|---|
+| v1 | 339.7 | 8.56 ms | 1.919 | 8.4 |
+| v2 | **387.9** (+14.2%) | **8.24 ms** | **2.211** | 18.6 |
 
-typev2 (256 max tokens, temperature 0, 2 repeats; aggregate tok/s at 1 / 4 / 8 streams):
+Decode tok/s = (output tokens − 1 per request) / decode time; step = decode time / steps.
 
-| Type | v1 c1 / c4 / c8 | v2 c1 / c4 / c8 |
-|---|---|---|
-| numeric | TBD(f35) | TBD(f35) |
-| code | TBD(f35) | TBD(f35) |
-| realjob | TBD(f35) | TBD(f35) |
-| mixed | TBD(f35) | TBD(f35) |
-| prose | TBD(f35) | TBD(f35) |
-| chitchat | TBD(f35) | TBD(f35) |
+**Sweep over the six bench prompts at temperature 0** (conventions above; the 2026-12-05 method):
 
-Long prompts at 1 request (forced output length; prefill tok/s, time to first token, decode tok/s):
+| Arm | 1 | 2 | 4 | 8 | per-stream at 1 | accepted / step at 1 | step at 1 |
+|---|---|---|---|---|---|---|---|
+| v1 | 322.3 | 488.5 | 781.1 | 1,171.2 | 335.85 | 1.714 | 8.08 ms |
+| v2 | 340.1 | 481.0 | 817.5 | 1,171.2 | 362.68 | 1.679 | 7.39 ms |
 
-| Prompt × output | v1 prefill / TTFT / decode | v2 prefill / TTFT / decode |
-|---|---|---|
-| 16K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
-| 64K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
-| 128K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
-| 254K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
+This sweep undersells v2: at temperature 0 its probabilistic drafts give back their acceptance gain
+(E105g card: temperature-0 requests lose about 10% against greedy drafts on the same build;
+accepted per step at 2/4/8 requests 1.586 / 1.333 / 1.324 for v1, 1.628 / 1.269 / 1.202 for v2).
 
-Temperature-0 requests (this page's sweeps and typev2) are the case where probabilistic drafts
-cost speed (E105g card: about −10% on a temperature-0 sweep against greedy drafts on the same
-build); our sampled agent traffic is the case they were built for.
+**KV pool** on the production engine (start log, 262,144-token context limit): v1 584,403 tokens,
+v2 561,182 tokens.
+
+**typev2** (256 max tokens, temperature 0, mean of 2 repeats in one run; aggregate tok/s at 1 / 4 / 8
+streams):
+
+| Type | v1 c1 / c4 / c8 | v2 c1 / c4 / c8 | v2 vs v1 |
+|---|---|---|---|
+| numeric | 443.8 / 1,090.5 / 1,702.7 | 572.4 / 1,171.8 / 1,869.5 | +29.0% / +7.4% / +9.8% |
+| code | 353.2 / 800.2 / 1,309.1 | 411.5 / 863.9 / 1,398.3 | +16.5% / +8.0% / +6.8% |
+| prose | 240.2 / 675.3 / 1,055.2 | 245.5 / 683.6 / 1,093.2 | +2.2% / +1.2% / +3.6% |
+| mixed | 291.5 / 777.8 / 1,234.8 | 306.2 / 798.7 / 1,225.7 | +5.0% / +2.7% / −0.7% |
+| realjob | 234.1 / 481.1 / 748.9 | 239.9 / 504.2 / 706.6 | +2.5% / +4.8% / −5.6% |
+| chitchat | 130.2 / 389.5 / 633.0 | 118.8 / 343.0 / 568.3 | −8.8% / −11.9% / −10.2% |
+
+In other windows the same build's chitchat and realjob cells moved by up to about 30% between
+repeat runs, code and numeric by under 3%: in one run, chitchat and realjob do not separate the
+two versions.
+
+**Long prompts** (1 request, server-default sampling, output length forced; decode tok/s):
+
+| Prompt (tokens) | v1 1K / 4K / 8K out | v2 1K / 4K / 8K out | v2 vs v1 |
+|---|---|---|---|
+| 16,374 | 300.0 / 319.7 / 333.0 | 332.0 / 387.1 / 371.8 | +10.7% / +21.1% / +11.6% |
+| 65,526 | 317.3 / 355.2 / 360.4 | 384.5 / 347.2 / 425.3 | +21.2% / −2.3% / +18.0% |
+| 131,062 | 331.3 / 353.7 / 379.4 | 377.3 / 361.6 / 419.0 | +13.9% / +2.2% / +10.5% |
+| 253,885 | 349.7 / 352.3 / 348.0 | 355.1 / 395.7 / 429.0 | +1.5% / +12.3% / +23.3% |
+
+Single decode cells moved by up to about 20% between repeat runs in other windows: read the rows,
+not one cell. Time to first token in this run: v1 1.53–1.60 / 6.40–6.52 / 13.19–13.34 /
+27.18–27.46 s, v2 1.59–1.76 / 6.59–6.96 / 13.56–13.88 / 28.13–28.92 s for the four prompt
+sizes (v1 9,245–10,680 prompt tok/s, v2 8,778–10,329). In repeat runs in other windows the two
+were within 2%; this is one run, and we claim no prefill difference either way.
+
+**Under CPU load** (replay above; busy-loop processes on the 24 hardware threads next to the engine):
+
+| Added load | v1 tok/s / step / accepted | v2 tok/s / step / accepted | v2 vs v1 |
+|---|---|---|---|
+| none | 339.7 / 8.56 ms / 1.919 | 387.9 / 8.24 ms / 2.211 | +14.2% |
+| 24 at nice 19 | 326.8 / 8.80 ms / 1.889 | 394.3 / 8.47 ms / 2.355 | +20.6% |
+| 12 at nice 0 | 320.3 / 8.75 ms / 1.812 | 387.2 / 8.47 ms / 2.289 | +20.9% |
+| 24 at nice 0 | 281.4 / 10.31 ms / 1.913 | 319.5 / 10.32 ms / 2.311 | +13.5% |
+
+24 processes at nice 19 or 12 at normal priority cost each version 2–3% in step time; 24 at normal
+priority cost 20% (v1) and 25% (v2), and there v2's step equals v1's: its lead then comes from
+accepted tokens per step alone.
 
 ### v2 levers, measured one at a time (2026-12-10 and 12-11)
 

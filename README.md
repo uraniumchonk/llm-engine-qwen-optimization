@@ -16,14 +16,22 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 ### v2 against v1 (2026-12-11, same window)
 
-v2 (production since 2026-12-11) against v1 (production 2026-12-05 to 12-11), aggregate tok/s over the same six bench prompts, temperature 0:
+v2 (production since 2026-12-11) against v1 (production 2026-12-05 to 12-11), one run each:
+
+- **Our own traffic, sampled replay at 1 request** (41 agent requests at their own sampling settings): **387.9 vs 339.7 decode tok/s (+14.2%)**; step 8.24 vs 8.56 ms, accepted draft tokens per step 2.211 vs 1.919.
+- **typev2 at temperature 0** (aggregate, 1 / 4 / 8 streams): numeric +29% / +7% / +10%, code +17% / +8% / +7%, prose +1% to +4%, mixed −1% to +5%; chitchat −9% to −12% and realjob −6% to +5%, two types whose cells moved up to about 30% between repeat runs in other windows.
+- **Long prompts at 1 request** (16K–254K tokens, 1K–8K output): decode faster in 11 of 12 cells (+1.5% to +23%).
+
+The temperature-0 sweep of the 2026-12-05 method (six bench prompts, aggregate tok/s) undersells v2: its probabilistic drafts lose about 10% on temperature-0 requests ([E105g card](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md)).
 
 | Requests | v1 | v2 | v2 / v1 |
 |---:|---:|---:|---:|
-| **1** | TBD(f35) | TBD(f35) | TBD(f35) |
-| **2** | TBD(f35) | TBD(f35) | TBD(f35) |
-| **4** | TBD(f35) | TBD(f35) | TBD(f35) |
-| **8** | TBD(f35) | TBD(f35) | TBD(f35) |
+| **1** | 322.3 tok/s | 340.1 tok/s | 1.06× |
+| **2** | 488.5 tok/s | 481.0 tok/s | 0.98× |
+| **4** | 781.1 tok/s | 817.5 tok/s | 1.05× |
+| **8** | 1,171.2 tok/s | 1,171.2 tok/s | 1.00× |
+
+KV pool of the production engine: 561,182 tokens on v2 (584,403 on v1).
 
 What v2 changed, lever by lever (all lossless by construction): [results](qwen4-35b-a3b/results/README.md#v2-against-v1-2026-12-11-one-window).
 
@@ -80,7 +88,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 
 | Build | GPUs | Model | Weights · KV | Drafter | 1 request | Uses patches from here |
 |---|---|---|---|---|---|---|
-| [This repo, live](#ob-ours-35b) | 2× 3090, PCIe, no NVLink | Qwen4-35B-A3B | W4A16 experts + FP8 PLE · BF16, TBD(f35) | MTP 4, probabilistic | TBD(f35) | — |
+| [This repo, live](#ob-ours-35b) | 2× 3090, PCIe, no NVLink | Qwen4-35B-A3B | W4A16 experts + FP8 PLE · BF16, 561K | MTP 4, probabilistic | 340 tok/s (temp 0) | — |
 | [This repo, previous](#ob-ours-27b) | 2× 3090, PCIe, no NVLink | Qwen3.8-27B | AWQ-INT4 · FP8, 467K | DFlash2 W4A16, K=7 | 130–507 tok/s | — |
 | [TheInfamousJrod 27B, 4 GPUs](#ob-jrod-27b) | 4× 3090, 2 NVLink pairs | Qwen3.8-27B | BF16 · BF16, 262K | DFlash2 Kapitsa W4A16, k=11 | 327 tok/s | yes (8 patches) |
 | [TheInfamousJrod 27B, 2 GPUs](#ob-jrod-27b) | 2× 3090, 1 NVLink pair | Qwen3.8-27B | official FP8 · BF16, 131K | DFlash2 Kapitsa W4A16, k=11 | 330 tok/s | yes (8 patches) |
@@ -92,7 +100,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 <summary>Details and sources</summary>
 
 <a id="ob-ours-35b"></a>
-**This repo, live (Qwen4-35B-A3B, v2).** Aggregate tok/s at 1 request and the KV pool from the v2 table [above](#qwen4-35b-a3b) (2026-12-11, temperature 0). Until 2026-12-11 this row read 597K and 282 tok/s with MTP 2 (2026-12-05, one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
+**This repo, live (Qwen4-35B-A3B, v2).** Aggregate tok/s at 1 request from the temperature-0 sweep of the v2 table [above](#qwen4-35b-a3b) (2026-12-11, one run; on our sampled traffic v2 decodes 388 tok/s at 1 request), KV pool from the production engine's start log. Until 2026-12-11 this row read 597K and 282 tok/s with MTP 2 (2026-12-05, one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
 
 <a id="ob-ours-27b"></a>
 **This repo, previous (Qwen3.8-27B).** Range over the six `typev2` prompt types at 1 stream (prose 130, numeric 507); details [below](#previous-stack-qwen38-27b). Patch set: [`qwen3.8-27b/`](qwen3.8-27b/).
