@@ -1,7 +1,9 @@
 # Qwen4-35B-A3B results
 
 Every number below was recounted on 2026-12-05 from the raw result files of the run it names
-(sweep and bench JSON, Prometheus counters, engine and LMCache logs). Rig and flags:
+(sweep and bench JSON, Prometheus counters, engine and LMCache logs). The v2 section (added
+2026-12-11) takes its whole-stack tables from one window of 2026-12-11 and its lever rows from the
+run records of the 2026-12-10/11 windows named in the cards. Rig and flags:
 [model README](../README.md#test-rig). Patch cards:
 [vLLM](../vllm/pr71659-23ead69/README.md), [LMCache](../lmcache/v0.5.6/README.md).
 
@@ -19,6 +21,65 @@ Conventions on this page:
   run here. Our production tree also carries research code we do not publish (E079: direction
   files with several candidate sets, activation capture, norm-preserving and rank-k rows); it
   was not switched on in any run here.
+
+## v2 against v1 (2026-12-11, one window)
+
+v1 = our production from 2026-12-05 to 2026-12-11 (27 patches; MTP 3 drafts at 1–2 requests and 2
+from 3 up, greedy drafts with local argmax); v2 = production since 2026-12-11 (43 patches, switches
+in the [model README](../README.md#production-environment-switches); MTP 4 drafts at 1–2 requests
+and 2 from 3 up, probabilistic drafts, block verification). Both on the production model folder
+(Qwen's 2026-12-07 MTP weights), in one window, with no unpublished code switched on. Window and
+LMCache settings: TBD(f35).
+
+Sweep over the six bench prompts (conventions above):
+
+| Arm | 1 | 2 | 4 | 8 | per-stream at 1 | accepted / step | step at 1 | KV pool (tokens) |
+|---|---|---|---|---|---|---|---|---|
+| v1 | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) |
+| v2 | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) | TBD(f35) |
+
+typev2 (256 max tokens, temperature 0, 2 repeats; aggregate tok/s at 1 / 4 / 8 streams):
+
+| Type | v1 c1 / c4 / c8 | v2 c1 / c4 / c8 |
+|---|---|---|
+| numeric | TBD(f35) | TBD(f35) |
+| code | TBD(f35) | TBD(f35) |
+| realjob | TBD(f35) | TBD(f35) |
+| mixed | TBD(f35) | TBD(f35) |
+| prose | TBD(f35) | TBD(f35) |
+| chitchat | TBD(f35) | TBD(f35) |
+
+Long prompts at 1 request (forced output length; prefill tok/s, time to first token, decode tok/s):
+
+| Prompt × output | v1 prefill / TTFT / decode | v2 prefill / TTFT / decode |
+|---|---|---|
+| 16K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
+| 64K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
+| 128K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
+| 254K × 1K / 4K / 8K | TBD(f35) | TBD(f35) |
+
+Temperature-0 requests (this page's sweeps and typev2) are the case where probabilistic drafts
+cost speed (E105g card: about −10% on a temperature-0 sweep against greedy drafts on the same
+build); our sampled agent traffic is the case they were built for.
+
+### v2 levers, measured one at a time (2026-12-10 and 12-11)
+
+Each row is an A/B in one window on the stack built up to that lever, one request, our sampled
+replay of 81 agent requests (not published); details and the windows' spreads in each card.
+
+| Lever | Patch | Effect at 1 request |
+|---|---|---|
+| 64K pruned draft head | E105c | step −0.35 ms, about +4% tok/s |
+| GDN verify kernel split over CTAs | E105f | step 8.20 → 8.07 ms, +1.4% |
+| probabilistic drafts cut to top-k / top-p, two kernels | E105g | 344.5 → 360.1 tok/s (+4.5%), accepted per step +9.6% (first version) |
+| 4 drafts at 1 request (speculative config) | — | 360.1 → 371.2 tok/s (one run), 368.9 in a second window |
+| exact-candidate target head | E105h | step 8.65 → 8.41 ms, 375.3 → 388.5 tok/s (+3.5%) |
+| MTP input projections replicated | E105i | step −0.2 ms, 381.6 → 390.9 tok/s |
+| draft top-K 32 per rank | E105g | step −0.14 ms, paired acceptance ratio 1.000 |
+| IPC all-gather | E105k | step 8.21 → 8.19 ms (inside the spread), NCCL kernels per step 7 → 0 |
+| all-reduce fused into combine + norm | E105n | step −0.14 / −0.12 ms (two pairs), bit-identical |
+| fused MoE round 4, bit 32 | E100 | not timed alone in the engine (microbench about −2 to −3% of the MoE block at M ≤ 4) |
+| CoW guard | E106 | step 8.13–8.19 ms with, 8.18 ms without |
 
 ## Speed against the baselines (2026-12-05, one window, one run per level)
 
@@ -202,6 +263,9 @@ we did not examine why.
 | E084 | Retained-state eviction B3, last boundary state B4 | adopted | fill test |
 | E085 | Failed LMCache restores | adopted (relock + recompute policy) | 2/36 → 0/36 |
 | E091 | E070 retried nvcc for every layer after a failed build | fixed in the series (2026-12-05); our production build has the `libcudart.so` link and never failed | nvcc runs 41 → 1 on a failing stub; E091 card |
+| E100 | Fused MoE round 4: what is left of mf6_fused at M ≤ 8 | bit 32 adopted (v2); bits 1, 2, 4, 8, 16, 64 not adopted | 40 layers M=1 about −3%, M=4 −2.1% (microbench); E100 card |
+| E105 | DFlash2 vs MTP after every lossless change; the levers found on the way | DFlash2 trails MTP 3.8–5.1% (not adopted); adopted in v2: E105c, E105f, E105g, E105h, E105i, E105k, E105n; not adopted: E105b (tools), E105d, E105e, E105j, E105l, E105m | v2 levers table; cards |
+| E106 | `AssertionError: Chained block copies` at 4 requests | cause found (two requests with a shared prefix ending inside a block in one schedule call); guard adopted (v2) | CPU replay 43 chains → 0; engine repro alive 10/10 with the guard; E106 card |
 
 ## Not tested
 
@@ -216,3 +280,7 @@ we did not examine why.
 - Long-context prefill and decode beyond the turn table and the fill test were measured on the
   tree before the merge only, and are not on this page.
 - Output quality on tasks (accuracy) for any patch; quality here is NLL and KL only.
+- v2 (2026-12-11): its levers are lossless by construction (proposal changes under rejection
+  sampling, bit-identical kernels, a proven exact head); this page has no NLL or KL comparison
+  for them.
+  E105c with a token list other than ours; the E105f library rebuilt from `ext/` on a GPU.

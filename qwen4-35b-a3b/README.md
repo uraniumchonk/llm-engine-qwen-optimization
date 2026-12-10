@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on 2× RTX 3090
 
-vLLM and LMCache patches for **Qwen4-35B-A3B**—a mixture-of-experts model with Gated DeltaNet (GDN), QSA sparse-attention layers, a per-layer n-gram embedding table (PLE), and a one-layer MTP head—served with MTP speculative decoding. Live in our production since **2026-12-05 07:47**, replacing Qwen3.8-27B.
+vLLM and LMCache patches for **Qwen4-35B-A3B**—a mixture-of-experts model with Gated DeltaNet (GDN), QSA sparse-attention layers, a per-layer n-gram embedding table (PLE), and a one-layer MTP head—served with MTP speculative decoding. Live in our production since **2026-12-05 07:47**, replacing Qwen3.8-27B; the current production stack, **v2** (patches 28–43: E100, E105a–n, E106), since **2026-12-11 06:05**.
 
 Agents start at [`AGENTS.md`](../AGENTS.md). All experiments and measured tables live in [`results/README.md`](results/README.md).
 
@@ -10,6 +10,7 @@ Agents start at [`AGENTS.md`](../AGENTS.md). All experiments and measured tables
 
 - **Model:** Qwen4-35B-A3B — 40 layers (`10 × (3 GDN + 1 QSA)`), 256 routed experts (8 routed + 1 shared active per token), 10M-row PLE n-gram table, 1 MTP layer.
   - Checkpoint: [`Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE`](https://huggingface.co/Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE) — routed experts INT4 (`compressed-tensors`, group 32), PLE table FP8 (20.48 GB), everything else BF16.
+  - Our production model folder (in use since 2026-12-07, v1 and v2 alike) is that checkpoint with two changes: the MTP layer replaced by Qwen's updated MTP weights ([`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), "Update MTP weights (1207)", 2026-12-07; its experts quantized INT4 group 32 like the checkpoint's, the other MTP tensors BF16; main weights unchanged), and the `zh_hant` component of [`LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA`](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) v2.0 merged into `lm_head` at scale 1.0 (it lowers Simplified-Chinese tokens in Traditional-Chinese answers). The 2026-12-05 numbers below are from the checkpoint as published; the v2 table is from the production folder.
 - **Machine:** 2× RTX 3090 (`sm_86`), tensor parallel 2 over PCIe with peer-to-peer on (no NVLink bridge: a PCIe switch between the cards and NVIDIA's open kernel modules with the GeForce P2P patch, [hardware/pcie-p2p.md](../hardware/pcie-p2p.md)); PLE table read from an NVMe SSD.
 
 Why these patches exist for this setup:
@@ -27,8 +28,22 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 | Engine | Folder | Patches | Status |
 |---|---|---|---|
-| **vLLM PR #71659**<br>*(head 23ead69)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | • Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New: E066–E075, E077, E080, E081, E083, E084<br>• Fix: E091, not in the production build<br>• Uncensored switch: E059 *(27 patches)* | Production<br>*(since 2026-12-05)* |
+| **vLLM PR #71659**<br>*(head 23ead69)* | [`vllm/pr71659-23ead69`](vllm/pr71659-23ead69/README.md) | • Bring-up: E065a, E065b<br>• Ported: E006a/b/c, E043–E047, E058<br>• New: E066–E075, E077, E080, E081, E083, E084<br>• Fix: E091, not in the production build<br>• Uncensored switch: E059<br>• v2: E100, E105a–n, E106 (research tools among them off) *(43 patches)* | Production<br>*(since 2026-12-05; v2 since 2026-12-11)* |
 | **LMCache 0.5.6** | [`lmcache/v0.5.6`](lmcache/v0.5.6/README.md) | • 27B set: E014, E030, E033, E034, E062<br>• New: E041, E078, E084, E085 *(9 patches)* | Production<br>*(since 2026-12-05)* |
+
+### v2 against v1 (2026-12-11, one window)
+
+v1 = production from 2026-12-05 to 2026-12-11 (27 patches, MTP 3 drafts at 1–2 requests and 2
+from 3 up, greedy drafts); v2 = the current production (43 patches, MTP 4 drafts at 1–2 requests
+and 2 from 3 up, probabilistic drafts, block verification). Same model folder, both in one window,
+no unpublished code switched on. Details: [results](results/README.md#v2-against-v1-2026-12-11-one-window).
+
+| Metric | v1 | v2 |
+|---|---|---|
+| **Aggregate tok/s**<br>*(1 / 2 / 4 / 8 req)* | TBD(f35) | TBD(f35) |
+| **Decode step**<br>*(1 req)* | TBD(f35) | TBD(f35) |
+| **Accepted draft tokens per step**<br>*(1 req)* | TBD(f35) | TBD(f35) |
+| **KV pool** | TBD(f35) | TBD(f35) |
 
 ### Summary of measured results (2026-12-05)
 
@@ -71,12 +86,18 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 --engram-config.disk_offload true \
 --prefix-match-unit 64 \
 --prefix-cache-retention-interval 4352 \
---speculative-config '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4","use_local_argmax_reduction":true}' \
+--speculative-config '{"method":"mtp","num_speculative_tokens":4,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4","num_speculative_tokens_per_batch_size":[[1,2,4],[3,512,2]],"draft_sample_method":"probabilistic","rejection_sample_method":"block"}' \
 --compilation-config '{"prefill_cudagraph_capture_token_sizes":[1,2,3,4,6,8,12,16,24,32,40,48,64,128,256,512]}' \
 --reasoning-parser qwen4 \
 --tool-call-parser qwen4 \
 --enable-auto-tool-choice
 ```
+
+The speculative config is v2's (2026-12-11): 4 drafts at 1–2 requests, 2 from 3 up,
+probabilistic drafts with block verification (E105g). v1 ran
+`"num_speculative_tokens":3,"num_speculative_tokens_per_batch_size":[[1,2,3],[3,512,2]],"use_local_argmax_reduction":true`
+from 2026-12-07 and `"num_speculative_tokens":2` with local argmax before that (the 2026-12-05
+numbers).
 
 **LMCache server flags:**
 
@@ -129,6 +150,20 @@ LMCACHE_MEOW_CKPT_K=4
 
 # Uncensored switch (E059 card): loaded for all requests; only the second model name sends a = 1.5
 VLLM_MEOW_ABL_VEC=<vllm/pr71659-23ead69/directions/heretic-ablation.safetensors>
+
+# v2 (2026-12-11): drafting, exact target head, communication, MoE build, GDN verify kernel
+VLLM_MEOW_DRAFT_VOCAB=<your token list .json>   # E105c (ours is not published; card)
+VLLM_MEOW_DRAFT_TRUNC=1                         # E105g
+VLLM_MEOW_DRAFT_FASTPROB=2                      # E105g
+VLLM_MEOW_DRAFT_TOPK=1                          # E105g
+VLLM_MEOW_DRAFT_TRUNC_KMAX=32                   # E105g
+VLLM_MEOW_EXACT_HEAD=1                          # E105h
+VLLM_MEOW_MTP_FC_REPL=1                         # E105i
+VLLM_MEOW_IPC_AG=1                              # E105k
+VLLM_MEOW_AR_COMBINE=1                          # E105n
+VLLM_MEOW_GDN_SPLIT=1                           # E105f (build ext/meow_gdn_split first)
+VLLM_MEOW_MOE_FUSED_V4=32                       # E100
+# E106 is on by default (VLLM_MEOW_COW_GUARD=0 turns it off)
 ```
 
 **LMCache server process:**
@@ -141,6 +176,8 @@ LMCACHE_MEOW_RESERVE_FALLBACK=1
 LMCACHE_MEOW_SYNC_EVICT=1
 ```
 
+> v2 (2026-12-11) runs the same production tree layout: the 43 patches minus E091 (our venv has the `libcudart.so` link instead) plus the unpublished E079 code below. The vLLM process also sets two switches of an LMCache change from 2026-12-08 that this repo does not have yet (`LMCACHE_MEOW_OFFER_PIN=1`, `LMCACHE_MEOW_HIT_OFFER=1`); LMCache in the v2 window: TBD(f35).
+>
 > Our production engine also carries unpublished research code (E079: direction files with several candidate sets, activation capture, norm-preserving and rank-k projection rows); none of it was switched on in the measurements on the results page. It serves the uncensored name in E059's mode (one set, rank 1); the E059 card names the tree behind each of its numbers. Measurements are single runs or two interleaved runs per arm on this rig under the dates given; same-config runs differ by up to about ±5% per level.
 
 
@@ -161,6 +198,11 @@ What we measured on this rig for the settings readers change first (2026-12-04 a
   372.75 / 635.00 / 1,001.93 at 1/2/4/8 requests (2026-12-04, PR tree with E045–E047, E058 and
   E066, one window, one run per level). Depths 5–8 stop at an upstream assert on the QSA
   draft-token ring (vLLM issue #54552 and fix PR #54912, both open on 2026-12-05).
+  2026-12-07 to 12-11 (Qwen's 12-07 MTP weights): production ran 3 drafts at 1–2 requests and 2
+  from 3 up; v2 runs 4 and 2 with probabilistic drafts. At 2 requests with probabilistic drafts,
+  4 drafts were no faster than 3 (2026-12-10, sampled replay, one window, two interleaved runs:
+  aggregate 285.8 / 274.5 tok/s with 3 drafts, 279.2 / 270.1 with 4); v2 runs 4 at 2 requests. Requests at temperature 0 lose about 10% with
+  probabilistic drafts (E105g card).
 - **`--prefix-cache-retention-interval`.** vLLM requires a multiple of the scheduler block size
   and prints both numbers when it is not. vLLM set the attention block to 1,088 tokens with BF16
   KV and 2,176 with FP8 KV here; 4352 is a multiple of both.
@@ -183,6 +225,14 @@ What we measured on this rig for the settings readers change first (2026-12-04 a
   the 26 patches apply with zero fuzz; E083 and E084 conflict (apply check only, 2026-12-05).
 
 ---
+
+## Checked on 2026-12-11 (v2)
+
+- **vLLM:** the 43-patch series applies with zero fuzz to a clean checkout of `23ead69` (`apply.sh --check` CLEAN 43/43, then APPLIED) and to GitHub's files at that commit (`check-upstream.sh`: 43/43 OK). The patched `vllm/` equals the branch the patches were cut from in all 4,547 files.
+- **Production match:** for each of the 83 files that v2 or the series changes, patches 28–43 change the 27-patch tree exactly as the v2 commits changed our 2026-12-05 production tree, apart from 108 rewritten comment and log lines, 6 lines where the v2 code read unpublished E079 code (AR+combine gate, E105n), and one comment line v2 edited after the 2026-12-05 rewrite ([details](vllm/pr71659-23ead69/README.md#how-the-series-was-made-and-checked-2026-12-05)). Our v2 production tree is that result without E091 and with the unpublished E079 code.
+- **E105f library:** `ext/meow_gdn_split/build.py` built `_meow_gdn_split.so` on a CPU-only process (CUDA 13.2 pip toolkit, torch 2.14.0+cu132) and the library loaded; its sha256 differs from our production build's, and the rebuilt file was not run on a GPU.
+- **LMCache:** this repo's series is unchanged since 2026-12-05; production also carries the unpublished 2026-12-08 LMCache change named under the production switches.
+- **Not checked:** a source build of the vLLM tree; `kv_probe` on this model.
 
 ## Checked on 2026-12-05
 
