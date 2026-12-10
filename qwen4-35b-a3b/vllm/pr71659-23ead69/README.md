@@ -630,3 +630,272 @@ models:
   it; in production the plain name with a client flag refused 3 of 3 prompts.
 - A client that reaches vLLM directly, past the proxy, can still send the flag; keep the vLLM
   port private.
+
+## Cards: v2 (patches 28–43, in production since 2026-12-11)
+
+Most numbers below come from one-request A/B runs in one window on 2026-12-10 and 2026-12-11: arms
+interleaved, the same engine flags apart from the switch under test, MTP with the 2026-12-07
+MTP weights, and a replay of 81 agent requests from our own traffic (not published), sent one at a
+time with their own sampling settings ("sampled replay"). Decode tok/s moves about 2.5% between
+identical runs of that replay (acceptance is sampled); the step time in ms is steadier (0.01–0.02
+ms within a window). Whole-stack numbers against the previous production stack are on the
+[results page](../../results/README.md).
+
+### E100 Fused MoE round 4: a bit mask of build-time changes
+- Switch: `VLLM_MEOW_MOE_FUSED_V4=<mask>` (with E070, E074, E081); we use `32`. Unset = the round 3
+  build (same source hash, same library).
+- Files: `meow_moefuse.cu`, `meow_moefuse.py`.
+- Change: the mask is passed to nvcc as `-DMF_V4=<mask>`. Bits: 1 and 2 L2-prefetch the shared
+  expert's down weights during the router barrier and load routed weights evict-first; 4 and 8 keep
+  8 or 6 loads in flight; 16 issues the bit-1 prefetch after the router barrier; 32 does that only
+  in the M ≤ 8 instance of `mf6_fused`; 64 splits routed gate/up into two K halves with a ticket
+  when there are few items.
+- Keep when porting: a different mask is a different library build (cache key changes).
+- Signs it is off or broken: E070/E081 start lines as before; with 32 the build log names `-DMF_V4=32`.
+- Measured (2026-12-08, one RTX 3090, 40 layers in one CUDA graph, random weights, uniform routing,
+  µs per step against round 3): bit 32 M=1 about −3%, M=2 −2.3%, M=4 −2.1% (skewed routing −1.1%),
+  M=8 −0.9%, M > 8 the same SASS as round 3; bit 64 M=1 +18%, M=2 +5% (rejected); bits 4/8 slower
+  at M ≤ 4. Estimate, not measured: about 0.5% of a one-request decode step. Not timed alone in the
+  engine; it is part of the v2 stack on the results page.
+- Written by: Claude.
+
+### E105a DFlash2 probabilistic drafts: keep NaN out of the draft distribution (vLLM PR #70561)
+- Switch: none; runs only on the DFlash2 probabilistic draft path (production drafts with MTP).
+- Files: `v1/worker/gpu/spec_decode/dflash2/speculator.py`.
+- Change: the `vllm/` part of upstream PR #70561, taken over unchanged (its test file is not in
+  this folder).
+- Measured (2026-12-10, one RTX 3090): the PR's `tests/v1/spec_decode/test_dflash2.py` 117 passed;
+  8 failed and 1 error, all `test_beam_fp8_context_cache_*` (Triton fp8 is not supported on SM86;
+  the PR does not touch them); the PR's 4 new tests pass.
+- Upstream status: open, unmerged on 2026-12-10.
+- Written by: the PR's author; applied by Claude.
+
+### E105b Research tools: draft confidence log, device-side verify cutoff for DFlash2
+- Switch: `VLLM_MEOW_DRAFT_CONF_LOG=<path>` (per-step log, TP rank 0); `VLLM_MEOW_DCUT=<table.json>`
+  (DFlash2 only, at most `VLLM_MEOW_DCUT_MAX_REQS` requests, default 2); `VLLM_MEOW_DCUT_GDN=1`
+  (GDN verify skips rows past the cutoff). Unset = nothing here runs. Production: all off.
+- Files: new `meow_conf_log.py`, new `meow_dcut.py`, new `mamba/gdn/meow_gdn_skip.py`,
+  `qwen_gdn_linear_attn.py`, `model_runner.py`, `spec_decode/speculator.py`, `dflash2/speculator.py`,
+  `rejection_sampler.py`.
+- Change: the log writes, per draft position, the drafter's confidence and the verdict. The cutoff
+  turns each position's top-1 selector probability into an acceptance estimate (a table per
+  position and bin), picks the draft count with the best expected tokens per verify cost, and
+  routes the rows past it to no expert in the MoE and (with `DCUT_GDN`) past the GDN verify.
+- Signs it is off or broken: the log adds a pair of host syncs per step; do not time a run with it.
+- Measured (2026-12-10, DFlash2 drafter, sampled replay): with a calibrated table the step fell
+  9.69 → 9.26 ms at about equal acceptance, +3.2%. DFlash2 still trailed MTP by 3.8–5.1% with every
+  change of this round, so production kept MTP.
+- Written by: Claude.
+
+### E105c Pruned draft lm_head (FR-Spec style)
+- Switch: `VLLM_MEOW_DRAFT_VOCAB=<ids.json>` (`{"ids": [...], "ranked": [...]}`). Unset = upstream.
+- Files: new `quantization/online/meow_prune.py`, `quantization/online/lm_head.py`,
+  `logits_processor.py`, `spec_decode/dflash/utils.py`, `spec_decode/eagle/utils.py`.
+- Problem: MTP drafts through an NVFP4 copy of the full 248K-row lm_head, three calls per step.
+- Change: the drafter's quantized head copy keeps only the listed tokens' rows, topped up from
+  `ranked` to a multiple of 64 per TP rank and re-sharded evenly (one reduce-scatter at load).
+  Only the local top-token reductions read it; full logits and log probs from it are refused. A
+  token outside the list is never drafted; the target verifies every draft, so outputs do not
+  change, only acceptance can.
+- Keep when porting: build the list from your own outputs. Ours is 65,536 ids ranked by token
+  frequency in our model's responses (special tokens included); it is derived from private
+  traffic and is not published. On our traffic 1.25% of output tokens lay outside it.
+- Signs it is off or broken: start fails with "a pruned draft lm_head ..." when a path needs full
+  draft logits.
+- Measured (2026-12-10): per draft-head call on one rank 216 → 66 µs (argmax, M=1, one RTX 3090);
+  in the engine (sampled replay, one request) the step fell 0.35 ms, about +4% tok/s.
+- Written by: Claude.
+
+### E105d Weight-only int8 draft lm_head (research)
+- Switch: `VLLM_MEOW_DRAFT_HEAD_QUANT=int8` (MTP), `VLLM_DFLASH_LM_HEAD_QUANT=int8` (DFlash2); one
+  scale per 128 input channels, on Marlin. Unset = unchanged. Production: nvfp4.
+- Files: new `quantization/online/meow_int8_head.py`, `lm_head.py`, `dflash/utils.py`, `eagle/utils.py`.
+- Measured (2026-12-10): top-1 agreement with an fp32 head on random rows bf16 0.980, int8 0.973,
+  nvfp4 0.793; per call on the pruned 32K-row shard 99 µs (int8) against 66 µs (nvfp4). In the
+  engine it did not pay. Not adopted.
+- Written by: Claude.
+
+### E105e Dense GEMM plans for the DFlash2 drafter shapes
+- Switch: with `VLLM_MEOW_DENSE_GEMM=1` (E067), used only by a DFlash2 drafter.
+- Files: `meow_dense_gemm_plans.py`, `model_executor/models/qwen3_dflash.py`.
+- Measured (2026-12-10, one RTX 3090, random weights): e.g. qkv 1280×2048 at M=8 13.8 → 8.8 µs,
+  fc 2048×10240 at M=3 61.3 → 50.4 µs; estimate, not measured in the engine: about −0.07 ms per
+  DFlash2 step. Production drafts with MTP, whose shapes already had plans.
+- Written by: Claude.
+
+### E105f GDN multi-token verify with the V rows split over CTAs (SM86)
+- Switch: `VLLM_MEOW_GDN_SPLIT=1`; needs `_meow_gdn_split.so` beside `meow_gdn_split.py`, built from
+  [`ext/meow_gdn_split/`](ext/meow_gdn_split/) (`build.py`). Unset = upstream op.
+- Files: new `mamba/gdn/meow_gdn_split.py`, `qwen_gdn_linear_attn.py`; kernel source
+  `ext/meow_gdn_split/meow_gdn_split.cu`.
+- Problem: on SM86 the upstream verify op runs one 256-thread CTA per (request, value head), 16 CTAs
+  at one request, and walks the 4 chunks of 32 V rows in turn; its V split needs SM90 clusters.
+- Change: V split over up to 4 CTAs (one wave at 2 CTAs per SM); the CTAs of one head meet through
+  a global counter and the last one runs the original gated-RMSNorm epilogue. The recurrence and
+  the epilogue are the original code with the same flags (`--use_fast_math`), so outputs and every
+  state slot are bit-identical.
+- Signs it is off or broken: with the switch set and no library the engine stops at import.
+- Measured: 384 random cases (1/2/3/6 requests, widths 4 and 8, ragged tokens) bit-identical to the
+  upstream op (2026-12-10, one RTX 3090). 30 layers, one request, M = 1/2/4/8 tokens: upstream
+  0.212 / 0.282 / 0.413 / 0.689 ms, split 0.196 / 0.220 / 0.315 / 0.483 ms. In the engine (sampled
+  replay, one request): step 8.20 → 8.07 ms, +1.4%. Build check (2026-12-11): `build.py` built on a
+  CPU-only process with the CUDA 13.2 pip toolkit and the library loaded; we do not publish the
+  binary.
+- Written by: Claude.
+
+### E105g Probabilistic MTP drafts cut to the request's top-k / top-p, in two kernels
+- Switch: with speculative-config `draft_sample_method: "probabilistic"`: `VLLM_MEOW_DRAFT_TRUNC=1`
+  (the cut), `VLLM_MEOW_DRAFT_FASTPROB=2` (two-kernel row build), `VLLM_MEOW_DRAFT_TOPK=1` (head-shard
+  top K in two Triton launches), `VLLM_MEOW_DRAFT_TRUNC_KMAX=<K>` (candidates per rank, default 64;
+  we use 32); `VLLM_MEOW_DRAFT_TRUNC_LOG=1` logs six steps of the cut's inputs. Unset = upstream.
+- Files: new `spec_decode/meow_trunc.py`, new `meow_qrow.py`, new `meow_topk.py`,
+  `spec_decode/speculator.py`, `model_runner.py`.
+- Problem: upstream probabilistic drafting applies only the temperature, so the proposal puts mass
+  on tokens the target's top-k / top-p has removed, and every such draft is rejected; building the
+  row also gathers the full-vocabulary draft logits every draft step.
+- Change: each rank's top K draft logits are all-gathered; one kernel ranks the candidates, keeps
+  the top K, cuts them to the request's top-k and top-p, draws the token (Gumbel-max, the same noise
+  as `gumbel_sample`) and writes the kept values into the draft-logits cache row. The rejection
+  sampler builds its proposal from that same row, so the output distribution is unchanged; only
+  acceptance and the draft cost move. With K = 32 the cut keeps the same entries whenever
+  `top_k ≤ 32`.
+- Keep when porting: pair it with upstream's `rejection_sample_method: "block"`.
+- Signs it is off or broken: with `VLLM_MEOW_DRAFT_TRUNC_LOG=1`, "MEOW_TRUNC_LOG" lines list the
+  requests' top_k / top_p and the kept entries per cached row.
+- Measured (2026-12-10, sampled replay, one request):
+  - first version (full-row path): accepted per step 1.919 vs 1.751 for greedy drafts (+9.6%),
+    step +0.25 ms, 351.3 vs 341.1 tok/s (+3.0%);
+  - two kernels: 360.1 vs 344.5 tok/s (+4.5%) at greedy's step cost (8.13 vs 8.06–8.17 ms); with 4
+    drafts at one request 371.2 and 368.9 in two windows; at 4 and 8 requests no step cost beyond
+    the spread, 4-request median request decode +5.2%;
+  - K = 32 instead of 64: step −0.14 ms, paired acceptance ratio 1.000;
+  - requests at temperature 0 lose about 10% with probabilistic drafts (temperature-0 sweep,
+    greedy drafts 382–388 vs probabilistic 340–346 tok/s); they were 1.6% of our week's traffic.
+- Written by: Claude.
+
+### E105h Exact-candidate target lm_head for top-k steps
+- Switch: `VLLM_MEOW_EXACT_HEAD=1`; `VLLM_MEOW_HDUMP=<path>` (debug: saves 4096 lm_head input rows
+  on rank 0). Unset = upstream.
+- Files: new `v1/worker/gpu/sample/meow_exact_head.py`, `model_runner.py`.
+- Problem: a step whose rows all sample from at most 20 tokens still pays the full bf16 lm_head.
+- Change: per rank an INT8 pass over the head shard gives a proven upper bound per token; the 63
+  largest bounds are recomputed exactly from the bf16 rows; one all-gather of (values, ids, bound)
+  per row; a row is exact when its k-th candidate value is strictly above every other token's
+  bound, otherwise a kernel recomputes the whole row (the peer's shard read through CUDA IPC).
+  Applies only when no logits processor, logprobs request, grammar or thinking budget touches the
+  step. Both halves run as captured graphs.
+- Signs it is off or broken: "E105 exact head on: shard ..." on each rank; "E105 exact head off:
+  ..." names the reason.
+- Measured: on 1,024 real rows (one RTX 3090) no fallback and top-20 sets equal to the bf16 head's.
+  Engine (2026-12-10, sampled replay, two off/on pairs): one request step 8.65 → 8.41 ms, 375.3 →
+  388.5 tok/s (+3.5%); 4 requests +3%; 0.03–0.08% of rows fell back (about 20–25 ms each).
+- Written by: Claude.
+
+### E105i MTP input projections replicated
+- Switch: `VLLM_MEOW_MTP_FC_REPL=1`. Unset = upstream.
+- Files: `models/qwen4_exp/nvidia/mtp.py`, `meow_exact_head.py`.
+- Change: `fc_embedding` and `fc_hidden` of the MTP layer are held whole on each TP rank, which
+  removes their all-gathers (two per draft step).
+- Signs it is off or broken: "E105 MTP fc_embedding / fc_hidden replicated on every TP rank".
+- Measured (2026-12-10, sampled replay, two off/on pairs): one request 381.6 → 390.9 tok/s, step
+  −0.2 ms; all-gathers per step 13 → 5 (profile); 4 requests about even.
+- Written by: Claude.
+
+### E105j Drafter INT8 dense weights (research)
+- Switch: `VLLM_MEOW_MTP_W8=1` (with E067). Unset = unchanged. Production: off.
+- Files: `linear.py`, `meow_dense_gemm.py`.
+- Measured (2026-12-10, sampled replay): one scale per row: per-row error 1–2.7% (fc_hidden 9.6%),
+  step −0.13 ms, acceptance about −1.5%; one scale per 128 columns with fc_hidden kept bf16: step
+  8.39 ms with and without. Not adopted (no gain, and it changes the drafter).
+- Written by: Claude.
+
+### E105k Decode-path all-gathers and E058 broadcasts through FlashInfer's PCIe IPC all-gather
+- Switch: `VLLM_MEOW_IPC_AG=1`. Unset = NCCL, as upstream.
+- Files: new `v1/worker/gpu/meow_ipc_ag.py`, `meow_tp_bcast.py`, `meow_exact_head.py`,
+  `spec_decode/speculator.py`, `model_executor/warmup/kernel_warmup.py`.
+- Change: the draft steps' candidate all-gathers, the exact head's all-gather and E058's two
+  broadcasts move as opaque 16-byte packs through `flashinfer.comm.PcieIpcAllGatherWorkspace`; a
+  broadcast becomes an all-gather. The first 16 eager calls are compared with NCCL bit for bit.
+- Keep when porting: needs P2P between the cards (as the PCIe IPC all-reduce does).
+- Signs it is off or broken: "E105 IPC all-gather check: 16 eager calls, 0 differ from the NCCL
+  all-gather in any bit" on each rank; "E105 IPC all-gather off: ..." names the reason.
+- Measured (2026-12-10, sampled replay): one request step 8.21 → 8.19 ms (inside the spread),
+  388.7 → 394.4 tok/s; 4 requests 315.8 → 319.1 tok/s; NCCL kernels per step 7 → 0 (profile).
+- Written by: Claude.
+
+### E105l Lossless 12-bit packing of the largest dense weights (research)
+- Switch: `VLLM_MEOW_DENSE_E4=1` (with E067); `VLLM_MEOW_DENSE_E4_DROP=1` drops the bf16 copy.
+  Unset = unchanged. Production: off.
+- Files: new `model_executor/layers/meow_dense_e4.py`, `linear.py`, `meow_dense_gemm.py`.
+- Change: rows whose 128-groups each fit 16 exponents keep sign and mantissa in a byte plus a 4-bit
+  exponent code (the other 15–16% of rows stay bf16); a variant of the skinny GEMM decodes them in
+  registers. Decoded weights equal the bf16 weights bit for bit; 0.02–0.07% of outputs differ by
+  one bf16 step from the bf16 kernel (summation order), with the same error against fp64.
+- Measured (2026-12-10 and 12-11): 6144×2048 30.7 → 26.6–28.0 µs, 5248×2048 26.2 → 22.9–24.1 µs
+  (one RTX 3090); engine profile at one request step −0.125 ms, KV pool −12.7% with the bf16 copy
+  kept; with the copy dropped KV pool +3.4% and one-request step −0.05 / −0.13 ms, but 4-request
+  steps +2% (mixed prefill steps above M 128 take the unpack path). Not adopted.
+- Written by: Claude.
+
+### E105m HC pre-mix in one launch (measured slower, not wired)
+- Switch: none; nothing imports `meow_hc_fused.py`.
+- Change: down GEMM + silu and up GEMM + gate-mix of the hyper-connection pre-mix in one launch.
+- Measured (2026-12-10, one RTX 3090, 80 cold weight pairs per CUDA graph): bit-identical, 19–23 µs
+  per pair against 16 µs for the two kernels; without the dependency it would still take 14.4 µs
+  (the two kernels are bandwidth-bound). Kept for the record.
+- Written by: Claude.
+
+### E105n TP2 all-reduce fused into the next HC combine + RMSNorm
+- Switch: `VLLM_MEOW_AR_COMBINE=1` (read at import); `VLLM_MEOW_AR_COMBINE_CHECK=1` compares every
+  fused call with all-reduce + combine (test only, slower). Unset = upstream.
+- Files: new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`,
+  `hyperconnection.py`, `fused_moe/runner/moe_runner.py`.
+- Change: at decode M (≤ 32 rows, TP2, hyper-connection 4 × 2048), out_proj / o_proj and the fused
+  MoE block skip their TP all-reduce. The consuming combine + RMSNorm kernel pushes this rank's
+  partial into the peer's buffer over IPC, polls the peer's, adds the two in bf16 as FlashInfer
+  does, then runs the combine and the norm with the original kernel's code: bit-identical to
+  all-reduce + `hc_combine_norm`. Three buffer stages per row. Layers whose attention output E059
+  edits keep the plain all-reduce.
+- Keep when porting: the buffers are passed as aligned tensors (16-byte stores and loads); a poll
+  that spins 2^24 times gives up and counts the miss instead of hanging.
+- Signs it is off or broken: "E105 AR+combine on (VLLM_MEOW_AR_COMBINE=1, check 0): rank ..." on
+  each rank; any "spin-outs" count above 0 in the check line.
+- Measured (2026-12-11, sampled replay):
+  - check arm: 871,791 fused calls (CUDA graphs included) and, on a cold page cache, 818,087: 0
+    differ in any bit, 0 spin-outs;
+  - first version (2-byte stores, one PCIe write per element): step +0.38 / +0.43 ms, slower;
+  - aligned stores: one request step −0.14 / −0.12 ms, 390.8 → 399.0 and 390.7 → 402.5 tok/s;
+    4 requests 28.68 vs 28.62 ms per step (equal);
+  - a two-stage version stalled the engine once on a cold page cache: a rank that ran ahead had
+    its push wiped by the peer's reset; three stages fixed it at the same cost.
+- Written by: Claude.
+
+### E106 A prefix-cache hit ending inside a block taken in the same schedule call waits a step
+- Switch: `VLLM_MEOW_COW_GUARD`, default on; `0` = upstream.
+- Files: `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`,
+  `v1/core/single_type_kv_cache_manager.py`.
+- Problem: two requests with a shared cached prefix that ends inside a block enter one schedule
+  call. The first gets a copy-on-write block that is cached under its full-block hash at schedule
+  time, before the step writes it; the second hits that block and queues a copy out of it. Both
+  copies run in one step and the worker asserts `AssertionError: Chained block copies`, which stops
+  the engine. A second form copies out of a plain new block the same call took, before the step
+  fills it: no assertion, unwritten slots in the second request's context.
+- Change: the block pool records the blocks taken since the schedule call began; a request whose
+  partial hit ends in one of them reports more blocks than the pool has (the form of the existing
+  Mamba guard), so it waits one schedule call.
+- Keep when porting: upstream vLLM PR #69899 ("Track unmaterialized blocks in BlockPool to prevent
+  same-step CoW hazards", merged 2026-12-10) fixes both forms; this patch is its deferral half. Use
+  the upstream fix when your vLLM has it.
+- Signs it is off or broken: with it off and two requests as above, the assertion above on both
+  ranks.
+- Measured (2026-12-11):
+  - CPU replay of our scheduler (real Scheduler, KV cache manager and block pool of this tree, fake
+    workers and LMCache, production scheduling arguments), 20 seeds × 81 requests each, arrivals
+    bunched: without the guard 43 chains and 3 copies of the second form; with it 0 and 0, every
+    request finished, 0.9% fewer tokens scheduled; arrivals as replayed: 2 chains → 0;
+  - engine, a script that sends a parent, a long blocker and two identical siblings at once: guard
+    on 10 of 10 attempts alive; guard off, first attempt: both siblings HTTP 500, engine down with
+    the assertion;
+  - one request step 8.13–8.19 ms with the guard, 8.18 ms without (similar load).
+- Upstream status: fixed upstream by #69899; #67451 (open) proposes the same deferral.
+- Written by: Claude.
