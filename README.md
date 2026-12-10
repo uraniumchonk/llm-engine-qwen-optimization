@@ -14,7 +14,9 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tables: [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md)
 
-![Qwen4-35B-A3B on 2x RTX 3090: upstream, 12-05 patches, v1 and v2, tok/s at 1-8 requests (two test windows)](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_v1_v2_20261211.svg)
+![Qwen4-35B-A3B on 2x RTX 3090: upstream build without patches vs our patches (v2), aggregate tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_v2_20261211.svg)
+
+*Measured in two sessions (dates in the legend), same six prompts. All five arms: [throughput sweep](#throughput-sweep-upstream--v1--v2-temperature-0).*
 
 ### v2 against v1 (2026-12-11, same window)
 
@@ -34,9 +36,9 @@ v2 (production since 2026-12-11) vs v1 (production 2026-12-05 to 12-11), one run
 <details>
 <summary><strong>v1 vs v2 charts: output types (typev2) &amp; long prompts (16K–254K)</strong></summary>
 
-![Qwen4-35B-A3B typev2, v1 vs v2: decode tok/s at 1 request, aggregate tok/s at 4 and 8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_typev2_v1_vs_v2_20261211.svg)
+![Qwen4-35B-A3B output types (typev2), v1 vs v2: decode tok/s at 1 request](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_typev2_v1_to_v2_20261211.svg)
 
-![Qwen4-35B-A3B long prompts, v1 vs v2: decode tok/s at 16K-254K prompt tokens and time to first token](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_long_context_v1_vs_v2_20261211.svg)
+![Qwen4-35B-A3B long prompts, v1 vs v2: decode tok/s at 16K to 254K prompt tokens and 1K to 8K output tokens](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_long_prompts_v1_to_v2_20261211.svg)
 
 </details>
 
