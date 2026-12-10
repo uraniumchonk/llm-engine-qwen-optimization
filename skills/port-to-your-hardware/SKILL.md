@@ -96,6 +96,16 @@ on the merge base's precompiled library. E059 there projects only the six attent
 file weights; the hook sits after out_proj's all-reduce and needs TP without pipeline,
 prefill-context or sequence parallelism.
 
+The v2 patches (2026-12-11) carry these constants: E100's mask 32 was chosen on one RTX 3090
+(other masks were slower or equal there); E105f's split count follows a one-wave rule for 82 SMs
+at 2 CTAs per SM, builds for SM86 only (`ext/meow_gdn_split/build.py`) and assumes 128 × 128
+fp32 GDN states with two value heads per key head; E105c's 64K token list is ranked on our own
+outputs, so build yours from your traffic; E105g's `VLLM_MEOW_DRAFT_TRUNC_KMAX=32` is exact only
+for requests with `top_k ≤ 32`; E105h applies only to steps whose rows sample from at most 20
+tokens; E105k and E105n need P2P between exactly two GPUs (TP2) and E105n the hyper-connection
+shape 4 × 2048 of this model. E106 is engine-core code and model-independent; on a vLLM with
+upstream PR #69899 drop it.
+
 ## 3. Where to start, top down
 
 1. Baseline on your rig: spec step, no-spec step, tokens per step per prompt type, KV

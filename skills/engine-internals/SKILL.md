@@ -81,6 +81,17 @@ are about to touch, then the layers directly above and below it.
    RAM; MTP 2 drafts with the model's own head instead of a separate drafter (DFlash2 was
    faster on numeric prompts and slower at 2–8 requests, results page). The new KV group API
    of the PR (GDN, PLE, QSA, indexer and MTP groups) needs LMCache E078.
+   2026-12-11 (v2, cards E100–E106): MTP drafts 4 tokens at 1–2 requests and 2 from 3 up,
+   sampled from a row cut to the request's top-k / top-p, with block verification (E105g);
+   the drafter's head keeps 64K of the vocabulary (E105c) and its input projections are
+   replicated (E105i); at one request a step then ran 5 NCCL all-gathers and 2 broadcasts of
+   small tensors (about 79 µs of kernels and gaps on rank 0), now FlashInfer IPC all-gathers
+   (E105k). The GDN verify of the 4–5 token rows on SM86 used 16 CTAs at one request; E105f
+   splits V over up to 4 CTAs. The per-token fp32 GDN state stores (1 MB per layer per token
+   at 16 heads) are most of what is left of that op (0.070 ms of 0.315 ms at M=4 over 30
+   layers). Engine-core scheduler: a copy-on-write copy for a partial prefix hit is queued at
+   schedule time and runs before the step's forward, so a block taken in the same schedule
+   call is not written yet when it is copied (E106, vLLM #69899).
 
 ## Related
 

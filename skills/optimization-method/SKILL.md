@@ -100,6 +100,42 @@ Loop back from step 2 or 3 with the next largest item. Our order of gains is the
   on a MoE model measure the rerun floor before judging any quality difference (E069);
   merge experiments into one candidate and re-measure the merged set before deploying (step
   at one request 7.49 ms merged against 7.47 ms for the last separate stage; results page).
+- 2026-12-10/11, Qwen4-35B-A3B v2 (E100–E106, cards in the 35B vLLM folder). What held:
+  - **Lossless by construction first.** Every v2 lever leaves the output distribution as it
+    was: a smaller draft head (E105c) or a different draft rule (E105g) changes only what is
+    proposed, the target verifies every draft; the GDN kernel (E105f), the IPC all-gather
+    (E105k) and the fused all-reduce (E105n) are bit-identical; the exact head (E105h) proves
+    with a bound that no token outside its candidates can reach the k-th value and recomputes
+    the row when the proof fails. None of them needed a quality window; each needed an
+    exactness check inside the engine.
+  - **Make the proposal look like the target's sampler.** With probabilistic MTP drafts the
+    draft row was the drafter's distribution at the request's temperature only, so it put mass
+    on tokens the target's top-k / top-p had already removed; every such draft is rejected.
+    Cutting the draft row to the request's top-k / top-p, and letting the rejection sampler
+    read that same row, raised accepted tokens per step 9.6% over greedy drafts; with block
+    verification and a row built in two kernels it ran 4.5% faster at one request (E105g). The
+    row's cost decides whether higher acceptance pays: the first version (+0.25 ms per step)
+    gained 3.0%.
+  - **A slower first version can be one wrong instruction.** E105n's first fused all-reduce was
+    bit-identical but 0.4 ms per step slower; its PTX showed one 2-byte PCIe store per element,
+    because the peer addresses arrived as integers with no alignment. Passed as aligned tensors
+    (16-byte stores), the same kernel saved 0.12–0.14 ms.
+  - **A race that timing does not trigger: replay the scheduler on CPU.** `AssertionError:
+    Chained block copies` stopped a test engine twice in one test window at 4 requests and never
+    in six days of production. Perturbing step timing on the GPU (cold page cache, busy CPU, 5 ms
+    sleeps in 10% of steps) gave 0 of 5. Driving the real scheduler, KV cache manager and block
+    pool on CPU the way the engine loop does (async scheduling, batch queue of 2, production
+    scheduling arguments, fake workers), with an invariant checked every schedule call (no
+    block both a copy source and a destination; no copy out of a block taken in the same call),
+    found the trigger in the arrival pattern: two requests sharing a cached prefix that ends
+    inside a block entering one schedule call (43 chains in 20 seeds with bunched arrivals).
+    The guard (E106) takes the form of an existing guard in the same file; it was checked on
+    and off on CPU and with an engine repro script before it shipped. Search upstream for the
+    same bug before you design the fix: vLLM had merged a fuller fix (#69899) the day before.
+  - **Keep the dead ends in the patch set when they cannot be cut out cleanly.** v2's branch
+    carries research code with its switches off (E105b, E105d, E105e, E105j, E105l, E105m);
+    publishing it with cards that say "off in production" kept the patched tree equal to the
+    production tree line for line.
 
 ## Records
 

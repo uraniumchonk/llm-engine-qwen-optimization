@@ -39,10 +39,29 @@ do not. Write each result as a measured sentence: what, setup, n, date, range.
 6. **Repetitions.** At least 2 repetitions per prompt type per round; label a single one
    "n=1". Report min–max. Two repetitions of our production instance differed by
    0.1–0.7 ms per step. Drop the first repetition after a start (JIT: 35.12 ms vs 22.5 ms).
+   2026-12-10/11, Qwen4-35B-A3B with sampled MTP drafts: compare a change with the engine's
+   own repeat spread, measured in the same window. Interleave off / on arms (off, on, off, on)
+   and read two quantities apart. The step in ms was steady to 0.01–0.02 ms within a window;
+   decode tok/s on a sampled replay moved about 2.5% between identical arms, because
+   accepted tokens per step moved (2.20–2.33 between identical arms on one night; 3.6%
+   between runs of one setting in another window). A lossless change that only shortens the
+   step is judged on the step; a change that moves acceptance needs pairs and its acceptance
+   per step written beside the tok/s. Log the machine's load at every arm start: a window run
+   at load 15–19 was not compared at all, and a 4-request arm at load 22–26 read 10% slower
+   than its pair. A replay of agent requests at 4 requests spent about 60% of its wall time in
+   prefill; read a 4-request decode cost from a temperature-0 sweep instead.
 7. **Validate by patch class.**
    - Drafter-only change: the target decides every emitted token, so report the share of
      greedy outputs identical to the baseline (k/N) and acceptance separately. A
      different verify batch shape can still flip a few tokens.
+   - Probabilistic drafts (2026-12-10): greedy identity does not apply. The output
+     distribution stays the target's when the rejection sampler builds its proposal from the
+     same row the draft token was drawn from; check that in the code, then report accepted
+     tokens per step, tok/s and the cost to temperature-0 requests apart (on Qwen4-35B-A3B
+     they lost about 10% with probabilistic drafts, E105g).
+   - Kernel replaced by a bit-identical one: count differences inside the engine, not only
+     in a unit test. E105n's check arm compared 871,791 fused calls (CUDA graphs included)
+     with the unfused path and found 0 differing bits; it runs slower, so time the plain arm.
    - Target-math change (kernels, all-reduce, engine version): logit comparison, rule 8.
    - KV store and retrieve (LMCache): bitwise checksums of every stored and restored
      block (`kv_probe`, test-only patch in the LMCache folder).

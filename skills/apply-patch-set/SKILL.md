@@ -111,6 +111,18 @@ build it and does not copy it. A library rebuilt there loads; its sha256 differs
 the one our production process loads, and the rebuilt file was not run on a GPU
 (checked 2026-11-28).
 
+Qwen4-35B-A3B v2 (2026-12-11): the switches and the speculative config are in the
+[model README](../../qwen4-35b-a3b/README.md#production-flags). Two of them need a file first:
+- `VLLM_MEOW_GDN_SPLIT=1` (E105f) needs `_meow_gdn_split.so` in the patched tree. Build it with
+  the engine's python: `CUDA_HOME=<toolkit> <venv>/bin/python
+  qwen4-35b-a3b/vllm/pr71659-23ead69/ext/meow_gdn_split/build.py <patched tree>/vllm`. With the
+  switch set and no library the engine stops at start. On 2026-12-11 the script built the
+  library on a CPU-only process and the library loaded; its sha256 differs from our production
+  build's.
+- `VLLM_MEOW_DRAFT_VOCAB=<ids.json>` (E105c) needs your own token list (card); ours is not
+  published.
+- E106 is on without a switch (`VLLM_MEOW_COW_GUARD=0` turns it off).
+
 - The target keeps `--attention-backend FLASHINFER`; only the drafter moves to Triton.
 - E014 without `--separate-object-groups` on the server reads the null block id as
   block 0, which is wrong data. Start the server with the flag before setting K.
@@ -137,6 +149,7 @@ whatever the step time says.
 | GDN kernel | `GDN spec decode kernel: triton` | the line says `cuda`, or it is absent |
 | LMCache build | server start log lists kernel groups GDN `hs=560` ×3, attention `kv=2 hs=512`, drafter `nh=4 hs=256` | an `undefined symbol` import error of `lmcache.cuda_ops`: rebuild from the sdist |
 | PCIe IPC | `Using ['FLASHINFER_PCIE_IPC', 'CUSTOM', 'PYNCCL'] all-reduce backends` | only `CUSTOM, PYNCCL`: the variable is not in the engine's environment |
+| E105h, E105k, E105n, E105i (35B v2) | per rank `E105 exact head on:`, `E105 IPC all-gather on:` then `E105 IPC all-gather check: 16 eager calls, 0 differ`, `E105 AR+combine on (VLLM_MEOW_AR_COMBINE=1`; once `E105 MTP fc_embedding / fc_hidden replicated` | `E105 exact head off:` or `E105 IPC all-gather off:` name the reason; a nonzero spin-out count in an AR+combine check line |
 | E059 | per rank: `E059 residual-direction removal on:` (27B) or `E059 direction removal on:` (35B), then `E059 runner: per-request alpha buffer on` | no such lines with the variable set: it did not reach the workers. Then check the modes: the plain model name must refuse with a client-sent flag, the second name must not, and the first request of the other mode must report 0 cached tokens |
 
 The `about 488,000 tokens` cell for E005 is E005 alone, without LMCache, on 2026-11-03.
