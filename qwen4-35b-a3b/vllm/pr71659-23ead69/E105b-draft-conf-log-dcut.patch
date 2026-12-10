@@ -1,0 +1,711 @@
+From 7c0fc0ac409931cf04df07c95e1050e09cad8a74 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105b: research tools: per-step draft confidence log and a device-side verify cutoff (off)
+
+VLLM_MEOW_DRAFT_CONF_LOG=<path> logs per draft position the drafter's confidence and the
+verdict (TP rank 0). VLLM_MEOW_DCUT=<table.json> cuts a parallel drafter's (DFlash2) drafts
+on the device where the calibrated acceptance no longer pays for the verify cost; rows past
+the cutoff skip the MoE (no expert) and the GDN verify (meow_gdn_skip.py). Both unset in
+production; unset = nothing here runs.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105b.
+---
+ .../layers/mamba/gdn/meow_gdn_skip.py         | 214 ++++++++++++++++++
+ .../layers/mamba/gdn/qwen_gdn_linear_attn.py  |  27 +++
+ vllm/v1/worker/gpu/model_runner.py            |  19 ++
+ .../gpu/spec_decode/dflash2/speculator.py     |   8 +
+ .../worker/gpu/spec_decode/meow_conf_log.py   | 124 ++++++++++
+ vllm/v1/worker/gpu/spec_decode/meow_dcut.py   | 127 +++++++++++
+ .../gpu/spec_decode/rejection_sampler.py      |  12 +
+ vllm/v1/worker/gpu/spec_decode/speculator.py  |  32 +++
+ 8 files changed, 563 insertions(+)
+ create mode 100644 vllm/model_executor/layers/mamba/gdn/meow_gdn_skip.py
+ create mode 100644 vllm/v1/worker/gpu/spec_decode/meow_conf_log.py
+ create mode 100644 vllm/v1/worker/gpu/spec_decode/meow_dcut.py
+
+diff --git a/vllm/model_executor/layers/mamba/gdn/meow_gdn_skip.py b/vllm/model_executor/layers/mamba/gdn/meow_gdn_skip.py
+new file mode 100644
+index 000000000..7b54990f9
+--- /dev/null
++++ b/vllm/model_executor/layers/mamba/gdn/meow_gdn_skip.py
+@@ -0,0 +1,214 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105: GDN multi-token verify that skips rows past the verify cutoff.
++
++A copy of the Triton port's update kernel (vllm/third_party/flash_linear_attention/ops/
++fused_gdn_decode_post_conv_mtp.py, _gdn_mtp_update_kernel) with one more input: skip [tokens]
++bool (the forward context's MoE padding mask, which VLLM_MEOW_DCUT sets on draft rows past each
++request's cutoff). A skipped row writes zeros and leaves the recurrent state alone; the rows
++past the cutoff are a suffix of each request, so the rows before them are computed exactly as
++without the skip. The gated-RMSNorm epilogue is the port's own kernel.
++Used only for batches of speculative decodes alone (the rows are in request order there),
++behind VLLM_MEOW_DCUT_GDN=1.
++"""
++
++import os
++
++import torch
++
++from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
++    _gdn_mtp_gated_rmsnorm_kernel,
++)
++from vllm.triton_utils import tl, triton
++from vllm.utils.platform_utils import num_compute_units
++
++ON = os.environ.get("VLLM_MEOW_DCUT_GDN", "0") == "1"
++
++
++@triton.jit
++def _meow_gdn_mtp_update_skip_kernel(
++    mixed_qkv,
++    b,
++    a,
++    A_log,
++    dt_bias,
++    state,
++    state_indices,
++    cu_seqlens,
++    num_accepted_tokens,
++    skip,
++    out,
++    sum_sq,
++    stride_qkv_row,
++    stride_b_row,
++    stride_a_row,
++    stride_state_slot,
++    stride_indices_row,
++    num_indices_per_row,
++    scale,
++    H: tl.constexpr,
++    HV: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BV: tl.constexpr,
++):
++    i_v, i_n, i_hv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    NV: tl.constexpr = V // BV
++    i_h = i_hv // (HV // H)
++    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
++    num_tokens = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
++    if num_tokens <= 0:
++        return
++
++    o_k = tl.arange(0, K)
++    o_v = i_v * BV + tl.arange(0, BV)
++    p_out = out + (bos * HV + i_hv) * V + o_v
++    p_sum_sq = sum_sq + (bos * HV + i_hv) * NV + i_v
++    accepted = tl.load(num_accepted_tokens + i_n).to(tl.int64)
++    p_src = state_indices + i_n * stride_indices_row + accepted - 1
++    has_src = (accepted > 0) & (accepted <= num_indices_per_row)
++    src = tl.load(p_src, mask=has_src, other=0).to(tl.int64)
++    if src <= 0:
++        for t in range(num_tokens):
++            tl.store(p_out + t * HV * V, tl.zeros([BV], dtype=out.dtype.element_ty))
++            tl.store(p_sum_sq + t * HV * NV, 0.0)
++        return
++
++    p_state = i_hv * V * K + o_v[:, None] * K + o_k[None, :]
++    b_h = tl.load(state + src * stride_state_slot + p_state).to(tl.float32)
++    neg_A = -tl.exp(tl.load(A_log + i_hv).to(tl.float32))
++    bias = tl.load(dt_bias + i_hv).to(tl.float32)
++    for t in range(num_tokens):
++        row = bos + t
++        live = tl.load(skip + row) == 0
++        if live:
++            p_qkv = mixed_qkv + row * stride_qkv_row
++            b_q = tl.load(p_qkv + i_h * K + o_k).to(tl.float32)
++            b_k = tl.load(p_qkv + (H + i_h) * K + o_k).to(tl.float32)
++            b_v = tl.load(p_qkv + 2 * H * K + i_hv * V + o_v).to(tl.float32)
++            x = tl.load(a + row * stride_a_row + i_hv).to(tl.float32) + bias
++            decay = tl.exp(neg_A * tl.where(x <= 20.0, tl.log(1 + tl.exp(x)), x))
++            beta = tl.sigmoid(tl.load(b + row * stride_b_row + i_hv).to(tl.float32))
++
++            b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
++            b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
++            b_h *= decay
++            b_v = (b_v - tl.sum(b_h * b_k[None, :], 1)) * beta
++            b_h += b_v[:, None] * b_k[None, :]
++            # Rounded like the unfused path, whose recurrent kernel stores it first.
++            b_o = tl.sum(b_h * b_q[None, :], 1).to(out.dtype.element_ty)
++            tl.store(p_out + t * HV * V, b_o)
++            b_o = b_o.to(tl.float32)
++            tl.store(p_sum_sq + t * HV * NV, tl.sum(b_o * b_o))
++
++            dst = tl.load(state_indices + i_n * stride_indices_row + t).to(tl.int64)
++            if dst > 0:
++                p_dst = state + dst * stride_state_slot + p_state
++                tl.store(p_dst, b_h.to(state.dtype.element_ty))
++
++
++
++        else:
++            # past the cutoff: nothing reads this row; zero it, skip the update and the store
++            tl.store(p_out + t * HV * V, tl.zeros([BV], dtype=out.dtype.element_ty))
++            tl.store(p_sum_sq + t * HV * NV, 0.0)
++
++
++def fused_gdn_decode_post_conv_mtp_skip(
++    mixed_qkv: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++    A_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    state_indices: torch.Tensor,
++    cu_seqlens: torch.Tensor,
++    num_accepted_tokens: torch.Tensor,
++    state: torch.Tensor,
++    output_gate: torch.Tensor,
++    norm_weight: torch.Tensor,
++    out: torch.Tensor,
++    scale: float,
++    norm_eps: float,
++    output_gate_activation: str,
++    skip: torch.Tensor,
++    **unused,
++) -> torch.Tensor:
++    """As `ops.fused_gdn_decode_post_conv_mtp`, plus skip [>= tokens] bool: rows to skip.
++
++    `out` and `output_gate` are [tokens, HV, V]; `state` is [slots, HV, V, K].
++    """
++    HV, V = out.shape[-2:]
++    K = state.shape[-1]
++    H = (mixed_qkv.shape[-1] - HV * V) // (2 * K)
++    num_tokens = mixed_qkv.shape[0]
++    num_requests = cu_seqlens.numel() - 1
++    # Layouts the kernels index with (as the CUDA op checks).
++    assert K == triton.next_power_of_2(K) and V == triton.next_power_of_2(V) >= 64
++    assert H > 0 and HV % H == 0 and mixed_qkv.shape[-1] == 2 * H * K + HV * V
++    assert mixed_qkv.dim() == 2 and mixed_qkv.stride(1) == 1
++    assert a.shape == b.shape == (num_tokens, HV) and a.stride(1) == b.stride(1) == 1
++    assert A_log.is_contiguous() and A_log.numel() == HV
++    assert dt_bias.is_contiguous() and dt_bias.numel() == HV
++    assert state.dim() == 4 and state.shape[1:3] == (HV, V)
++    assert state.stride(1) == V * K and state.stride(2) == K and state.stride(3) == 1
++    assert state_indices.dim() == 2 and state_indices.shape[0] == num_requests
++    assert state_indices.stride(1) == 1 and cu_seqlens.is_contiguous()
++    assert num_accepted_tokens.is_contiguous()
++    assert num_accepted_tokens.numel() == num_requests
++    assert output_gate.shape == out.shape == (num_tokens, HV, V)
++    assert output_gate.stride(2) == 1 and output_gate.stride(1) == V
++    assert out.is_contiguous()
++    assert norm_weight.is_contiguous() and norm_weight.numel() == V
++    assert output_gate_activation in ("silu", "sigmoid")
++    # Tile V only while the GPU needs more programs: 32 rows per program while there are fewer
++    # (request, value head) pairs than CUs, else 64 (tuned on MI300X and MI350X). Past 4x the
++    # CUs, 64 rows on 2 warps (MI355X, 64 requests x 32 value heads x 4 tokens: 65.7 us vs
++    # 69.4 us with one 128-row tile per value head on 4 warps).
++    heads, num_cus = num_requests * HV, num_compute_units(out.device.index)
++    BV = 32 if heads < num_cus else 64
++    update_warps = 2 if heads > 4 * num_cus else 4
++    sum_sq = torch.empty(
++        (out.shape[0], HV, V // BV), dtype=torch.float32, device=out.device
++    )
++    assert skip.dtype == torch.bool and skip.numel() >= num_tokens
++    _meow_gdn_mtp_update_skip_kernel[(V // BV, num_requests, HV)](
++        mixed_qkv,
++        b,
++        a,
++        A_log,
++        dt_bias,
++        state,
++        state_indices,
++        cu_seqlens,
++        num_accepted_tokens,
++        skip,
++        out,
++        sum_sq,
++        mixed_qkv.stride(0),
++        b.stride(0),
++        a.stride(0),
++        state.stride(0),
++        state_indices.stride(0),
++        state_indices.shape[1],
++        scale,
++        H=H,
++        HV=HV,
++        K=K,
++        V=V,
++        BV=BV,
++        num_warps=update_warps,
++    )
++    _gdn_mtp_gated_rmsnorm_kernel[(num_requests, HV, state_indices.shape[1])](
++        out,
++        sum_sq,
++        output_gate,
++        norm_weight,
++        cu_seqlens,
++        output_gate.stride(0),
++        norm_eps,
++        HV=HV,
++        V=V,
++        NV=V // BV,
++        SIGMOID_GATE=output_gate_activation == "sigmoid",
++        num_warps=2,
++    )
++    return out
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 956a34f65..6e250fc1c 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -3314,6 +3314,33 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         pdl_kwargs = (
+             {"enable_pdl": True} if current_platform.is_arch_support_pdl() else {}
+         )
++        from vllm.model_executor.layers.mamba.gdn import meow_gdn_skip as _meow_gdn
++
++        if _meow_gdn.ON:
++            # E105: rows past the verify cutoff (VLLM_MEOW_DCUT marks them as MoE
++            # padding) skip the per-token update; this path runs only for batches
++            # of speculative decodes alone, whose rows are in request order.
++            skip = get_forward_context().is_padding
++            if skip is not None and skip.shape[0] >= mixed_qkv.shape[0]:
++                _meow_gdn.fused_gdn_decode_post_conv_mtp_skip(
++                    mixed_qkv=mixed_qkv,
++                    a=a,
++                    b=b,
++                    A_log=self.A_log,
++                    dt_bias=self.dt_bias,
++                    state_indices=state_indices[:num_requests],
++                    cu_seqlens=cu_seqlens[: num_requests + 1],
++                    num_accepted_tokens=num_accepted_tokens[:num_requests],
++                    state=self.kv_cache[1],
++                    output_gate=output_gate,
++                    norm_weight=self.norm.weight,
++                    out=core_attn_out,
++                    scale=self.head_k_dim**-0.5,
++                    norm_eps=self.layer_norm_epsilon,
++                    output_gate_activation=self.norm.activation,
++                    skip=skip,
++                )
++                return
+         fused_mtp_decode_impl()(
+             mixed_qkv=mixed_qkv,
+             a=a,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 23f0248f7..567f16917 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -207,6 +207,7 @@ logger = init_logger(__name__)
+ 
+ # E058: TP ranks use rank 0's drafts and sampler results (off unless =1).
+ from vllm.v1.worker.gpu import meow_tp_bcast as _meow_tpb  # noqa: E402
++from vllm.v1.worker.gpu.spec_decode import meow_dcut as _meow_dcut  # noqa: E402
+ 
+ _MEOW_TP_SAMPLE_BCAST = _meow_tpb.ON
+ 
+@@ -1371,6 +1372,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             req_index = self.req_states.req_id_to_index[req_id]
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.add_request(req_index)
++            if _meow_dcut.DCUT is not None:
++                _meow_dcut.DCUT.reset(req_index)
+             if self._meow_abl is not None:
+                 self._meow_abl_req[req_index] = meow_abl.request_alpha(
+                     sampling_params.extra_args if sampling_params else None
+@@ -1709,6 +1712,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             total_num_logits,
+             self.model_state.num_new_sampled_tokens_per_step,
+         )
++        if (
++            _meow_dcut.DCUT is not None
++            and num_draft_tokens_per_req is not None
++            and adaptive_verification is None
++            and envs.VLLM_MOE_SKIP_PADDING
++        ):
++            # E105: draft rows past each request's cutoff route to no expert.
++            _meow_dcut.DCUT.mark_padding(
++                is_padding, logits_indices, expanded_idx_mapping, expanded_local_pos
++            )
+ 
+         fast_prefill = None
+         if self.fast_prefill is not None:
+@@ -2590,6 +2603,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             if num_spec_tokens < self.num_speculative_steps:
+                 draft_tokens[:, num_spec_tokens:] = -1
+             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
++            if _meow_dcut.DCUT is not None:
++                from vllm.distributed import get_tp_group
++
++                _meow_dcut.DCUT.publish(
++                    input_batch.idx_mapping, input_batch.num_reqs, get_tp_group()
++                )
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.record_confidences(
+                     self.speculator.draft_token_confidence_probs, input_batch
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+index cc04dd4d6..84729f0ad 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -256,6 +256,14 @@ class DFlash2Speculator(DFlashSpeculator):
+             self.draft_logits,
+             self.use_fp64_gumbel,
+         )
++        if self.meow_conf_log is not None or self.meow_dcut is not None:
++            # E105: the realized selector scores are the proposal distribution
++            # over the top-k candidates (one row per draft position).
++            realized = self.candidate_sampler.scores[:num_reqs].flatten(0, 1)
++            if self.meow_conf_log is not None:
++                self.meow_conf_log.record(realized)
++            if self.meow_dcut is not None:
++                self.meow_dcut.compute(realized)
+         if self.enable_adaptive_verification:
+             num_sample = num_reqs * self.num_speculative_steps
+             self._maybe_predict_acceptance(
+diff --git a/vllm/v1/worker/gpu/spec_decode/meow_conf_log.py b/vllm/v1/worker/gpu/spec_decode/meow_conf_log.py
+new file mode 100644
+index 000000000..c5b2bcd56
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/meow_conf_log.py
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105 probe: per-step draft confidence and verdict log.
++
++Test windows only. With VLLM_MEOW_DRAFT_CONF_LOG=<path>, tensor-parallel rank 0
++appends one JSON line per verified request per step:
++  {"r": req_id, "s": num_sampled, "j": num_rejected, "p": [top-1 prob per draft],
++   "q": [top-2 prob per draft], "c": [cached row top-1 prob per draft],
++   "x": [drawn draft token's prob in the cached row], "k": [kept count per draft]}
++p and q are the draft distribution's (softmax of the draft logits, no
++temperature) at each proposed position of the drafts that step verified.
++c, x, k (E105, 2026-12-11) read the row the verifier uses: the cut logits (top-k /
++top-p, VLLM_MEOW_DRAFT_TRUNC) with the request's temperature (none at 0 or 1),
++the drawn token's probability in it, and how many entries the cut kept.
++Drafters that propose all K positions in one call (DFlash) record rows
++req * K + position; drafters that call once per draft step (MTP) pass step =
++the device-side step counter and each call fills its column (E105, 2026-12-11: the
++MTP path did not record at all before, so that run's log held zeros only).
++Each step syncs the host on two small copies, so timings of a logging run are
++not representative. Unset, nothing here runs.
++"""
++
++import json
++import os
++
++import torch
++
++PATH = os.environ.get("VLLM_MEOW_DRAFT_CONF_LOG") or None
++
++
++class DraftConfLog:
++    def __init__(self, max_rows: int, num_steps: int, device: torch.device):
++        self.num_steps = num_steps
++        self.top = torch.zeros(max_rows, 2, dtype=torch.float32, device=device)
++        self.ext = torch.zeros(max_rows, 3, dtype=torch.float32, device=device)
++        self.prev_req_ids: list[str] | None = None
++        self.prev_rows = 0
++        self.fh = None
++
++    def record(
++        self,
++        logits: torch.Tensor,
++        q_logits: torch.Tensor | None = None,
++        sampled: torch.Tensor | None = None,
++        temperature: torch.Tensor | None = None,
++        idx_mapping: torch.Tensor | None = None,
++        step: torch.Tensor | None = None,
++    ) -> None:
++        # Runs inside the drafter's CUDA graph: static buffer writes only.
++        n = logits.shape[0]
++        probs = torch.softmax(logits.float(), dim=-1)
++        self._put(self.top, probs.topk(2, dim=-1).values, n, step)
++        if q_logits is None or sampled is None or temperature is None or idx_mapping is None:
++            return
++        t = temperature[idx_mapping[:n].long()].float()
++        t = torch.where((t == 0.0) | (t == 1.0), torch.ones_like(t), t)
++        ql = q_logits[:n].float() / t[:, None]
++        qp = torch.softmax(ql, dim=-1)
++        drawn = qp.gather(1, sampled[:n].long().view(n, 1)).view(n)
++        kept = torch.isfinite(ql).sum(dim=-1).float()
++        self._put(self.ext, torch.stack([qp.max(dim=-1).values, drawn, kept], dim=-1), n, step)
++
++    def _put(self, buf: torch.Tensor, vals: torch.Tensor, n: int, step: torch.Tensor | None) -> None:
++        if step is None:  # one call for all positions: rows req * K + position
++            buf[:n].copy_(vals)
++        else:  # one call per draft step: column step of rows req * K .. req * K + K - 1
++            cols = buf.view(-1, self.num_steps, buf.shape[1])[:n]
++            cols.index_copy_(1, step.reshape(1).long(), vals.reshape(n, 1, -1))
++
++    def flush(
++        self,
++        req_ids: list[str],
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++    ) -> None:
++        from vllm.distributed import get_tensor_model_parallel_rank
++
++        if get_tensor_model_parallel_rank() != 0:
++            return
++        if torch.cuda.is_current_stream_capturing():
++            return
++        from vllm.utils.gpu_sync_debug import gpu_sync_allowed
++
++        with gpu_sync_allowed():
++            self._flush(req_ids, num_sampled, num_rejected)
++
++    def _flush(
++        self,
++        req_ids: list[str],
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++    ) -> None:
++        num_reqs = len(req_ids)
++        torch.cuda.synchronize()  # the drafter may run on its own stream
++        if self.prev_req_ids and num_reqs:
++            if self.fh is None:
++                self.fh = open(PATH, "a", buffering=1)
++            ns = num_sampled[:num_reqs].tolist()
++            nr = num_rejected[:num_reqs].tolist()
++            k = self.num_steps
++            top = self.top[: len(self.prev_req_ids) * k].cpu().view(-1, k, 2)
++            ext = self.ext[: len(self.prev_req_ids) * k].cpu().view(-1, k, 3)
++            self.top.zero_()  # a later step with fewer drafts (dynamic K) must not show these
++            self.ext.zero_()
++            prev = {r: i for i, r in enumerate(self.prev_req_ids)}
++            for i, rid in enumerate(req_ids):
++                j = prev.get(rid)
++                if j is None:
++                    continue
++                self.fh.write(
++                    json.dumps(
++                        {
++                            "r": rid,
++                            "s": int(ns[i]),
++                            "j": int(nr[i]),
++                            "p": [round(x, 5) for x in top[j, :, 0].tolist()],
++                            "q": [round(x, 5) for x in top[j, :, 1].tolist()],
++                            "c": [round(x, 5) for x in ext[j, :, 0].tolist()],
++                            "x": [round(x, 5) for x in ext[j, :, 1].tolist()],
++                            "k": [int(x) for x in ext[j, :, 2].tolist()],
++                        }
++                    )
++                    + "\n"
++                )
++        self.prev_req_ids = list(req_ids)
+diff --git a/vllm/v1/worker/gpu/spec_decode/meow_dcut.py b/vllm/v1/worker/gpu/spec_decode/meow_dcut.py
+new file mode 100644
+index 000000000..fdbc6eafa
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/meow_dcut.py
+@@ -0,0 +1,127 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105: device-side verify cutoff for parallel drafters (DFlash).
++
++VLLM_MEOW_DCUT=<table.json> turns it on. After the drafter proposes K drafts for a request,
++a few tensor ops inside the drafter's CUDA graph turn the draft distribution's top-1
++probability at each position into an estimated acceptance (a calibration table per
++position and probability bin), and pick the number of drafts c (0..K) that maximises
++expected tokens per step over the step cost of verifying c drafts (a cost table, ms).
++At the next step the verify batch keeps its fixed shape, but:
++  - draft rows past c are marked as MoE padding (forward context is_padding), so the
++    fused MoE routes them to no expert: fewer distinct experts are read;
++  - their drafts are rejected (draft_sampled = -1, as for placeholder drafts), so the
++    target's token at row c is what the step emits.
++Rows past c compute garbage that nothing reads: attention is causal, the drafts past
++the cutoff are never accepted, and their KV/state slots are rewritten like any rejected
++draft's. The cutoff never changes which tokens are emitted under greedy verification
++(the token at row c is the target's own), only how many drafts a step can accept.
++Only for batches of at most MAX_REQS requests (the cost table is measured at 1 request);
++larger batches keep every draft. TP ranks use rank 0's cutoff (one broadcast).
++
++table.json: {"bins": B, "edges": [float]*(B-1) (optional; else uniform), "acc": [[float]*B]*K,
++            "cost": [float]*(K+1)}
++"""
++
++import json
++import os
++
++import torch
++
++PATH = os.environ.get("VLLM_MEOW_DCUT") or None
++MAX_REQS = int(os.environ.get("VLLM_MEOW_DCUT_MAX_REQS", "2"))
++
++
++class DeviceCutoff:
++    def __init__(self, max_num_reqs: int, num_steps: int, device: torch.device):
++        with open(PATH) as f:
++            t = json.load(f)
++        self.K = num_steps
++        self.B = int(t["bins"])
++        acc = torch.tensor(t["acc"], dtype=torch.float32)
++        cost = torch.tensor(t["cost"], dtype=torch.float32)
++        if acc.shape != (self.K, self.B) or cost.shape != (self.K + 1,):
++            raise ValueError(
++                f"VLLM_MEOW_DCUT table: acc {tuple(acc.shape)} cost {tuple(cost.shape)}"
++                f" for K={self.K} B={self.B}"
++            )
++        self.acc = acc.reshape(-1).to(device)
++        # bin edges (bisect_right); without them, B uniform bins over [0, 1]
++        edges = t.get("edges")
++        if edges is not None and len(edges) != self.B - 1:
++            raise ValueError(f"VLLM_MEOW_DCUT table: {len(edges)} edges for {self.B} bins")
++        self.edges = (
++            torch.tensor(edges, dtype=torch.float32, device=device)
++            if edges is not None
++            else None
++        )
++        self.inv_cost = (1.0 / cost).to(device)
++        self.pos_base = (torch.arange(self.K, device=device) * self.B).view(1, -1)
++        # per drafted batch row (written inside the drafter graph)
++        self.rows = torch.full((max_num_reqs,), self.K, dtype=torch.int64, device=device)
++        # per request slot (req_states index), read by the next verify step
++        self.slot = torch.full((max_num_reqs,), self.K, dtype=torch.int64, device=device)
++        self.steps = 0
++
++    def compute(self, logits: torch.Tensor) -> None:
++        """logits [n * K, V] of the drafter's K positions for n batch rows."""
++        n = logits.shape[0] // self.K
++        lf = logits.float()
++        p = torch.exp(lf.amax(dim=-1) - torch.logsumexp(lf, dim=-1)).view(n, self.K)
++        if self.edges is not None:
++            b = torch.bucketize(p.nan_to_num(0.0), self.edges, right=True)
++        else:
++            b = (p * self.B).long().clamp_(0, self.B - 1)
++        a = self.acc[self.pos_base + b]  # [n, K]
++        exp = torch.cumsum(torch.cumprod(a, dim=1), dim=1) + 1.0  # tokens if c = 1..K
++        exp = torch.cat([torch.ones_like(exp[:, :1]), exp], dim=1)  # c = 0..K
++        self.rows[:n].copy_(torch.argmax(exp * self.inv_cost, dim=1))
++
++    def publish(self, idx_mapping: torch.Tensor, num_reqs: int, tp_group) -> None:
++        """After the drafts of this step: give each request its cutoff (rank 0's)."""
++        if num_reqs > MAX_REQS:
++            self.slot.index_fill_(0, idx_mapping, self.K)
++            return
++        c = self.rows[:num_reqs]
++        if tp_group is not None and tp_group.world_size > 1:
++            tp_group.broadcast(c, src=0)
++        self.slot[idx_mapping] = c
++        self.steps += 1
++
++    def reset(self, req_idx: int) -> None:
++        self.slot[req_idx] = self.K
++
++    def cut_rows(
++        self, expanded_idx_mapping: torch.Tensor, expanded_local_pos: torch.Tensor
++    ) -> torch.Tensor:
++        """Bool per logits row: a draft row past its request's cutoff."""
++        return expanded_local_pos.to(torch.int64) > self.slot[expanded_idx_mapping]
++
++    def mark_padding(
++        self,
++        is_padding: torch.Tensor,
++        logits_indices: torch.Tensor,
++        expanded_idx_mapping: torch.Tensor,
++        expanded_local_pos: torch.Tensor,
++    ) -> None:
++        cut = self.cut_rows(expanded_idx_mapping, expanded_local_pos)
++        # rows not cut write False onto real tokens, which are False already
++        is_padding.index_put_((logits_indices,), cut)
++
++    def force_reject(
++        self,
++        draft_sampled: torch.Tensor,
++        expanded_idx_mapping: torch.Tensor,
++        expanded_local_pos: torch.Tensor,
++    ) -> torch.Tensor:
++        cut = self.cut_rows(expanded_idx_mapping, expanded_local_pos)
++        return torch.where(cut, torch.full_like(draft_sampled, -1), draft_sampled)
++
++
++DCUT: DeviceCutoff | None = None
++
++
++def init(max_num_reqs: int, num_steps: int, device: torch.device) -> DeviceCutoff | None:
++    global DCUT
++    if PATH and DCUT is None and num_steps > 1:
++        DCUT = DeviceCutoff(max_num_reqs, num_steps, device)
++    return DCUT
+diff --git a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+index c6f4f36c5..9e24758b1 100644
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
+ from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
+ from vllm.v1.worker.gpu.sample.sampler import Sampler
++from vllm.v1.worker.gpu.spec_decode import meow_dcut as _meow_dcut
+ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+     rejection_sample,
+@@ -447,6 +448,17 @@ class RejectionSampler:
+             input_batch.expanded_local_pos,
+             self.sampler.req_states.prefill_len.gpu,
+         )
++        if (
++            _meow_dcut.DCUT is not None
++            and input_batch.num_draft_tokens_per_req is not None
++            and input_batch.expanded_idx_mapping is not None
++        ):
++            # E105: drafts past the cutoff were not computed; reject them.
++            draft_sampled = _meow_dcut.DCUT.force_reject(
++                draft_sampled,
++                input_batch.expanded_idx_mapping,
++                input_batch.expanded_local_pos,
++            )
+ 
+         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
+index 8ce2229fc..31e260813 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -250,6 +250,24 @@ class DraftModelSpeculator(BaseSpeculator):
+         self.draft_token_confidence_probs = torch.empty_like(
+             self.draft_tokens, dtype=torch.float32
+         )
++        # E105 probe: per-step draft confidence log (VLLM_MEOW_DRAFT_CONF_LOG).
++        from vllm.v1.worker.gpu.spec_decode import meow_conf_log as _meow_conf_log
++
++        self.meow_conf_log = (
++            _meow_conf_log.DraftConfLog(
++                self.max_num_reqs * self.num_speculative_steps,
++                self.num_speculative_steps,
++                device,
++            )
++            if _meow_conf_log.PATH
++            else None
++        )
++        # E105 device-side verify cutoff (VLLM_MEOW_DCUT), parallel drafters only.
++        from vllm.v1.worker.gpu.spec_decode import meow_dcut as _meow_dcut
++
++        self.meow_dcut = _meow_dcut.init(
++            self.max_num_reqs, self.num_speculative_steps, device
++        )
+         self.enable_adaptive_verification = (
+             self.speculative_config.enable_adaptive_verification
+         )
+@@ -623,6 +641,7 @@ class DraftModelSpeculator(BaseSpeculator):
+             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
+ 
+         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
++        q_logits = None
+         if draft_logits is not None and self.draft_watermarker is not None:
+             sampled = self.draft_watermarker.sample(
+                 logits,
+@@ -653,6 +672,13 @@ class DraftModelSpeculator(BaseSpeculator):
+             )
+         else:
+             sampled = greedy_argmax(logits)
++        if self.meow_conf_log is not None:
++            self.meow_conf_log.record(
++                logits, q_logits, sampled, temperature, idx_mapping,
++                step=None if num_steps > 1 else draft_step,
++            )
++        if self.meow_dcut is not None and num_steps > 1:
++            self.meow_dcut.compute(logits)
+         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+         return sampled
+ 
+@@ -706,6 +732,12 @@ class DraftModelSpeculator(BaseSpeculator):
+     ) -> None:
+         """Per-step work between verifying the last drafts and the next
+         `propose`."""
++        if self.meow_conf_log is not None:
++            self.meow_conf_log.flush(
++                list(input_batch.req_ids[: input_batch.num_reqs]),
++                num_sampled,
++                num_rejected,
++            )
+         self.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
+         if isinstance(sampler, GPUWatermarkSampler):
+             self.prepare_watermarking(sampler, input_batch.idx_mapping)

@@ -1,0 +1,180 @@
+From 1d80177ed3df245f496f0f606c1b1244c709c74b Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105d: weight-only int8 draft lm_head (research, off)
+
+VLLM_MEOW_DRAFT_HEAD_QUANT=int8 (MTP) or VLLM_DFLASH_LM_HEAD_QUANT=int8 (DFlash2): the
+drafter's head copy as int8 with one scale per 128 input channels on Marlin. Measured, not
+adopted (production keeps nvfp4); unset = unchanged.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105d.
+---
+ .../layers/quantization/online/lm_head.py     | 13 ++-
+ .../quantization/online/meow_int8_head.py     | 91 +++++++++++++++++++
+ .../v1/worker/gpu/spec_decode/dflash/utils.py |  4 +-
+ vllm/v1/worker/gpu/spec_decode/eagle/utils.py |  6 +-
+ 4 files changed, 110 insertions(+), 4 deletions(-)
+ create mode 100644 vllm/model_executor/layers/quantization/online/meow_int8_head.py
+
+diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
+index 7cc63c2db..c7026d725 100644
+--- a/vllm/model_executor/layers/quantization/online/lm_head.py
++++ b/vllm/model_executor/layers/quantization/online/lm_head.py
+@@ -219,6 +219,17 @@ _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
+ }
+ 
+ 
++def _meow_lm_head_method(quantization: str) -> OnlineLinearBase:
++    # E105: "int8" (meow_int8_head.py) beside the upstream methods.
++    if quantization == "int8":
++        from vllm.model_executor.layers.quantization.online.meow_int8_head import (
++            Int8PerGroup128LMHeadMethod,
++        )
++
++        return Int8PerGroup128LMHeadMethod()
++    return _LM_HEAD_METHODS[quantization]()
++
++
+ def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearBase:
+     """The online method of a `quantization` lm_head, for a drafter that builds
+     its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
+@@ -274,7 +285,7 @@ def _quantize_copy(
+             padding_size=padding,
+             prefix=lm_head.prefix,
+             disable_tp=lm_head.disable_tp,
+-            quant_method=_LM_HEAD_METHODS[quantization](),
++            quant_method=_meow_lm_head_method(quantization),
+         )
+     # Never loaded: a new param sharing the source storage, never a copy of it.
+     head.weight = torch.nn.Parameter(source, requires_grad=False)
+diff --git a/vllm/model_executor/layers/quantization/online/meow_int8_head.py b/vllm/model_executor/layers/quantization/online/meow_int8_head.py
+new file mode 100644
+index 000000000..7691d7652
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/online/meow_int8_head.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105: weight-only int8 draft lm_head ("int8").
++
++Symmetric int8 codes with one scale per 128 input channels, stored as uint8b128
++for the platform's mixed-precision kernel (Marlin on SM86). For a drafter's private
++head copy (VLLM_DFLASH_LM_HEAD_QUANT=int8, VLLM_MEOW_DRAFT_HEAD_QUANT=int8): half the
++bytes of a bf16 head, with an error far below NVFP4's (the DFlash2 drafter measured +4.8%
++acceptance at every position with the bf16 head over the NVFP4 one, E105, 2026-12-10).
++Only for such private copies (lm_head.py `_quantize_copy`): the packed weight and the
++scales are registered as vLLM parameters with their dims, as Marlin's layout transforms
++need, and are never loaded from a checkpoint.
++"""
++
++import torch
++
++from vllm.model_executor.layers.quantization.online.lm_head import (
++    OnlineLMHeadMethodBase,
++)
++from vllm.model_executor.parameter import (
++    GroupQuantScaleParameter,
++    PackedvLLMParameter,
++)
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    kInt8Static,
++    pack_quantized_values_into_int32,
++)
++from vllm.scalar_type import scalar_types
++
++
++class Int8PerGroup128LMHeadMethod(OnlineLMHeadMethodBase):
++    scheme = "int8_per_group_128"
++    weight_quant_key = kInt8Static
++    activation_quant_key = None
++    weight_type = scalar_types.uint8b128
++    group_size = 128
++    zero_points = False
++    n_align = 64
++    k_align = 128
++
++    def quantize(self, weight: torch.Tensor, chunk_rows: int = 8192):
++        n, k = weight.shape
++        g = self.group_size
++        packed = torch.empty(n, k // 4, dtype=torch.int32, device=weight.device)
++        scales = torch.empty(n, k // g, dtype=weight.dtype, device=weight.device)
++        for start in range(0, n, chunk_rows):
++            rows = slice(start, start + chunk_rows)
++            w = weight[rows].float().view(-1, k // g, g)
++            s = (w.abs().amax(dim=-1) / 127.0).clamp_(min=1e-10)
++            q = torch.round(w / s.unsqueeze(-1)).clamp_(-127, 127).to(torch.int32) + 128
++            packed[rows] = pack_quantized_values_into_int32(
++                q.view(-1, k), scalar_types.uint8b128, packed_dim=1
++            )
++            scales[rows] = s.to(weight.dtype)
++        return packed, scales, None
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if getattr(layer, "_already_called_process_weights_after_loading", False):
++            return
++        packed, scales, _ = self.quantize(self.get_weight_for_quantization(layer))
++
++        def noop(*args, **kwargs):
++            return None
++
++        for name in ("weight", "weight_scale"):
++            if hasattr(layer, name):
++                delattr(layer, name)
++        layer.register_parameter(
++            "weight",
++            PackedvLLMParameter(
++                data=packed,
++                packed_factor=4,
++                packed_dim=1,
++                input_dim=1,
++                output_dim=0,
++                weight_loader=noop,
++            ),
++        )
++        layer.register_parameter(
++            "weight_scale",
++            GroupQuantScaleParameter(
++                data=scales, input_dim=1, output_dim=0, weight_loader=noop
++            ),
++        )
++        self.kernel = self.kernel_cls(
++            self.mp_config,
++            w_q_param_name="weight",
++            w_s_param_name="weight_scale",
++            w_zp_param_name=None,
++        )
++        self.kernel.process_weights_after_loading(layer)
++        layer._already_called_process_weights_after_loading = True
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index 4862c9372..4ea2d02e0 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -29,10 +29,10 @@ def _meow_dflash_lm_head_quant(speculative_config) -> str | None:
+     quant = os.environ.get("VLLM_DFLASH_LM_HEAD_QUANT") or None
+     if quant is None:
+         return None
+-    if quant not in ("fp8", "nvfp4"):
++    if quant not in ("fp8", "nvfp4", "int8"):  # int8: E105 meow_int8_head.py
+         raise ValueError(
+             "Unsupported VLLM_DFLASH_LM_HEAD_QUANT: "
+-            f"{quant!r} (expected 'fp8' or 'nvfp4')."
++            f"{quant!r} (expected 'fp8', 'nvfp4' or 'int8')."
+         )
+     draft = speculative_config.draft_model_config
+     if draft is not None and draft.head_dtype != draft.dtype:
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+index ff9868b49..82adc0bf4 100644
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+@@ -70,7 +70,11 @@ def share_target_lm_head(
+         return None
+     head = target_lm_head
+     if quantization is not None:
+-        # E105: VLLM_MEOW_DRAFT_VOCAB prunes the copy to a token subset.
++        # E105: VLLM_MEOW_DRAFT_HEAD_QUANT=int8 (meow_int8_head.py) replaces the
++        # configured format; VLLM_MEOW_DRAFT_VOCAB prunes the copy to a token subset.
++        import os
++
++        quantization = os.environ.get("VLLM_MEOW_DRAFT_HEAD_QUANT") or quantization
+         from vllm.model_executor.layers.quantization.online import meow_prune
+ 
+         prune = meow_prune.load_ids() if meow_prune.PATH else None

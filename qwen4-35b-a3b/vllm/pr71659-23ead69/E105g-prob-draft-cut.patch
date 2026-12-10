@@ -1,0 +1,675 @@
+From f09d2e656a6912a1504251dba72676b2db45e1dd Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105g: probabilistic MTP drafts cut to the request's top-k / top-p, in two kernels
+
+With draft_sample_method 'probabilistic': VLLM_MEOW_DRAFT_TRUNC=1 cuts each draft row like the
+target's sampler (top_k, top_p); VLLM_MEOW_DRAFT_FASTPROB=2 builds the row from each rank's
+head-shard top K (VLLM_MEOW_DRAFT_TOPK=1, VLLM_MEOW_DRAFT_TRUNC_KMAX=<K>) in two Triton kernels
+instead of gathering full-vocabulary logits. The sampled row is the cached row the rejection
+sampler reads, so the output distribution is unchanged. VLLM_MEOW_DRAFT_TRUNC_LOG=1 logs six
+steps of the cut's inputs. Unset = upstream.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105g.
+---
+ vllm/v1/worker/gpu/model_runner.py           |   3 +
+ vllm/v1/worker/gpu/spec_decode/meow_qrow.py  | 205 +++++++++++++++++++
+ vllm/v1/worker/gpu/spec_decode/meow_topk.py  |  95 +++++++++
+ vllm/v1/worker/gpu/spec_decode/meow_trunc.py | 102 +++++++++
+ vllm/v1/worker/gpu/spec_decode/speculator.py | 170 ++++++++++++++-
+ 5 files changed, 574 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/v1/worker/gpu/spec_decode/meow_qrow.py
+ create mode 100644 vllm/v1/worker/gpu/spec_decode/meow_topk.py
+ create mode 100644 vllm/v1/worker/gpu/spec_decode/meow_trunc.py
+
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 567f16917..44512d289 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -590,6 +590,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     ),
+                     **sampler_kwargs,
+                 )
++            # E105 (VLLM_MEOW_DRAFT_TRUNC): draft truncation reads top_k / top_p.
++            if getattr(self.speculator, "meow_trunc", False):
++                self.speculator.meow_sampling_states = self.sampler.sampling_states
+             custom = self.model_state.custom_sampler(self.sampler)
+ 
+             if custom:
+diff --git a/vllm/v1/worker/gpu/spec_decode/meow_qrow.py b/vllm/v1/worker/gpu/spec_decode/meow_qrow.py
+new file mode 100644
+index 000000000..11522f14a
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/meow_qrow.py
+@@ -0,0 +1,205 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105 VLLM_MEOW_DRAFT_FASTPROB=2: probabilistic MTP draft from top-K candidates
++in two small kernels.
++
++Input: each TP rank's top-K draft logits of its head shard (token id and value),
++all-gathered into NC = tp_size * K candidates per row. The kernels
++
++1. fill the request's draft logits cache row with -inf (_fill_kernel);
++2. per row (_qrow_kernel): rank the NC candidates (value descending, token id on
++   ties), keep the top K, optionally cut them to the request's top-k and top-p
++   as meow_trunc.keep_mask does, draw the draft token by Gumbel-max over the kept
++   candidates with the same murmur3 noise that gumbel_sample uses (noise keyed by
++   token id, the step-mixed seed and the salted position), and write the kept
++   values into the cache row.
++
++The draw and the cached row are those of the FASTPROB=1 path (build_row +
++gumbel_sample over the full-width row), which pays for a second top-k, about ten
++small kernels and a full-row sampling pass. Ties at the K boundary may keep a
++different equal-valued token than torch/flashinfer top-k would.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++from vllm.v1.worker.gpu.sample.gumbel import (
++    _DRAFT_NOISE_SALT,
++    _log1p_neg_stable,
++    murmur3_uniform32,
++    murmur3_uniform64,
++    spec_step_seed,
++)
++from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
++
++
++@triton.jit
++def _fill_kernel(
++    idx_mapping_ptr,
++    cache_ptr,
++    cache_s0,
++    cache_s1,
++    col_ptr,
++    row_mapping_ptr,
++    vocab_size,
++    PER_TOKEN_COL: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    j = tl.program_id(1)
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    row = draft_logits_row(req, row_mapping_ptr)
++    if PER_TOKEN_COL:
++        col = tl.load(col_ptr + b).to(tl.int64)
++    else:
++        col = tl.load(col_ptr).to(tl.int64)
++    c = j * BLOCK + tl.arange(0, BLOCK)
++    tl.store(
++        cache_ptr + row * cache_s0 + col * cache_s1 + c,
++        tl.full([BLOCK], float("-inf"), tl.float32).to(cache_ptr.dtype.element_ty),
++        mask=(c < vocab_size) & (row >= 0),
++    )
++
++
++@triton.jit
++def _qrow_kernel(
++    cand_ptr,  # [B, 2 * NC] fp32: (value, token id) pairs
++    idx_mapping_ptr,
++    temp_ptr,
++    top_k_ptr,
++    top_p_ptr,
++    seeds_ptr,
++    pos_ptr,
++    cache_ptr,
++    cache_s0,
++    cache_s1,
++    col_ptr,
++    row_mapping_ptr,
++    sampled_ptr,
++    NC: tl.constexpr,
++    K: tl.constexpr,
++    TRUNC: tl.constexpr,
++    USE_FP64: tl.constexpr,
++    PER_TOKEN_COL: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    i = tl.arange(0, NC)
++    v = tl.load(cand_ptr + b * (2 * NC) + 2 * i)
++    tok = tl.load(cand_ptr + b * (2 * NC) + 2 * i + 1).to(tl.int32)
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    valid = req >= 0
++    temp = tl.load(temp_ptr + req, mask=valid, other=0.0).to(tl.float32)
++
++    # before[i, j]: candidate j ranks before candidate i
++    before = (v[None, :] > v[:, None]) | (
++        (v[None, :] == v[:, None]) & (tok[None, :] < tok[:, None])
++    )
++    rank = tl.sum(before.to(tl.int32), axis=1)
++    if TRUNC:
++        tk = tl.load(top_k_ptr + req, mask=valid, other=K)
++        kk = tl.minimum(tl.maximum(tk, 1), K)
++        keep_k = rank < kk
++        t = tl.maximum(temp, 1e-5)
++        x = v / t
++        xm = tl.max(x, axis=0)
++        e = tl.where(keep_k, tl.exp(x - xm), 0.0)
++        z = tl.sum(e, axis=0)
++        mass_before = tl.sum(tl.where(before, e[None, :], 0.0), axis=1) / z
++        tp = tl.load(top_p_ptr + req, mask=valid, other=1.0).to(tl.float32)
++        keep = keep_k & ((mass_before < tp) | (rank == 0))
++    else:
++        keep = rank < K
++
++    if PER_TOKEN_COL:
++        col = tl.load(col_ptr + b).to(tl.int64)
++    else:
++        col = tl.load(col_ptr).to(tl.int64)
++    row = draft_logits_row(req, row_mapping_ptr)
++    tl.store(
++        cache_ptr + row * cache_s0 + col * cache_s1 + tok.to(tl.int64),
++        v.to(cache_ptr.dtype.element_ty),
++        mask=keep & (row >= 0),
++    )
++
++    # Gumbel-max over the kept candidates (gumbel.py gumbel_block_argmax and
++    # gumbel_noised_argmax, with the cache column mixed into the seed).
++    seed = tl.load(seeds_ptr + req, mask=valid, other=0)
++    seed = spec_step_seed(seed, col)
++    pos = tl.load(pos_ptr + b)
++    s = v
++    if temp != 0.0:
++        s = s / temp
++    if USE_FP64:
++        s = s.to(tl.float64)
++    if temp != 0.0:
++        pos = pos + _DRAFT_NOISE_SALT
++        if USE_FP64:
++            u = murmur3_uniform64(seed, pos, tok)
++            s = s + -tl.log(-tl.log(u))
++        else:
++            u = murmur3_uniform32(seed, pos, tok)
++            s = s + -tl.log(-_log1p_neg_stable(u))
++    s = tl.where(keep, s, float("-inf"))
++    sm = tl.max(s, axis=0)
++    win = tl.min(tl.where(keep & (s == sm), tok, 2147483647), axis=0)
++    tl.store(sampled_ptr + b, win.to(tl.int64))
++
++
++def sample(
++    cand: torch.Tensor,  # [B, 2 * NC] fp32 (value, token id) pairs, NC a power of 2
++    idx_mapping: torch.Tensor,  # [B]
++    temperature: torch.Tensor,  # [max_num_reqs]
++    top_k: torch.Tensor | None,  # [max_num_reqs] int32 (TRUNC)
++    top_p: torch.Tensor | None,  # [max_num_reqs] float32 (TRUNC)
++    seeds: torch.Tensor,  # [max_num_reqs]
++    pos: torch.Tensor,  # [B]
++    cache: torch.Tensor,  # [rows, num_cols, vocab]
++    col: torch.Tensor,  # scalar or [B]
++    row_mapping: torch.Tensor | None,
++    k: int,
++    trunc: bool,
++    use_fp64: bool,
++) -> torch.Tensor:
++    b = cand.shape[0]
++    nc = cand.shape[1] // 2
++    assert nc == triton.next_power_of_2(nc) and k <= nc
++    assert cand.dtype == torch.float32 and cand.is_contiguous()
++    idx_mapping = idx_mapping.contiguous()
++    pos = pos.contiguous()
++    col = col.contiguous()
++    per_token_col = col.dim() > 0
++    vocab = cache.shape[-1]
++    block = 4096
++    _fill_kernel[(b, triton.cdiv(vocab, block))](
++        idx_mapping,
++        cache,
++        cache.stride(0),
++        cache.stride(1),
++        col,
++        row_mapping,
++        vocab,
++        PER_TOKEN_COL=per_token_col,
++        BLOCK=block,
++    )
++    sampled = cand.new_empty(b, dtype=torch.int64)
++    _qrow_kernel[(b,)](
++        cand,
++        idx_mapping,
++        temperature,
++        top_k if trunc else temperature,
++        top_p if trunc else temperature,
++        seeds,
++        pos,
++        cache,
++        cache.stride(0),
++        cache.stride(1),
++        col,
++        row_mapping,
++        sampled,
++        NC=nc,
++        K=k,
++        TRUNC=trunc,
++        USE_FP64=use_fp64,
++        PER_TOKEN_COL=per_token_col,
++        num_warps=4,
++    )
++    return sampled
+diff --git a/vllm/v1/worker/gpu/spec_decode/meow_topk.py b/vllm/v1/worker/gpu/spec_decode/meow_topk.py
+new file mode 100644
+index 000000000..58479d180
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/meow_topk.py
+@@ -0,0 +1,95 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105 VLLM_MEOW_DRAFT_TOPK=1: a head shard's top K logits as (value, token id)
++pairs in two Triton launches, ready for the all-gather of meow_qrow.
++
++Each logit becomes one int64 key: an order-preserving integer of its fp32 bits in
++the high 32 bits and (2^32 - 1 - column) in the low 32, so a descending order of
++keys is value descending, then column ascending. Kernel 1 takes the top K keys of
++each CHUNK columns (tl.topk); kernel 2 takes the top K of those, decodes value and
++column, maps the column to a token id (the pruned head's map, or the shard start)
++and writes the pairs. On the head shard of the 64K pruned head (32768 columns)
++this replaces flashinfer's radix top-k, the id gather and the pair stacking.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _ordered(x):
++    s = x.to(tl.int32, bitcast=True)
++    return s ^ ((s >> 31) & 0x7FFFFFFF)
++
++
++@triton.jit
++def _chunk_topk_kernel(
++    logits_ptr,
++    logits_stride,
++    n,
++    keys_ptr,
++    CHUNK: tl.constexpr,
++    K: tl.constexpr,
++    NCH: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    c = tl.program_id(1)
++    offs = c * CHUNK + tl.arange(0, CHUNK)
++    x = tl.load(logits_ptr + b * logits_stride + offs, mask=offs < n, other=float("-inf"))
++    key = (_ordered(x.to(tl.float32)).to(tl.int64) << 32) + (0xFFFFFFFF - offs.to(tl.int64))
++    top = tl.topk(key, K)
++    tl.store(keys_ptr + b * (NCH * K) + c * K + tl.arange(0, K), top)
++
++
++@triton.jit
++def _merge_kernel(
++    keys_ptr,
++    prune_ptr,
++    start,
++    out_ptr,
++    K: tl.constexpr,
++    NCH: tl.constexpr,
++    HAS_PRUNE: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    keys = tl.load(keys_ptr + b * (NCH * K) + tl.arange(0, NCH * K))
++    top = tl.topk(keys, K)
++    col = 0xFFFFFFFF - (top & 0xFFFFFFFF)
++    k32 = (top >> 32).to(tl.int32)
++    v = (k32 ^ ((k32 >> 31) & 0x7FFFFFFF)).to(tl.float32, bitcast=True)
++    if HAS_PRUNE:
++        tok = tl.load(prune_ptr + col)
++    else:
++        tok = col + start
++    i = tl.arange(0, K)
++    tl.store(out_ptr + b * (2 * K) + 2 * i, v)
++    tl.store(out_ptr + b * (2 * K) + 2 * i + 1, tok.to(tl.float32))
++
++
++def topk_pairs(
++    logits: torch.Tensor,  # [B, n] this rank's head shard logits
++    k: int,
++    prune_map: torch.Tensor | None,  # [n] int64 token ids, or None
++    start: int,  # first token id of the shard (no prune map)
++    chunk: int = 2048,
++) -> torch.Tensor:
++    """[B, 2k] fp32: (value, token id) of the k largest logits, value descending."""
++    b, n = logits.shape
++    assert k == triton.next_power_of_2(k) and chunk >= k
++    nch = triton.next_power_of_2(triton.cdiv(n, chunk))
++    keys = torch.empty(b, nch * k, dtype=torch.int64, device=logits.device)
++    _chunk_topk_kernel[(b, nch)](
++        logits, logits.stride(0), n, keys, CHUNK=chunk, K=k, NCH=nch, num_warps=8
++    )
++    out = torch.empty(b, 2 * k, dtype=torch.float32, device=logits.device)
++    _merge_kernel[(b,)](
++        keys,
++        prune_map if prune_map is not None else keys,
++        start,
++        out,
++        K=k,
++        NCH=nch,
++        HAS_PRUNE=prune_map is not None,
++        num_warps=8,
++    )
++    return out
+diff --git a/vllm/v1/worker/gpu/spec_decode/meow_trunc.py b/vllm/v1/worker/gpu/spec_decode/meow_trunc.py
+new file mode 100644
+index 000000000..0294b36ee
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/meow_trunc.py
+@@ -0,0 +1,102 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105: cheaper and closer probabilistic MTP drafts.
++
++Both switches act only with draft_sample_method='probabilistic'.
++
++VLLM_MEOW_DRAFT_TRUNC=1: cut each draft row like the target's sampler.
++Upstream draft sampling applies only the temperature, so the proposal q puts
++mass on tokens the target's top-k / top-p has already removed from p; every
++such draft is rejected. Each row keeps its top min(top_k, KMAX) tokens, then
++the smallest prefix of those (softmax at the request's temperature,
++renormalized over the kept top-k) whose mass reaches top_p; every other logit
++is -inf. Requests without top-k keep their top KMAX tokens.
++
++VLLM_MEOW_DRAFT_FASTPROB=1: build the draft row from the draft head's top KMAX
++candidates (LogitsProcessor.get_top_k_tokens: each TP rank's local top-k,
++exchanged and merged; it works with the pruned VLLM_MEOW_DRAFT_VOCAB head)
++instead of gathering the full-vocabulary logits. The row holds the KMAX
++candidate logits and -inf elsewhere, so q is the draft distribution restricted
++to those KMAX tokens.
++
++In both cases the row is what gumbel_sample both samples from and stores in the
++draft logits cache, and the rejection sampler builds q from that cache, so the
++proposal it tests against is exactly the one that drew the token: the output
++distribution after rejection sampling is unchanged. Only acceptance (and the
++draft step cost) moves. Graph-safe: static shapes, no host reads.
++Unset: nothing here runs.
++"""
++
++import os
++
++import torch
++
++ON = os.environ.get("VLLM_MEOW_DRAFT_TRUNC", "0") == "1"
++FAST = os.environ.get("VLLM_MEOW_DRAFT_FASTPROB", "0") in ("1", "2")
++# 2: candidates to draw and cached row in two kernels (meow_qrow.py)
++FAST2 = os.environ.get("VLLM_MEOW_DRAFT_FASTPROB", "0") == "2"
++KMAX = int(os.environ.get("VLLM_MEOW_DRAFT_TRUNC_KMAX", "64"))
++# with FASTPROB=2: the head-shard top K from meow_topk.py instead of flashinfer
++TOPK = os.environ.get("VLLM_MEOW_DRAFT_TOPK", "0") == "1"
++# VLLM_MEOW_DRAFT_TRUNC_LOG=1: once a request with temperature > 0 is present, the speculator logs six steps of
++# the top_k / top_p / temperature the draft reads and how many entries the cached draft rows keep (debug only).
++LOG = os.environ.get("VLLM_MEOW_DRAFT_TRUNC_LOG", "0") == "1"
++
++
++def keep_mask(
++    vals: torch.Tensor,  # [rows, K] sorted descending, pre-temperature
++    idx_mapping: torch.Tensor,  # [rows], request-state index, -1 for pad rows
++    temperature: torch.Tensor,  # [max_num_reqs]
++    top_k: torch.Tensor,  # [max_num_reqs] int32, vocab_size when unset
++    top_p: torch.Tensor,  # [max_num_reqs] float32, 1.0 when unset
++) -> torch.Tensor:
++    kmax = vals.shape[-1]
++    idx = idx_mapping.clamp(min=0).long()
++    t = temperature[idx].float().clamp(min=1e-5).unsqueeze(1)
++    k = top_k[idx].clamp(min=1, max=kmax).unsqueeze(1)
++    p = top_p[idx].float().unsqueeze(1)
++    pos = torch.arange(kmax, device=vals.device).unsqueeze(0)
++    keep_k = pos < k
++    scaled = torch.where(keep_k, vals.float() / t, torch.full_like(t, float("-inf")))
++    probs = torch.softmax(scaled, dim=-1)
++    # Keep a token while the mass strictly before it is below top_p, so the
++    # token that crosses top_p stays (the top token always stays).
++    keep = keep_k & ((probs.cumsum(dim=-1) - probs) < p)
++    keep[:, 0] = True
++    return keep
++
++
++def truncate(
++    logits: torch.Tensor,  # [rows, vocab], pre-temperature
++    idx_mapping: torch.Tensor,
++    temperature: torch.Tensor,
++    top_k: torch.Tensor,
++    top_p: torch.Tensor,
++    kmax: int = KMAX,
++) -> torch.Tensor:
++    kmax = min(kmax, logits.shape[-1])
++    vals, ids = torch.topk(logits, kmax, dim=-1)  # sorted, descending
++    keep = keep_mask(vals, idx_mapping, temperature, top_k, top_p)
++    out = torch.full_like(logits, float("-inf"))
++    out.scatter_(1, ids, torch.where(keep, vals, torch.full_like(vals, float("-inf"))))
++    return out
++
++
++def build_row(
++    ids: torch.Tensor,  # [rows, K] int64 token ids, by descending value
++    vals: torch.Tensor,  # [rows, K] float32 pre-temperature logits
++    idx_mapping: torch.Tensor,
++    temperature: torch.Tensor,
++    top_k: torch.Tensor | None,
++    top_p: torch.Tensor | None,
++    width: int,
++    dtype: torch.dtype,
++    trunc: bool,
++) -> torch.Tensor:
++    """Full-width draft row from top-K candidates: their logits, -inf elsewhere."""
++    v = vals.to(dtype)  # exact: the candidates came from a bf16 head unscaled
++    if trunc:
++        keep = keep_mask(v, idx_mapping, temperature, top_k, top_p)
++        v = torch.where(keep, v, torch.full_like(v, float("-inf")))
++    out = torch.full((ids.shape[0], width), float("-inf"), dtype=dtype, device=ids.device)
++    out.scatter_(1, ids, v)
++    return out
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
+index 31e260813..d6b7e62b0 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -280,6 +280,28 @@ class DraftModelSpeculator(BaseSpeculator):
+         self.use_draft_logits = (
+             self.speculative_config.draft_sample_method == "probabilistic"
+         )
++        # E105: probabilistic drafts truncated by the request's top-k / top-p
++        # (VLLM_MEOW_DRAFT_TRUNC, meow_trunc.py). The model runner hands over its
++        # SamplingStates; _copy_request_inputs copies top_k / top_p each step.
++        from vllm.v1.worker.gpu.spec_decode import meow_trunc as _meow_trunc
++
++        self.meow_trunc = _meow_trunc.ON and self.use_draft_logits
++        # VLLM_MEOW_DRAFT_FASTPROB: the draft row from the head's top-k candidates
++        # (works with the pruned VLLM_MEOW_DRAFT_VOCAB head), no full-logit gather.
++        self.meow_fastprob = _meow_trunc.FAST and self.use_draft_logits
++        self.meow_sampling_states = None
++        self.meow_trunc_log = _meow_trunc.LOG and self.meow_trunc
++        self._meow_tlog_n = 0
++        self.meow_top_k = (
++            torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
++            if self.meow_trunc
++            else None
++        )
++        self.meow_top_p = (
++            torch.ones(self.max_num_reqs, dtype=torch.float32, device=device)
++            if self.meow_trunc
++            else None
++        )
+ 
+         self.draft_watermarker: DraftWatermarker | None = None
+         watermark_config = getattr(vllm_config, "watermark_config", None)
+@@ -640,6 +662,55 @@ class DraftModelSpeculator(BaseSpeculator):
+         if draft_logits is None and self.use_local_argmax_reduction:
+             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
+ 
++        if (
++            self.meow_fastprob
++            and draft_logits is not None
++            and self.draft_watermarker is None
++            and self.meow_conf_log is None
++            and self.meow_dcut is None
++            and self.acceptance_estimator is None
++        ):
++            from vllm.v1.worker.gpu.spec_decode import meow_trunc as _meow_trunc
++
++            lp = self.model.logits_processor
++            if _meow_trunc.FAST2 and lp.scale == 1.0 and lp.soft_cap is None:
++                return self._meow_fastprob2(
++                    hidden_states,
++                    idx_mapping,
++                    temperature,
++                    seeds,
++                    sample_src_positions,
++                    draft_step,
++                    draft_logits,
++                )
++            ids, vals = self.model.logits_processor.get_top_k_tokens(
++                self.model.lm_head, hidden_states, _meow_trunc.KMAX
++            )
++            row = _meow_trunc.build_row(
++                ids,
++                vals,
++                idx_mapping,
++                temperature,
++                self.meow_top_k if self.meow_trunc else None,
++                self.meow_top_p if self.meow_trunc else None,
++                draft_logits.values.shape[-1],
++                draft_logits.values.dtype,
++                self.meow_trunc,
++            )
++            return gumbel_sample(
++                row,
++                idx_mapping,
++                temperature,
++                seeds,
++                sample_src_positions,
++                apply_temperature=True,
++                is_drafting=True,
++                logits_cache=draft_logits.values,
++                logits_cache_col=draft_step,
++                use_fp64=self.use_fp64_gumbel,
++                logits_cache_row_mapping=draft_logits.row_mapping,
++            )
++
+         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+         q_logits = None
+         if draft_logits is not None and self.draft_watermarker is not None:
+@@ -657,8 +728,15 @@ class DraftModelSpeculator(BaseSpeculator):
+                 num_steps=num_steps,
+             )
+         elif draft_logits is not None:
++            q_logits = logits
++            if self.meow_trunc:
++                from vllm.v1.worker.gpu.spec_decode import meow_trunc as _meow_trunc
++
++                q_logits = _meow_trunc.truncate(
++                    logits, idx_mapping, temperature, self.meow_top_k, self.meow_top_p
++                )
+             sampled = gumbel_sample(
+-                logits,
++                q_logits,
+                 idx_mapping,
+                 temperature,
+                 seeds,
+@@ -682,6 +760,63 @@ class DraftModelSpeculator(BaseSpeculator):
+         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+         return sampled
+ 
++    def _meow_fastprob2(
++        self,
++        hidden_states: torch.Tensor,
++        idx_mapping: torch.Tensor,
++        temperature: torch.Tensor,
++        seeds: torch.Tensor,
++        pos: torch.Tensor,
++        draft_step: torch.Tensor,
++        draft_logits: DraftLogitsCache,
++    ) -> torch.Tensor:
++        """E105 VLLM_MEOW_DRAFT_FASTPROB=2: each rank's head-shard top K, one
++        all-gather of (value, token id) pairs, then meow_qrow's two kernels."""
++        from vllm.distributed import tensor_model_parallel_all_gather
++        from vllm.model_executor.layers.logits_processor import _flashinfer_topk
++        from vllm.v1.worker.gpu.spec_decode import meow_qrow
++        from vllm.v1.worker.gpu.spec_decode import meow_trunc as _meow_trunc
++
++        lp = self.model.logits_processor
++        head = self.model.lm_head
++        logits = lp._apply_head(head, hidden_states, None)
++        lp._mask_outside_vocab(logits, head)
++        k = _meow_trunc.KMAX
++        prune_map = getattr(head, "meow_prune_map", None)
++        start = head.shard_indices.org_vocab_start_index
++        if _meow_trunc.TOPK:
++            from vllm.v1.worker.gpu.spec_decode import meow_topk
++
++            cand = meow_topk.topk_pairs(logits, k, prune_map, start)
++        else:
++            fi = _flashinfer_topk()
++            if fi is not None and logits.is_cuda:
++                vals, idx = fi(logits, k, sorted=False, deterministic=True)
++            else:
++                vals, idx = torch.topk(logits, k, dim=-1, sorted=False)
++            if prune_map is not None:
++                ids = prune_map[idx.to(torch.int64)]
++            else:
++                ids = idx.to(torch.int64) + start
++            cand = torch.stack([vals.float(), ids.float()], dim=-1).view(vals.shape[0], 2 * k)
++        if head.tp_size > 1:
++            cand = tensor_model_parallel_all_gather(cand, dim=-1)
++        return meow_qrow.sample(
++            cand.contiguous(),
++            idx_mapping,
++            temperature,
++            self.meow_top_k if self.meow_trunc else None,
++            self.meow_top_p if self.meow_trunc else None,
++            seeds,
++            pos,
++            draft_logits.values,
++            draft_step,
++            draft_logits.row_mapping,
++            k,
++            self.meow_trunc,
++            self.use_fp64_gumbel,
++        )
++
+     def _maybe_predict_acceptance(
+         self, logits: torch.Tensor, idx_mapping: torch.Tensor, draft_step: torch.Tensor
+     ) -> None:
+@@ -747,6 +882,27 @@ class DraftModelSpeculator(BaseSpeculator):
+                 input_batch.idx_mapping, input_batch.idx_mapping_np
+             )
+ 
++    def _meow_trunc_log(self, num_reqs: int, idx_mapping: torch.Tensor) -> None:
++        """E105 VLLM_MEOW_DRAFT_TRUNC_LOG=1: what the draft cut reads this step,
++        and how many entries the cached draft rows keep (the previous step's
++        rows: the cut keeps at most top_k; an uncut row keeps every candidate)."""
++        self._meow_tlog_n += 1
++        idx = idx_mapping[:num_reqs].long()
++        idx = idx[idx >= 0]
++        top_k = self.meow_top_k[idx].tolist()
++        top_p = [round(x, 3) for x in self.meow_top_p[idx].tolist()]
++        temp = [round(x, 3) for x in self.temperature[idx].tolist()]
++        kept = None
++        if self.draft_logits is not None:
++            v = self.draft_logits.values
++            cnt = torch.isfinite(v).sum(-1).flatten()
++            kept = sorted(set(cnt[cnt < v.shape[-1]].tolist()))
++        logger.info(
++            "MEOW_TRUNC_LOG %d: top_k %s top_p %s temperature %s; "
++            "cached draft rows keep %s entries",
++            self._meow_tlog_n, top_k, top_p, temp, kept,
++        )
++
+     def _copy_request_inputs(
+         self,
+         num_reqs: int,
+@@ -766,6 +922,18 @@ class DraftModelSpeculator(BaseSpeculator):
+         # affect the output distribution after rejection sampling.
+         self.temperature.copy_(temperature)
+         self.seeds.copy_(seeds)
++        if self.meow_trunc and self.meow_sampling_states is not None:
++            self.meow_top_k.copy_(self.meow_sampling_states.top_k.gpu)
++            self.meow_top_p.copy_(self.meow_sampling_states.top_p.gpu)
++            if (
++                self.meow_trunc_log
++                and not dummy_run
++                and num_reqs > 0
++                and self._meow_tlog_n < 6
++                and not torch.cuda.is_current_stream_capturing()
++                and bool((self.meow_sampling_states.temperature.np > 0).any())
++            ):
++                self._meow_trunc_log(num_reqs, idx_mapping)
+         # idx_mapping == -1 marks a row the drafter must not act on: sampling
+         # skips it and compute_slot_mappings emits PAD. CUDA-graph padded rows
+         # always get it; a dummy batch gets it for every row, since its arange

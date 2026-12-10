@@ -1,0 +1,92 @@
+From 08a5743a200d2e37f5d96899c3f74459fdc904c2 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E106: a prefix-cache hit ending inside a block taken in the same schedule call waits a step
+
+Guards the scheduler race behind `AssertionError: Chained block copies` and the silent case
+next to it (a copy-on-write copy out of a block the step has not written yet). The deferral half
+of upstream vLLM PR #69899 (merged 2026-12-10). VLLM_MEOW_COW_GUARD, default on; 0 = upstream.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106.
+---
+ vllm/v1/core/block_pool.py                   | 18 ++++++++++++++++++
+ vllm/v1/core/kv_cache_coordinator.py         |  2 ++
+ vllm/v1/core/single_type_kv_cache_manager.py | 10 ++++++++++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 10a7f793e..6a020c374 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ import weakref
+ from collections.abc import Callable, Iterable, Sequence
+ from typing import Any
+@@ -177,6 +178,21 @@ class BlockPool:
+         # of the LRU tail, if it still holds that hash. Empty unless the switch
+         # is on, so `free_blocks` pays one dict truth test.
+         self._deprioritize_when_freed: dict[int, Any] = {}
++        # E106 (VLLM_MEOW_COW_GUARD, default on; 0 turns it off): ids of the
++        # blocks taken from the pool since `new_step_starts`, i.e. in the
++        # current schedule call. Such a block is filled by the step being
++        # scheduled, and that step's copy-on-write copies run before it: a
++        # prefix-cache hit that ends inside one waits for the next step
++        # (`SingleTypeKVCacheManager.get_num_blocks_to_allocate`).
++        self._record_step_new_blocks = (
++            os.environ.get("VLLM_MEOW_COW_GUARD", "1") != "0"
++        )
++        self.step_new_block_ids: set[int] = set()
++
++    def new_step_starts(self) -> None:
++        """A schedule call starts: forget the blocks taken in the last one."""
++        if self.step_new_block_ids:
++            self.step_new_block_ids.clear()
+ 
+     def get_cached_block(
+         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+@@ -700,6 +716,8 @@ class BlockPool:
+             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+ 
+         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
++        if self._record_step_new_blocks:
++            self.step_new_block_ids.update(block.block_id for block in ret)
+ 
+         if self._reuse_watchers:
+             self._notify_reuse(ret)
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index 2ef8d98f2..e41728cc9 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -444,6 +444,8 @@ class KVCacheCoordinator(ABC):
+     def new_step_starts(self) -> None:
+         """Notify each manager that a new step is starting."""
+         for manager in self.single_type_managers:
++            # E106: every pool a manager allocates from (most share one).
++            manager.block_pool.new_step_starts()
+             manager.new_step_starts()
+ 
+ 
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index c0f164c47..0a1124ac9 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -377,6 +377,16 @@ class SingleTypeKVCacheManager(ABC):
+             new_computed_blocks[num_skipped_new_computed_blocks:]
+         )
+         if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
++            if new_computed_blocks[-1].block_id in self.block_pool.step_new_block_ids:
++                # E106 (VLLM_MEOW_COW_GUARD): the hit ends inside a block that an
++                # earlier request of this same schedule call took from the pool
++                # (its CoW destination or a new block, cached under its
++                # full-block hash before the step runs). The CoW copy out of it
++                # would run before the step that fills it, and with a CoW
++                # destination as its source the worker's one-kernel copy asserts
++                # "Chained block copies". Same form as the Mamba guard: report
++                # more blocks than the pool has, so the request waits a step.
++                return self.block_pool.num_gpu_blocks + 1
+             # Reserve the extra block that allocate_new_blocks pulls for the
+             # partial-hit CoW redirect.
+             num_new_blocks += 1

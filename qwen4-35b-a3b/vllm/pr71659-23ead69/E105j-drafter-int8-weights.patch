@@ -1,0 +1,196 @@
+From 19f687d7218c0006134eb099f6a050642381a064 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105j: drafter INT8 dense weights (research, off)
+
+VLLM_MEOW_MTP_W8=1 (with VLLM_MEOW_DENSE_GEMM=1): the MTP drafter's large dense weights as int8
+with one scale per 128 columns. Measured, not adopted; unset = unchanged.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105j.
+---
+ vllm/model_executor/layers/linear.py          |  6 +-
+ vllm/model_executor/layers/meow_dense_gemm.py | 94 +++++++++++++++++--
+ 2 files changed, 92 insertions(+), 8 deletions(-)
+
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index 618771b51..312185727 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -265,7 +265,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
+             and bias is None
+             and x.dtype == torch.bfloat16
+         ):
+-            y = torch.ops.vllm.meow_dense_gemm(x.reshape(-1, x.shape[-1]), layer.weight)
++            if getattr(layer, "meow_dense_w8", False):  # E105 VLLM_MEOW_MTP_W8=1: drafter int8 codes
++                y = torch.ops.vllm.meow_dense_gemm_w8(
++                    x.reshape(-1, x.shape[-1]), layer.weight, layer.meow_w8_q, layer.meow_w8_s)
++            else:
++                y = torch.ops.vllm.meow_dense_gemm(x.reshape(-1, x.shape[-1]), layer.weight)
+             return y.view(*x.shape[:-1], y.shape[-1])
+         # meow E068 C2: MoE router / shared-expert projections, marked only
+         # with VLLM_MEOW_MOE_SMALL_M set (fused_moe/meow_moe.py); the op keeps
+diff --git a/vllm/model_executor/layers/meow_dense_gemm.py b/vllm/model_executor/layers/meow_dense_gemm.py
+index 42c3c8c7c..73cc0e6ba 100644
+--- a/vllm/model_executor/layers/meow_dense_gemm.py
++++ b/vllm/model_executor/layers/meow_dense_gemm.py
+@@ -56,6 +56,7 @@ _SLOTS = 8
+ def _meow_dense_gemm_kernel(
+     x_ptr,
+     w_ptr,
++    s_ptr,
+     y_ptr,
+     ws_ptr,
+     cnt_ptr,
+@@ -71,7 +72,11 @@ def _meow_dense_gemm_kernel(
+     BLOCK_K: tl.constexpr,
+     SPLIT_K: tl.constexpr,
+     USE_DOT: tl.constexpr,
++    W_I8: tl.constexpr,
+ ):
++    # W_I8 (E105, drafter only): w is int8 codes [N, K] with one fp32 scale per 128 input columns of each row in
++    # s [N, K / 128] (BLOCK_K == 128: one group per iteration); |code| <= 127 is exact in bf16, so each iteration's
++    # dot runs on bf16 and is scaled per column before it is added.
+     pid_n = tl.program_id(0)
+     pid_k = tl.program_id(1)
+     offs_m = tl.arange(0, BLOCK_M)
+@@ -83,10 +88,17 @@ def _meow_dense_gemm_kernel(
+     x_ptrs = x_ptr + offs_m[:, None] * stride_xm + (k0 + offs_k)[None, :]
+     w_ptrs = w_ptr + offs_n[:, None] * stride_wn + (k0 + offs_k)[None, :]
+     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    if W_I8:
++        ng = (k_per // BLOCK_K) * SPLIT_K  # groups per row
++        s_ptrs = s_ptr + offs_n * ng + pid_k * (k_per // BLOCK_K)
+     for _ in range(0, k_per, BLOCK_K):
+         x = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
+         w = tl.load(w_ptrs, mask=mask_n[:, None], other=0.0)
+-        if USE_DOT:
++        if W_I8:
++            sv = tl.load(s_ptrs, mask=mask_n, other=0.0)
++            acc += tl.dot(x, tl.trans(w.to(tl.bfloat16))) * sv[None, :]
++            s_ptrs += 1
++        elif USE_DOT:
+             acc = tl.dot(x, tl.trans(w), acc)
+         else:
+             prod = x.to(tl.float32)[:, None, :] * w.to(tl.float32)[None, :, :]
+@@ -307,16 +319,16 @@ def link_decoder_layer(layer: torch.nn.Module) -> None:
+ 
+ 
+ def _launch(x: torch.Tensor, w: torch.Tensor, cfg: Config,
+-            ws: torch.Tensor, cnt: torch.Tensor) -> torch.Tensor:
++            ws: torch.Tensor, cnt: torch.Tensor, scale: torch.Tensor | None = None) -> torch.Tensor:
+     m, k = x.shape
+     n = w.shape[0]
+     bm, bn, bk, sk, nw, ns, use_dot = cfg
+     y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+     nb = triton.cdiv(n, bn)
+     _meow_dense_gemm_kernel[(nb, sk)](
+-        x, w, y, ws, cnt, m, n, x.stride(0), w.stride(0), y.stride(0),
++        x, w, scale if scale is not None else w, y, ws, cnt, m, n, x.stride(0), w.stride(0), y.stride(0),
+         k // sk, nb * bn,
+-        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=sk, USE_DOT=use_dot,
++        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=sk, USE_DOT=use_dot, W_I8=scale is not None,
+         num_warps=nw, num_stages=ns,
+     )
+     return y
+@@ -390,6 +402,60 @@ direct_register_custom_op(
+ )
+ 
+ 
++# ---------------------------------------------------------------- E105 drafter INT8 weights
++
++# VLLM_MEOW_MTP_W8=1 (with VLLM_MEOW_DENSE_GEMM=1): planned bf16 linears of the MTP drafter (prefix with "mtp") also
++# get int8 codes with one fp32 scale per output row, and LinearBase.apply runs them through the same plan on the
++# codes (half the weight bytes). Drafts only: the rejection sampler keeps the target's distribution whatever the
++# drafter computes. The bf16 weight stays for M outside the plan and for callers that pass the weight directly.
++W8 = ON and os.environ.get("VLLM_MEOW_MTP_W8", "0") == "1"
++
++
++W8_G = 128
++W8_MAX_REL = 0.015  # a layer keeps bf16 when ||W - deq(W)||_F / ||W||_F is larger (mtp.fc_hidden: 2.4%, kurtosis 1817)
++
++
++def quantize_w8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float]:
++    """bf16 [N, K] -> int8 codes [N, K], fp32 scales [N, K / 128], relative Frobenius error of the dequantized weight."""
++    n, k = w.shape
++    wf = w.float().view(n, k // W8_G, W8_G)
++    sc = (wf.abs().amax(dim=-1) / 127.0).clamp_min(1e-12)
++    qf = torch.round(wf / sc[..., None]).clamp_(-127, 127)
++    rel = ((qf * sc[..., None] - wf).norm() / wf.norm()).item()
++    return qf.to(torch.int8).view(n, k).contiguous(), sc.contiguous(), rel
++
++
++def meow_dense_linear_w8(x: torch.Tensor, weight: torch.Tensor, q: torch.Tensor,
++                         scale: torch.Tensor) -> torch.Tensor:
++    cfg = plan_for(weight.shape[0], weight.shape[1], x.shape[0]) if x.dim() == 2 else None
++    if cfg is None or not _usable(x, weight):
++        return torch.nn.functional.linear(x, weight)
++    if cfg[2] != W8_G or not cfg[6]:  # the int8 path needs one scale group per iteration and tl.dot
++        return meow_dense_linear(x, weight)
++    sc = _scratch_for(x.device)
++    if sc is None:
++        return torch.nn.functional.linear(x, weight)
++    slot = 0
++    if cfg[3] > 1:
++        s = sc.slot(torch._C._cuda_getCurrentRawStream(x.device.index))
++        if s is None:
++            return torch.nn.functional.linear(x, weight)
++        slot = s
++    return _launch(x, q, cfg, sc.ws[slot], sc.cnt[slot], scale)
++
++
++def _meow_dense_gemm_w8_fake(x: torch.Tensor, weight: torch.Tensor, q: torch.Tensor,
++                             scale: torch.Tensor) -> torch.Tensor:
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++direct_register_custom_op(
++    op_name="meow_dense_gemm_w8",
++    op_func=meow_dense_linear_w8,
++    fake_impl=_meow_dense_gemm_w8_fake,
++)
++
++
+ # ---------------------------------------------------------------- marking
+ 
+ 
+@@ -410,8 +476,8 @@ def _log_summary() -> None:
+     )
+ 
+ 
+-def _warmup(weight: torch.Tensor) -> None:
+-    """Compile and run every planned M of this [N, K] once, outside capture."""
++def _warmup(weight: torch.Tensor, q: torch.Tensor | None = None, scale: torch.Tensor | None = None) -> None:
++    """Compile and run every planned M of this [N, K] once, outside capture (the int8 variant when q is given)."""
+     n, k = weight.shape
+     per_m = _load_plans()[(n, k)]
+     sc = _scratch_for(weight.device)
+@@ -422,7 +488,9 @@ def _warmup(weight: torch.Tensor) -> None:
+         return
+     x = torch.zeros((max(per_m), k), dtype=torch.bfloat16, device=weight.device)
+     for m, cfg in sorted(per_m.items()):
+-        _launch(x[:m], weight, cfg, sc.ws[slot], sc.cnt[slot])
++        if q is not None and (cfg[2] != W8_G or not cfg[6]):
++            continue
++        _launch(x[:m], weight if q is None else q, cfg, sc.ws[slot], sc.cnt[slot], scale)
+ 
+ 
+ def maybe_mark_meow_dense(layer: torch.nn.Module) -> None:
+@@ -453,6 +521,18 @@ def maybe_mark_meow_dense(layer: torch.nn.Module) -> None:
+     if weight.is_cuda and nk not in _stats["shapes"]:
+         _warmup(weight)
+     layer.meow_dense_gemm = True
++    # int8 pays from 2048 x 2048 up (one RTX 3090, M 1-8: 2048x2048 12.1 -> 8.1 us, 5248x2048 26.7 -> 15.3, 6144x2048
++    # 31.0 -> 17.9); at 1280 rows and below the bf16 plan is as fast or faster (our test, not published)
++    if W8 and weight.is_cuda and "mtp" in getattr(layer, "prefix", "") and weight.numel() >= 2048 * 2048:
++        q, sc_, rel = quantize_w8(weight.data)
++        use = rel <= W8_MAX_REL
++        if use:
++            layer.meow_w8_q, layer.meow_w8_s = q, sc_
++            layer.meow_dense_w8 = True
++            _warmup(weight, q, sc_)
++            _stats["w8"] = _stats.get("w8", 0) + 1
++        logger.info("E105 drafter INT8 weights: %s %s, g128 relative error %.4f: %s", getattr(layer, "prefix", "?"),
++                    tuple(weight.shape), rel, "int8" if use else "kept bf16")
+     _stats["layers"] += 1
+     _stats["shapes"][nk] = _stats["shapes"].get(nk, 0) + 1
+     if weight.is_cuda and getattr(layer, "meow_epi", None) is not None:

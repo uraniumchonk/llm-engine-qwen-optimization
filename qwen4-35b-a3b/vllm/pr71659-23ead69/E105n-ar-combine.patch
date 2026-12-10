@@ -1,0 +1,590 @@
+From b3050e5085b668431c42e96bdfb9566ff5e2a6b7 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105n: TP2 all-reduce fused into the next HC combine + RMSNorm (VLLM_MEOW_AR_COMBINE=1)
+
+At decode M, out_proj / o_proj and the fused-MoE block skip their TP all-reduce; the consuming
+combine + RMSNorm kernel pushes its partial to the peer over IPC, polls the peer's, adds in bf16
+as FlashInfer does and runs the combine + norm: bit-identical to all-reduce + hc_combine_norm.
+Three buffer stages per row. VLLM_MEOW_AR_COMBINE_CHECK=1 compares every fused call. Unset =
+upstream.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105n.
+---
+ .../layers/fused_moe/runner/moe_runner.py     |  13 +
+ vllm/model_executor/layers/meow_ar_combine.py | 284 ++++++++++++++++++
+ .../qwen4_exp/nvidia/hyperconnection.py       |  40 ++-
+ vllm/models/qwen4_exp/nvidia/model.py         | 107 ++++++-
+ 4 files changed, 424 insertions(+), 20 deletions(-)
+ create mode 100644 vllm/model_executor/layers/meow_ar_combine.py
+
+diff --git a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+index a2d8158ae..5d731ef85 100644
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -821,6 +821,19 @@ class MoERunner(MoERunnerInterface):
+             meow_out = torch.ops.vllm.meow_moe_block(
+                 hidden_states, router_logits, input_ids, self._encode_layer_name()
+             )
++            # meow E105 (VLLM_MEOW_AR_COMBINE=1): the decoder layer asked to defer the TP all-reduce into the next
++            # combine + RMSNorm; meow_out is unreduced on this branch at every M, so return it and say so.
++            mc = self.moe_config
++            if (
++                getattr(self, "_meow_arc_defer", False)
++                and not mc.is_sequence_parallel
++                and not mc.skip_final_all_reduce
++                and mc.tp_size == 2
++                and mc.ep_size == 1
++                and meow_out.dim() == 2
++            ):  # only where _maybe_reduce_final_output would all-reduce the whole of meow_out
++                self._meow_arc_taken = True
++                return meow_out
+             return self._maybe_reduce_final_output(meow_out, None, False)
+ 
+         # Apply transform for routed experts (e.g., latent projection for
+diff --git a/vllm/model_executor/layers/meow_ar_combine.py b/vllm/model_executor/layers/meow_ar_combine.py
+new file mode 100644
+index 000000000..668ff9dc8
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_ar_combine.py
+@@ -0,0 +1,284 @@
++# SPDX-License-Identifier: Apache-2.0
++"""meow E105: TP2 all-reduce fused with the HC combine + RMSNorm that consumes it (Qwen4Exp, sm86, decode M).
++
++Today a layer's block output (attention out_proj / o_proj, MoE) is all-reduced by FlashInfer's PCIe IPC push kernel
++(ipc_tp2_remote_push_kernel: each rank stores its partial into the peer's buffer with +0 replaced by -0, polls its own
++buffer until no element is +0, adds, resets the slot to +0), and the next kernel is _hc_combine_norm_kernel (ops/hc.py).
++Here one kernel does both. Grid (M, HC) like _hc_combine_norm_kernel's M * HC: program (i, s) pushes quarter s of
++row i's partial to the peer, polls the whole peer row, adds the two in bf16 exactly as FlashInfer does (__hadd2 =
++fma.rn.bf16x2 a * 1 + b on sm86; a two-term sum is order-free), then runs the combine + RMSNorm of stream s with the
++code of _hc_combine_norm_kernel (same tile shape and warps, so the same reductions): the outputs equal all-reduce +
++hc_combine_norm bit for bit.
++
++Protocol (own buffers and state, never FlashInfer's): buffer per rank [3 stages][2 ranks][MAX_ROWS][HC_DIM] bf16,
++zeroed at setup. Each (row, stream) program keeps its own stage counter p = n mod 3 in state[i * HC + s]; the HC
++programs of a row step together and both ranks run the same sequence of M, so all agree on a row's stage. At its n-th
++use of row i rank r stores quarter s at peer[p][r][i], polls local[p][1 - r][i] (no element +0), and at the very end
++zeroes quarter s of local[p - 1][1 - r][i] (read at use n - 1 by all HC programs of the row, a whole kernel ago) and
++steps p. The peer writes stage p - 1 = p + 2 again at its use n + 2, which starts after its use n + 1 ends, which
++needs this rank's use n + 1 push, issued in a later kernel than the reset: stream order keeps the reset first.
++(2026-12-11 run: with 2 stages the reset hit stage p + 1, which the peer writes at use n + 1 as soon as it has this rank's use n
++push, not after this rank's kernel: a rank running that far ahead had its push wiped, the next poll spun out, and every
++later reset wiped the next push, so the engine stalled. 3 stages cost nothing per call; a per-row arrival counter
++instead cost +0.5 us.) A poll that spins 2^24 times gives up (wrong row, state[-1] += 1) instead of hanging.
++
++Switch: VLLM_MEOW_AR_COMBINE=1 (read at import). setup() is collective over the TP group (both ranks call it at the
++same point: the first eager decoder-layer forward, the profile run) and checks exchanges of both kernel variants.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_MEOW_AR_COMBINE", "0") == "1"
++# test arms only: every fused call (CUDA graphs included) also runs the TP all-reduce + hc_combine_norm and counts on
++# the device the calls whose outputs differ in any bit / in value; maybe_log() prints the counts from eager forwards
++CHECK = ON and os.environ.get("VLLM_MEOW_AR_COMBINE_CHECK", "0") == "1"
++MAX_ROWS = 32
++HC_DIM = 2048
++HC_MAX = 4
++_SPIN_IDX = MAX_ROWS * HC_MAX
++STAGES = 3  # see the protocol: 2 stages race
++BUF_NUMEL = STAGES * 2 * MAX_ROWS * HC_DIM
++SPIN_MAX = 1 << 24
++
++_ws: dict = {}  # device index -> dict(local=int, peer=int, state=tensor, rank=int)
++_stats = {"fused": 0, "setup": 0}
++_chk: dict = {}  # device index -> int64 [calls, bits differ, values differ]
++_chk_log = [0.0, None]
++
++
++@triton.jit
++def _bf16_add(a, b):
++    # __hadd2 for bf16 on sm80-sm89: fma.rn.bf16x2 a * 1.0 + b (one rounding)
++    return tl.inline_asm_elementwise(
++        "{ .reg .b32 one; mov.b32 one, 0x3F803F80; fma.rn.bf16x2 $0, $1, one, $2; }",
++        "=r,r,r", [a, b], dtype=tl.bfloat16, is_pure=True, pack=2)
++
++
++@triton.jit
++def _ar_combine_norm_kernel(
++    part_ptr, res_ptr, inj_ptr, w_ptr, out_ptr, y_ptr, red_ptr,
++    local, peer, state_ptr, rank,
++    stride_part, stride_res, stride_inj, stride_out, stride_y,
++    HC_DIM: tl.constexpr, HC: tl.constexpr, W_SHARED: tl.constexpr, EPS: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr, MAX_ROWS: tl.constexpr, NORM: tl.constexpr, SPIN_MAX: tl.constexpr,
++    SPIN_IDX: tl.constexpr, HC_MAX: tl.constexpr, STAGES: tl.constexpr,
++):
++    HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
++    NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
++    NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
++    QUARTER: tl.constexpr = HC_DIM // HC
++    row = tl.program_id(0).to(tl.int64)
++    stream = tl.program_id(1)
++    tile_ids = tl.arange(0, NUM_TILES_PAD)
++    offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
++    mask_inner = offs_inner < HC_DIM
++    offs_q = stream * QUARTER + tl.arange(0, QUARTER)
++    offs_hc = tl.arange(0, HC_PAD)
++    mask_hc = offs_hc < HC
++    offs = stream * HC_DIM + offs_inner
++    w_offs = offs_inner if W_SHARED else offs
++
++    # independent loads first, so their latency overlaps the exchange
++    sp = state_ptr + row * HC_MAX + stream
++    par = tl.load(sp)
++    x = tl.load(part_ptr + row * stride_part + offs_inner, mask=mask_inner, other=0.0)
++    xq = tl.load(part_ptr + row * stride_part + offs_q)
++    if NORM:
++        res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
++        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
++        if inj_ptr is not None:
++            inj_raw = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
++
++    # ---- exchange: push my quarter, poll the peer's whole row
++    sec: tl.constexpr = MAX_ROWS * HC_DIM
++    stage = par.to(tl.int64) * (2 * sec)  # par is the stage, 0..STAGES-1
++    xqb = xq.to(tl.int16, bitcast=True)
++    pub = tl.where(xqb == 0, tl.full(xqb.shape, -32768, tl.int16), xqb).to(tl.bfloat16, bitcast=True)
++    tl.store(peer + stage + rank * sec + row * HC_DIM + offs_q, pub, cache_modifier=".wt")
++    lp = local + stage + (1 - rank) * sec + row * HC_DIM + offs_inner
++    v = tl.load(lp, mask=mask_inner, other=-0.0, volatile=True)
++    spins = 0
++    while (tl.sum(tl.sum((v.to(tl.int16, bitcast=True) == 0).to(tl.int32), axis=1), axis=0) > 0) & (spins < SPIN_MAX):
++        v = tl.load(lp, mask=mask_inner, other=-0.0, volatile=True)
++        spins += 1
++    block_r = _bf16_add(x, v)
++
++    if not NORM:
++        tl.store(red_ptr + row * HC_DIM + offs_inner, block_r, mask=mask_inner & (offs_inner // QUARTER == stream))
++    else:
++        # ---- _hc_combine_norm_kernel (ops/hc.py), stream `stream`, on the reduced row
++        block = block_r
++        if inj_ptr is not None:
++            inj = 2.0 * tl.sigmoid(inj_raw.to(tl.float32) / HC)
++            block = block.to(tl.float32) * tl.sum(tl.where(offs_hc == stream, inj, 0.0))
++        out = (res.to(tl.float32) + block.to(tl.float32)).to(out_ptr.dtype.element_ty)
++        tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
++        out = out.to(tl.float32)
++        sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
++        rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
++        y = out * rrms
++        y += y * w.to(tl.float32)
++        tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
++
++    # ---- last: zero my quarter of the slot read at the previous use of this row, step the stage
++    prev = ((par + STAGES - 1) % STAGES).to(tl.int64) * (2 * sec)
++    tl.store(local + prev + (1 - rank) * sec + row * HC_DIM + offs_q, tl.zeros((QUARTER,), tl.bfloat16))
++    tl.store(sp, (par + 1) % STAGES)
++    if spins >= SPIN_MAX:  # a test aid: a lost peer gives a wrong row and a count, not a hang
++        tl.atomic_add(state_ptr + SPIN_IDX, 1, sem="relaxed", scope="gpu")
++
++
++def _launch(part, residual, injection, norm_weight, eps, hc, out, y, red, norm: bool):
++    ws = _ws[part.device.index]
++    m = part.shape[0]
++    _ar_combine_norm_kernel[(m, hc)](
++        part, residual, injection, norm_weight, out, y, red,
++        ws["local_t"], ws["peer_t"], ws["state"], ws["rank"],
++        part.stride(0), residual.stride(0), injection.stride(0) if injection is not None else 0,
++        out.stride(0), y.stride(0),
++        HC_DIM=HC_DIM, HC=hc, W_SHARED=norm_weight.numel() == HC_DIM, EPS=eps, BLOCK_SIZE=512,
++        MAX_ROWS=MAX_ROWS, NORM=norm, SPIN_MAX=SPIN_MAX, SPIN_IDX=_SPIN_IDX, HC_MAX=HC_MAX, STAGES=STAGES,
++        num_warps=4)
++
++
++def ready(device: torch.device) -> bool:
++    return device.index in _ws
++
++
++def spin_outs(device: torch.device) -> int:
++    return int(_ws[device.index]["state"][_SPIN_IDX].item()) if device.index in _ws else -1
++
++
++def ar_combine_norm(part: torch.Tensor, residual: torch.Tensor, injection: torch.Tensor | None,
++                    norm_weight: torch.Tensor, eps: float, hc: int) -> tuple[torch.Tensor, torch.Tensor]:
++    """all_reduce(part) then hc_combine_norm(residual, ., injection, norm_weight, eps, hc), in one kernel."""
++    assert hc == HC_MAX and part.shape == (residual.shape[0], HC_DIM) and part.shape[0] <= MAX_ROWS
++    assert part.stride(1) == 1 and residual.stride(1) == 1 and norm_weight.is_contiguous()
++    out = residual.new_empty(residual.shape)
++    y = residual.new_empty(residual.shape)
++    _launch(part, residual, injection, norm_weight, eps, hc, out, y, out, True)
++    _stats["fused"] += 1
++    return out, y
++
++
++def check(part, residual, injection, norm_weight, eps, hc, out, y) -> None:
++    """CHECK arms: compare one fused call with all_reduce + hc_combine_norm, counting on the device (graph-safe)."""
++    from vllm.distributed import tensor_model_parallel_all_reduce
++    from vllm.models.qwen4_exp.nvidia.ops.hc import hc_combine_norm
++
++    ref = tensor_model_parallel_all_reduce(part.clone())
++    o1, y1 = hc_combine_norm(residual, ref, injection, norm_weight, eps, hc)
++    bits = (o1.view(torch.int16) != out.view(torch.int16)).any() | (y1.view(torch.int16) != y.view(torch.int16)).any()
++    vals = (o1 != out).any() | (y1 != y).any()
++    c = _chk.get(part.device.index)
++    if c is None:
++        c = _chk[part.device.index] = torch.zeros(3, dtype=torch.int64, device=part.device)
++    c[0] += 1
++    c[1] += bits.to(torch.int64)
++    c[2] += vals.to(torch.int64)
++
++
++def maybe_log(every_s: float = 20.0) -> None:
++    """From an eager, non-capturing forward: log the CHECK counts when they changed, at most every every_s."""
++    import time
++
++    if not _chk or torch.cuda.is_current_stream_capturing() or time.monotonic() - _chk_log[0] < every_s:
++        return
++    _chk_log[0] = time.monotonic()
++    vals = [c.tolist() for c in _chk.values()]
++    if vals != _chk_log[1]:
++        _chk_log[1] = vals
++        logger.info("E105 AR+combine check: [fused calls, differ in any bit, differ in value] %s; spin-outs %s",
++                    vals, [spin_outs(torch.device("cuda", d)) for d in _ws])
++
++
++def all_reduce(part: torch.Tensor) -> torch.Tensor:
++    """The same exchange without the combine (for a consumer that cannot fuse); equals FlashInfer's sum."""
++    assert part.dim() == 2 and part.shape[1] == HC_DIM and part.shape[0] <= MAX_ROWS and part.stride(1) == 1
++    red = torch.empty_like(part)
++    dummy = part.new_empty((1, 1))
++    _launch(part, dummy, None, dummy, 0.0, HC_MAX, dummy, dummy, red, False)
++    return red
++
++
++class _Mem:
++    """A raw device range (an IPC mapping) as a CUDA array, so the kernel gets it as a typed, aligned pointer
++    argument (an int address cast inside the kernel compiled to 2-byte stores: one PCIe write per element)."""
++
++    def __init__(self, ptr: int, numel: int):
++        self.__cuda_array_interface__ = {"data": (ptr, False), "shape": (numel,), "typestr": "<i2", "version": 3}
++
++
++def as_tensor(ptr: int, numel: int, device: torch.device) -> torch.Tensor:
++    assert ptr % 16 == 0
++    return torch.as_tensor(_Mem(ptr, numel), device=device).view(torch.bfloat16)
++
++
++@triton.jit
++def _zero_kernel(addr, n, BLOCK: tl.constexpr):
++    p = addr.to(tl.pointer_type(tl.bfloat16))
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    tl.store(p + offs, tl.zeros((BLOCK,), tl.bfloat16), mask=offs < n)
++
++
++def setup(group, device: torch.device, rank: int, world_size: int, hc: int = HC_MAX) -> bool:
++    """Collective over `group` (a CPU process group of the TP ranks). Allocates and exchanges the IPC buffers, zeroes
++    them, and checks exchanges of both kernel variants against a reference. False (and nothing set) on any failure."""
++    if device.index in _ws:
++        return True
++    if world_size != 2 or hc != HC_MAX:
++        return False
++    import torch.distributed as dist
++
++    from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
++    from vllm.models.qwen4_exp.nvidia.ops.hc import hc_combine_norm
++
++    n = BUF_NUMEL
++    ptrs = CustomAllreduce.create_shared_buffer(n * 2, group=group)
++    _zero_kernel[(triton.cdiv(n, 4096),)](ptrs[rank], n, BLOCK=4096)
++    torch.cuda.synchronize(device)
++    dist.barrier(group=group)
++    _ws[device.index] = {"local": ptrs[rank], "peer": ptrs[1 - rank], "rank": rank, "ptrs": ptrs,
++                         "local_t": as_tensor(ptrs[rank], n, device), "peer_t": as_tensor(ptrs[1 - rank], n, device),
++                         "state": torch.zeros(_SPIN_IDX + 1, dtype=torch.int32, device=device)}
++    # checked exchanges: every rank builds both ranks' partials from the same seed and compares with their sum;
++    # M varies so rows are used with gaps (the per-row parity)
++    ok = True
++    g = torch.Generator(device="cpu").manual_seed(105)
++    for m in (1, 3, MAX_ROWS, 2, 5, 1):
++        parts = [torch.randn(m, HC_DIM, generator=g).to(torch.bfloat16) for _ in range(2)]
++        for p in parts:
++            p[0, :7] = 0.0
++            p[0, 7:9] = -0.0
++        ref = parts[0].to(device) + parts[1].to(device)
++        got = all_reduce(parts[rank].to(device))
++        ok = ok and torch.equal(got.view(torch.int16), ref.view(torch.int16))
++        res = torch.randn(m, hc * HC_DIM, generator=g).to(torch.bfloat16).to(device)
++        inj = torch.randn(m, hc, generator=g).to(torch.bfloat16).to(device)
++        w = torch.randn(HC_DIM, generator=g).to(torch.bfloat16).to(device)
++        for ij in (inj, None):
++            o1, y1 = hc_combine_norm(res, ref, ij, w, 1e-6, hc)
++            o2, y2 = ar_combine_norm(parts[rank].to(device), res, ij, w, 1e-6, hc)
++            ok = ok and torch.equal(o1, o2) and torch.equal(y1, y2)
++    torch.cuda.synchronize(device)
++    ok = ok and spin_outs(device) == 0
++    flags = [None, None]
++    dist.all_gather_object(flags, bool(ok), group=group)
++    _stats["fused"] = 0
++    if not all(flags):
++        logger.warning("E105 AR+combine: setup check failed on a rank (%s); fused path off", flags)
++        del _ws[device.index]
++        return False
++    _stats["setup"] += 1
++    logger.info("E105 AR+combine on (VLLM_MEOW_AR_COMBINE=1, check %d): rank %d, IPC buffer %d KiB, M <= %d",
++                int(CHECK), rank, n * 2 // 1024, MAX_ROWS)
++    return True
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index e59d2e296..856121b5c 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -69,6 +69,13 @@ if os.environ.get("VLLM_MEOW_DENSE_EPI", "0") == "1" and os.environ.get(
+ else:
+     _meow_epi = None
+ 
++# meow E105: VLLM_MEOW_AR_COMBINE=1 lets combine_and_mix take a block output whose TP all-reduce was deferred
++# (partial=True) and run the all-reduce inside the combine + RMSNorm kernel (meow_ar_combine.py). Unset: not imported.
++if os.environ.get("VLLM_MEOW_AR_COMBINE", "0") == "1":
++    from vllm.model_executor.layers import meow_ar_combine as _meow_arc
++else:
++    _meow_arc = None
++
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+ # ---------------------------------------------------------------------------
+@@ -308,6 +315,7 @@ class GatedResidual(nn.Module):
+         hidden_states: torch.Tensor,
+         prev_block_output: BlockOutput,
+         prev_injection: torch.Tensor | None,
++        partial: bool = False,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+         """Consume a pending combine, then prepare the next block input.
+ 
+@@ -316,14 +324,30 @@ class GatedResidual(nn.Module):
+         module's input RMSNorm. A missing injection applies the block output
+         to every stream with unit weight.
+         """
+-        hidden_states, xn = hc_combine_norm(
+-            hidden_states,
+-            prev_block_output,
+-            prev_injection,
+-            self.hc_norm.weight,
+-            self.config.rms_norm_eps,
+-            self.hc_count,
+-        )
++        if partial:  # E105: prev_block_output is this rank's partial sum (all-reduce deferred)
++            assert _meow_arc is not None and isinstance(prev_block_output, torch.Tensor)
++            part = prev_block_output if prev_block_output.stride(-1) == 1 else prev_block_output.contiguous()
++            residual = hidden_states
++            hidden_states, xn = _meow_arc.ar_combine_norm(
++                part,
++                residual,
++                prev_injection,
++                self.hc_norm.weight,
++                self.config.rms_norm_eps,
++                self.hc_count,
++            )
++            if _meow_arc.CHECK:
++                _meow_arc.check(part, residual, prev_injection, self.hc_norm.weight, self.config.rms_norm_eps,
++                                self.hc_count, hidden_states, xn)
++        else:
++            hidden_states, xn = hc_combine_norm(
++                hidden_states,
++                prev_block_output,
++                prev_injection,
++                self.hc_norm.weight,
++                self.config.rms_norm_eps,
++                self.hc_count,
++            )
+ 
+         lowrank, injection = self._down_and_inject(xn)
+         block_input = self._up_gate_mix(lowrank, xn)
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index a3dfba17f..ef2a7e280 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -115,6 +115,26 @@ _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+ _MEOW_PF = (os.environ.get("VLLM_MEOW_DENSE_PF", "0") == "1"
+             and os.environ.get("VLLM_MEOW_DENSE_GEMM", "0") == "1")
+ 
++# meow E105: VLLM_MEOW_AR_COMBINE=1 defers the TP all-reduce of a block output (out_proj / o_proj, the MoE V3 block)
++# into the combine + RMSNorm that consumes it (meow_ar_combine.py), at M <= its MAX_ROWS. Unset: not imported.
++if os.environ.get("VLLM_MEOW_AR_COMBINE", "0") == "1":
++    from vllm.model_executor.layers import meow_ar_combine as _meow_arc
++else:
++    _meow_arc = None
++_arc_tried = [False]
++
++
++def _arc_setup(device: torch.device, hc: int, hidden: int) -> None:
++    """Once per process, at the first eager decoder-layer forward (the profile run, reached by both TP ranks)."""
++    if _arc_tried[0] or torch.cuda.is_current_stream_capturing():
++        return
++    _arc_tried[0] = True
++    from vllm.distributed import get_tp_group
++
++    tp = get_tp_group()
++    if tp.world_size == 2 and hc == _meow_arc.HC_MAX and hidden == _meow_arc.HC_DIM:
++        _meow_arc.setup(tp.cpu_group, device, tp.rank_in_group, tp.world_size, hc)
++
+ 
+ def without_modelopt_fp4(
+     quant_config: QuantizationConfig | None,
+@@ -409,7 +429,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         ngram_context: torch.Tensor | None,
+         aux_out: list[torch.Tensor] | None = None,  # [t2w-dflash-taps]
+         meow_abl: "_meow_abl.MeowAbl | None" = None,
++        prev_partial: bool = False,  # E105: prev_block_output's TP all-reduce was deferred
++        defer_mlp_ar: bool = False,  # E105: the caller's next consumer of mlp_out is a combine_and_mix
+     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
++        if _meow_arc is not None:
++            if not _arc_tried[0]:
++                _arc_setup(hidden_states.device, self.config.hc_count, self.config.hidden_size)
++            elif _meow_arc.CHECK and self.layer_idx == 0:
++                _meow_arc.maybe_log()
++        self._meow_out_partial = False
+         if _MEOW_PF and not getattr(self, "_meow_pf_linked", False):
+             # meow E075 (VLLM_MEOW_DENSE_PF=1): L2-warm link,
+             # once, at the first (eager) forward.
+@@ -424,6 +452,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
+             # PLE adds directly to the multi-stream state, so pending HC state
+             # must be materialized before the addition.
+             if prev_block_output is not None:
++                if prev_partial:  # E105: never deferred into a PLE layer by the model loop; finish it if so
++                    prev_block_output = _meow_arc.all_reduce(prev_block_output)
++                    prev_partial = False
+                 hidden_states = attn_hc.combine(
+                     hidden_states, prev_block_output, prev_injection
+                 )
+@@ -441,7 +472,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         # Fuse a pending combine with this HC module's mix when possible.
+         if prev_block_output is not None:
+             hidden_states, block_input, injection = attn_hc.combine_and_mix(
+-                hidden_states, prev_block_output, prev_injection
++                hidden_states, prev_block_output, prev_injection, partial=prev_partial
+             )
+         else:
+             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+@@ -453,15 +484,40 @@ class Qwen4ExpDecoderLayer(nn.Module):
+             aux_out.append(
+                 _t2w_aux_tap(block_input, hidden_states, self.config.hc_count)
+             )
+-        if self.layer_type == "linear_attention":
+-            attn_out = self.linear_attn(hidden_states=block_input)
+-        elif self.layer_type in _QSA_LAYER_TYPES:
+-            attn_out = self.self_attn(
+-                hidden_states=block_input,
+-                positions=positions,
++        # E105 (VLLM_MEOW_AR_COMBINE=1): skip out_proj / o_proj's TP all-reduce at small M; the MLP-side
++        # combine_and_mix below does it. Not with anything that reads attn_out in between (the E059 hook).
++        arc_m = (
++            _meow_arc is not None
++            and _meow_arc.ready(block_input.device)
++            and block_input.dim() == 2
++            and block_input.shape[0] <= _meow_arc.MAX_ROWS
++            and not self.use_hc_sequence_parallel
++            and aux_out is None
++        )
++        arc_proj = None
++        if arc_m and not (meow_abl is not None and self.layer_idx in meow_abl.site):
++            arc_proj = (
++                getattr(self.linear_attn, "out_proj", None)
++                if self.layer_type == "linear_attention"
++                else getattr(self.self_attn, "o_proj", None)
+             )
+-        else:
+-            raise ValueError("Invalid layer_type")
++            if not (getattr(arc_proj, "reduce_results", False) and getattr(arc_proj, "tp_size", 1) == 2):
++                arc_proj = None
++        if arc_proj is not None:
++            arc_proj.reduce_results = False
++        try:
++            if self.layer_type == "linear_attention":
++                attn_out = self.linear_attn(hidden_states=block_input)
++            elif self.layer_type in _QSA_LAYER_TYPES:
++                attn_out = self.self_attn(
++                    hidden_states=block_input,
++                    positions=positions,
++                )
++            else:
++                raise ValueError("Invalid layer_type")
++        finally:
++            if arc_proj is not None:
++                arc_proj.reduce_results = True
+         # E059 (vllm/meow_abl.py): per-token y - a w r (r^T y) on this
+         # layer's attention output (after out_proj's TP all-reduce), i.e. the
+         # heretic edit of out_proj at run time. None unless VLLM_MEOW_ABL_VEC.
+@@ -472,7 +528,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         if self.use_hc_sequence_parallel:
+             attn_out = sp_reduce_scatter(attn_out)
+         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+-            hidden_states, attn_out, injection
++            hidden_states, attn_out, injection, partial=arc_proj is not None
+         )
+         if _MEOW_PF:  # join the L2-warm aux stream forked by out_proj / o_proj
+             from vllm.model_executor.layers.meow_dense_gemm import pf_join
+@@ -484,7 +540,23 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         else:
+             if self.use_hc_sequence_parallel:
+                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+-            mlp_out = self.mlp(block_input)
++            # E105: the MoE V3 branch returns its output unreduced when asked (moe_runner.py) and says so
++            arc_exp = None
++            if (
++                arc_m
++                and defer_mlp_ar
++                and not getattr(self.mlp, "replicate_shared_expert", False)
++            ):
++                arc_exp = getattr(self.mlp, "experts", None)
++                if arc_exp is not None:
++                    arc_exp._meow_arc_defer = True
++                    arc_exp._meow_arc_taken = False
++            try:
++                mlp_out = self.mlp(block_input)
++            finally:
++                if arc_exp is not None:
++                    arc_exp._meow_arc_defer = False
++            self._meow_out_partial = bool(arc_exp is not None and arc_exp._meow_arc_taken)
+             if self.use_hc_sequence_parallel:
+                 assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+                 reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
+@@ -733,6 +805,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+                 ngram_context,
+             )
+         aux_hidden_states: list[torch.Tensor] = []  # [t2w-dflash-taps]
++        arc_partial = False  # E105: block_output is unreduced (VLLM_MEOW_AR_COMBINE=1)
+         for layer_idx, layer in islice(
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
+@@ -744,6 +817,13 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+                     query_start_loc,
+                     ngram_context,
+                 )
++            # E105: mlp_out may stay unreduced when its consumer is the next layer's (non-PLE) or the final
++            # mixer's combine_and_mix
++            arc_defer = _meow_arc is not None and deepstack_input_embeds is None and (
++                self.layers[layer_idx + 1].ple is None
++                if layer_idx + 1 < self.end_layer
++                else get_pp_group().is_last_rank
++            )
+             hidden_states, block_output, injection = layer(
+                 hidden_states=hidden_states,
+                 prev_block_output=block_output,
+@@ -758,7 +838,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+                     else None
+                 ),
+                 meow_abl=self.meow_abl,
++                prev_partial=arc_partial,
++                defer_mlp_ar=arc_defer,
+             )
++            arc_partial = getattr(layer, "_meow_out_partial", False)
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+             ):
+@@ -799,7 +882,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+         final_mixer = self.hyper_connection_mixer
+         assert final_mixer is not None
+         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+-            hidden_states, block_output, injection
++            hidden_states, block_output, injection, partial=arc_partial
+         )
+         if self.use_hc_sequence_parallel:
+             if self._mtp_hidden_buffer is not None:

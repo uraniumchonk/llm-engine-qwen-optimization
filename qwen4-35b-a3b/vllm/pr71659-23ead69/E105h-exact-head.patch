@@ -1,0 +1,574 @@
+From 46b6dd8ac6f3ee4f8f0b7317ac2c42956c6627f3 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105h: exact-candidate target lm_head for top-k steps (VLLM_MEOW_EXACT_HEAD=1)
+
+An INT8 pass over the head shard with a proven upper bound per token, the 63 largest bounds per
+rank recomputed in fp32 from the bf16 rows, a strict check that no other token can reach the
+k-th value, and a full-row recompute (peer shard through CUDA IPC) for a row that fails. Only
+for steps whose rows sample from at most 20 tokens and that no processor, logprobs request or
+grammar touches. VLLM_MEOW_HDUMP=<path> (debug) saves lm_head input rows. Unset = upstream.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105h.
+---
+ vllm/v1/worker/gpu/model_runner.py           |  56 ++-
+ vllm/v1/worker/gpu/sample/meow_exact_head.py | 462 +++++++++++++++++++
+ 2 files changed, 517 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/v1/worker/gpu/sample/meow_exact_head.py
+
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 44512d289..d5a32f8e9 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -211,6 +211,13 @@ from vllm.v1.worker.gpu.spec_decode import meow_dcut as _meow_dcut  # noqa: E402
+ 
+ _MEOW_TP_SAMPLE_BCAST = _meow_tpb.ON
+ 
++# E105 (debug): VLLM_MEOW_HDUMP=<path> saves the first 4096 lm_head input rows of requests with temperature > 0
++# (TP rank 0, bf16) for the exact-candidate lm_head study; off unless set.
++_MEOW_HDUMP = __import__('os').environ.get('VLLM_MEOW_HDUMP', '')
++
++# E105: exact-candidate target lm_head for top-k steps (off unless VLLM_MEOW_EXACT_HEAD=1).
++from vllm.v1.worker.gpu.sample import meow_exact_head as _meow_xh  # noqa: E402
++
+ # E080: decode idle parts (off unless VLLM_MEOW_GFULL is set).
+ from vllm import meow_gfull as _meow_gfull  # noqa: E402
+ from vllm import meow_b4 as _meow_b4  # noqa: E402  # E084 B4
+@@ -648,6 +655,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+         get_offloader().post_init()
+ 
++        # E105 (VLLM_MEOW_EXACT_HEAD=1): INT8 copy of the target's head shard and the peer shard's IPC mapping,
++        # built before KV-cache sizing so the profiler sees the memory.
++        # Off with masked_token_ids: masking a candidate after the check would need the next token.
++        self._meow_xh = (
++            _meow_xh.build(self.model)
++            if _meow_xh.ON and self.masked_token_ids is None
++            else None
++        )
++
+         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
+             compile_model_with_stock_torch(self.model, self.vllm_config)
+ 
+@@ -1838,6 +1854,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         )
+         return block_tables, slot_mappings
+ 
++    def _meow_hdump(self, h: torch.Tensor, input_batch: InputBatch) -> None:
++        if getattr(self, "_meow_hdump_done", False) or input_batch.num_reqs == 0:
++            return
++        if torch.cuda.is_current_stream_capturing():
++            return
++        from vllm.distributed import get_tensor_model_parallel_rank
++
++        if get_tensor_model_parallel_rank() != 0:
++            self._meow_hdump_done = True
++            return
++        temp = self.sampler.sampling_states.temperature.np[input_batch.idx_mapping_np]
++        if not bool((temp > 0).all()):
++            return
++        rows = self.__dict__.setdefault("_meow_hdump_rows", [])
++        rows.append(h.detach().to("cpu", copy=True))
++        n = sum(x.shape[0] for x in rows)
++        if n >= 4096:
++            torch.save(torch.cat(rows)[:4096].contiguous(), _MEOW_HDUMP)
++            self._meow_hdump_done = True
++            self._meow_hdump_rows = []
++            logger.info("E105 hidden dump: %d lm_head input rows saved to %s", n, _MEOW_HDUMP)
++
+     def sample(
+         self,
+         hidden_states: torch.Tensor,
+@@ -1865,7 +1903,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
++            if _MEOW_HDUMP:
++                self._meow_hdump(sample_hidden_states, input_batch)
++            xh = getattr(self, "_meow_xh", None)
++            if xh is not None and _meow_xh.usable(
++                self.sampler,
++                input_batch.idx_mapping_np,
++                sample_hidden_states.shape[0],
++                grammar_output is not None,
++            ):
++                logits = _meow_xh.logits(
++                    xh,
++                    sample_hidden_states,
++                    self.sampler.sampling_states,
++                    input_batch.expanded_idx_mapping,
++                )
++            else:
++                logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
+         if self.masked_token_ids is not None:
+             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+diff --git a/vllm/v1/worker/gpu/sample/meow_exact_head.py b/vllm/v1/worker/gpu/sample/meow_exact_head.py
+new file mode 100644
+index 000000000..254b612b4
+--- /dev/null
++++ b/vllm/v1/worker/gpu/sample/meow_exact_head.py
+@@ -0,0 +1,462 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105 VLLM_MEOW_EXACT_HEAD=1: the target's logits for top-k sampling without the full
++bf16 lm_head pass.
++
++A step whose every logits row samples from at most 20 tokens (top_k <= 20, or temperature 0) and that no logits
++processor, logprobs request, grammar or thinking budget touches needs only the exact values of each row's top-k tokens:
++apply_sampling_params runs the processors, temperature and min_p, then top-k/top-p, and everything after that (the
++sampler, the rejection sampler) reads the processed row. So each TP rank:
++
++  1. INT8 pass over its head shard (int8 codes, one fp32 scale per 128 input columns, quantized once from the bf16
++     weight) with a proven upper bound per token: u = approx + |approx| * 2^-14 + en * ||h||, en = ||W_x - deq(W_x)||
++     + 4e-4 * ||W_x|| (Cauchy-Schwarz; the second term covers the fp32 summation of this pass and of the bf16 baseline).
++     It also writes the maximum of u over each block of 128 columns.
++  2. Selection: the 64 blocks with the largest maxima hold the 64 largest u (an element outside them is at most its
++     block's maximum, which is at most the 64th maximum, which is at most the 64th largest u). The 63 largest u are the
++     candidates; the 64th is the rank's bound B_r: every other token's exact logit is <= B_r.
++  3. Exact fp32 dot for the 63 candidates with the bf16 weight rows (the live head's values up to summation order).
++  4. One all-gather of (63 values, 63 token ids, B_r) per row, then on every rank: the row is the candidates' values
++     (rounded to bf16, as the live head stores them) with -inf elsewhere. The row is exact for top-k sampling when the
++     k-th largest candidate value is strictly greater than bf16(max_r B_r): no other token can reach the k-th value or
++     tie with it (top-k keeps ties).
++  5. A row that fails the check is recomputed in full by a kernel that exits at once when no row failed: every column,
++     both shards, the second shard's weight read through a CUDA IPC mapping of the peer rank's shard (TP2), so both ranks
++     compute bit-identical rows without a host sync or a collective.
++
++Per step on the host: one staging kernel (the rows into a static buffer, each row's k), the replay of the graph of steps
++1-3 for this row count, the pair all-gather into a static buffer (pynccl), the replay of the graph of steps 4-5. The
++graphs (one pair per row count 1..MAX_ROWS) are captured at load; they hold no collective.
++
++Off unless VLLM_MEOW_EXACT_HEAD=1; usable() is the host gate the model runner applies per step.
++"""
++
++import os
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++ON = os.environ.get("VLLM_MEOW_EXACT_HEAD", "0") == "1"
++LOG = os.environ.get("VLLM_MEOW_EXACT_HEAD_LOG", "0") == "1"  # count fallback rows, log every LOG_EVERY steps
++LOG_EVERY = 1024
++TOPK_MAX = 20  # host gate: every sampled row has top_k <= TOPK_MAX
++C = 64  # selection width per rank: 63 candidates and the bound
++G = 128  # INT8 scale group (input columns) and the block of the block maxima
++MAX_ROWS = 32
++S = 256  # compaction slots of the selection
++REL = 2.0**-14
++FP32_SLACK = 4e-4
++
++
++@triton.jit
++def _ordered(x):
++    s = x.to(tl.int32, bitcast=True)
++    return s ^ ((s >> 31) & 0x7FFFFFFF)
++
++
++@triton.jit
++def _unordered(k32):
++    return (k32 ^ ((k32 >> 31) & 0x7FFFFFFF)).to(tl.float32, bitcast=True)
++
++
++@triton.jit
++def _i8_bound_kernel(x_ptr, q_ptr, s_ptr, en_ptr, u_ptr, bmax_ptr, M, NV, N, NB,
++                     K: tl.constexpr, G: tl.constexpr, BM: tl.constexpr, REL: tl.constexpr):
++    pid = tl.program_id(0)
++    n = pid * G + tl.arange(0, G)
++    m = tl.arange(0, BM)
++    nm = n < N
++    mm = m < M
++    acc = tl.zeros((BM, G), tl.float32)
++    hsq = tl.zeros((BM,), tl.float32)
++    for g in range(0, K // G):
++        k = g * G + tl.arange(0, G)
++        xg = tl.load(x_ptr + m[:, None] * K + k[None, :], mask=mm[:, None], other=0.0)
++        xf = xg.to(tl.float32)
++        hsq += tl.sum(xf * xf, axis=1)
++        wg = tl.load(q_ptr + n[:, None].to(tl.int64) * K + k[None, :], mask=nm[:, None], other=0).to(tl.bfloat16)
++        d = tl.dot(xg, tl.trans(wg))
++        s = tl.load(s_ptr + n.to(tl.int64) * (K // G) + g, mask=nm, other=0.0)
++        acc += d * s[None, :]
++    en = tl.load(en_ptr + n, mask=nm, other=0.0)
++    hn = tl.sqrt(hsq) * 1.0001
++    u = acc + tl.abs(acc) * REL + en[None, :] * hn[:, None]
++    u = tl.where(mm[:, None] & (n[None, :] < NV), u, float("-inf"))
++    tl.store(u_ptr + m[:, None].to(tl.int64) * N + n[None, :], u, mask=mm[:, None] & nm[None, :])
++    tl.store(bmax_ptr + m * NB + pid, tl.max(u, axis=1), mask=mm)
++
++
++@triton.jit
++def _select_kernel(u_ptr, bmax_ptr, sel_ptr, scr_ptr, N, NB, NBP: tl.constexpr, C: tl.constexpr, G: tl.constexpr,
++                    S: tl.constexpr):
++    # Same output as _select_kernel. T = the smallest of the 64 largest block maxima: those 64 maxima are 64 entries
++    # >= T, so the 64 largest u are all >= T. The entries >= T of the 64 blocks (at least 64, usually few more) are
++    # compacted into S scratch slots and the top 64 taken there; more than S of them: top 64 over all 64 x G entries.
++    m = tl.program_id(0).to(tl.int64)
++    j = tl.arange(0, NBP)
++    bm = tl.load(bmax_ptr + m * NB + j, mask=j < NB, other=float("-inf"))
++    kb = (_ordered(bm).to(tl.int64) << 32) + (0xFFFFFFFF - j.to(tl.int64))
++    top = tl.topk(kb, C)
++    blk = 0xFFFFFFFF - (top & 0xFFFFFFFF)
++    t = _unordered((tl.min(top, axis=0) >> 32).to(tl.int32))
++    cols = tl.reshape(blk[:, None] * G + tl.arange(0, G)[None, :], [C * G])
++    uv = tl.load(u_ptr + m * N + cols, mask=cols < N, other=float("-inf"))
++    key = (_ordered(uv).to(tl.int64) << 32) + (0xFFFFFFFF - cols)
++    keep = uv >= t
++    pos = tl.cumsum(keep.to(tl.int32), axis=0) - 1
++    cnt = tl.sum(keep.to(tl.int32), axis=0)
++    slots = tl.arange(0, S)
++    lowest = _ordered(tl.full([S], float("-inf"), tl.float32)).to(tl.int64) << 32
++    tl.store(scr_ptr + m * S + slots, lowest)
++    tl.debug_barrier()
++    tl.store(scr_ptr + m * S + pos, key, mask=keep & (pos < S))
++    tl.debug_barrier()
++    if cnt <= S:
++        best = tl.topk(tl.load(scr_ptr + m * S + slots), C)
++    else:
++        best = tl.topk(key, C)
++    col = 0xFFFFFFFF - (best & 0xFFFFFFFF)
++    v = _unordered((best >> 32).to(tl.int32))
++    i = tl.arange(0, C)
++    tl.store(sel_ptr + m * (2 * C) + i, v)
++    tl.store(sel_ptr + m * (2 * C) + C + i, col.to(tl.float32))
++
++
++@triton.jit
++def _exact_kernel(x_ptr, w_ptr, sel_ptr, pack_ptr, start, K: tl.constexpr, C: tl.constexpr, BC: tl.constexpr,
++                  BK: tl.constexpr):
++    # pack row: [0, C-1) candidate values, [C-1, 2C-2) token ids, 2C-2 the bound, 2C-1 unused
++    m = tl.program_id(0).to(tl.int64)
++    cb = tl.program_id(1)
++    c = cb * BC + tl.arange(0, BC)
++    cm = c < C - 1
++    col = tl.load(sel_ptr + m * (2 * C) + C + c, mask=cm, other=0.0).to(tl.int64)
++    acc = tl.zeros((BC,), tl.float32)
++    for k0 in range(0, K, BK):
++        k = k0 + tl.arange(0, BK)
++        w = tl.load(w_ptr + col[:, None] * K + k[None, :], mask=cm[:, None], other=0.0).to(tl.float32)
++        x = tl.load(x_ptr + m * K + k).to(tl.float32)
++        acc += tl.sum(w * x[None, :], axis=1)
++    tl.store(pack_ptr + m * (2 * C) + c, acc, mask=cm)
++    tl.store(pack_ptr + m * (2 * C) + (C - 1) + c, (col + start).to(tl.float32), mask=cm)
++    if cb == 0:
++        tl.store(pack_ptr + m * (2 * C) + 2 * C - 2, tl.load(sel_ptr + m * (2 * C) + C - 1))
++
++
++@triton.jit
++def _stage_kernel(h_ptr, hbuf_ptr, idx_ptr, temp_ptr, topk_ptr, kk_ptr, K: tl.constexpr):
++    # row m of h into the static buffer, and its k: the request's top_k, 1 at temperature 0
++    m = tl.program_id(0).to(tl.int64)
++    k = tl.arange(0, K)
++    tl.store(hbuf_ptr + m * K + k, tl.load(h_ptr + m * K + k))
++    req = tl.load(idx_ptr + m)
++    tl.store(kk_ptr + m, tl.where(tl.load(temp_ptr + req) == 0.0, 1, tl.load(topk_ptr + req)).to(tl.int32))
++
++
++@triton.jit
++def _scatter_kernel(g_ptr, kk_ptr, out_ptr, flag_ptr, V, M, TP: tl.constexpr, C: tl.constexpr, CP: tl.constexpr):
++    # g: the pair all-gather, rank-major: rank r's pack row m at (r * M + m) * 2C
++    m = tl.program_id(0).to(tl.int64)
++    kk = tl.load(kk_ptr + m)
++    r = tl.arange(0, TP)[:, None]
++    c = tl.arange(0, CP)[None, :]
++    cm = (c < C - 1) & (r >= 0)
++    base = g_ptr + (r * M + m) * (2 * C)
++    vals = tl.load(base + c, mask=cm, other=float("-inf"))
++    ids = tl.load(base + (C - 1) + c, mask=cm, other=0.0).to(tl.int64)
++    bnd = tl.max(tl.load(g_ptr + (tl.arange(0, TP) * M + m) * (2 * C) + 2 * C - 2), axis=0)
++    vb = vals.to(tl.bfloat16)
++    flat = tl.reshape(vb.to(tl.float32), [TP * CP])
++    srt = tl.sort(flat, descending=True)
++    vk = tl.max(tl.where(tl.arange(0, TP * CP) == kk - 1, srt, float("-inf")), axis=0)
++    ok = vk > bnd.to(tl.bfloat16).to(tl.float32)
++    tl.store(out_ptr + m * V + ids, vb, mask=cm)
++    tl.store(flag_ptr + m, tl.where(ok, 0, 1).to(tl.int32))
++
++
++@triton.jit
++def _fallback_kernel(x_ptr, w_lo_ptr, w_hi_ptr, flag_ptr, out_ptr, M, V, N0, K: tl.constexpr, BM: tl.constexpr,
++                     BN: tl.constexpr, BK: tl.constexpr):
++    m = tl.arange(0, BM)
++    f = tl.load(flag_ptr + m, mask=m < M, other=0)
++    if tl.sum(f, axis=0) == 0:
++        return
++    pid = tl.program_id(0)
++    n = pid * BN + tl.arange(0, BN)
++    lo = n < N0
++    hi = (n >= N0) & (n < V)
++    acc = tl.zeros((BM, BN), tl.float32)
++    for k0 in range(0, K, BK):
++        k = k0 + tl.arange(0, BK)
++        x = tl.load(x_ptr + m[:, None] * K + k[None, :], mask=(m < M)[:, None], other=0.0)
++        w = tl.load(w_lo_ptr + n[:, None].to(tl.int64) * K + k[None, :], mask=lo[:, None], other=0.0)
++        w += tl.load(w_hi_ptr + (n - N0)[:, None].to(tl.int64) * K + k[None, :], mask=hi[:, None], other=0.0)
++        acc += tl.dot(x, tl.trans(w))
++    keep = (f > 0)[:, None] & (lo | hi)[None, :]
++    tl.store(out_ptr + m[:, None].to(tl.int64) * V + n[None, :], acc.to(tl.bfloat16), mask=keep)
++
++
++def quantize(w: torch.Tensor, chunk_rows: int = 8192):
++    """bf16 [N, K] -> int8 codes [N, K], fp32 scales [N, K / G], fp32 bound norms [N]."""
++    n, k = w.shape
++    q = torch.empty(n, k, dtype=torch.int8, device=w.device)
++    s = torch.empty(n, k // G, dtype=torch.float32, device=w.device)
++    en = torch.empty(n, dtype=torch.float32, device=w.device)
++    for a in range(0, n, chunk_rows):
++        wf = w[a:a + chunk_rows].float().view(-1, k // G, G)
++        sc = (wf.abs().amax(-1) / 127.0).clamp_min(1e-12)
++        qq = torch.round(wf / sc[..., None]).clamp_(-127, 127)
++        e = (wf - qq * sc[..., None]).view(-1, k)
++        q[a:a + chunk_rows] = qq.to(torch.int8).view(-1, k)
++        s[a:a + chunk_rows] = sc
++        en[a:a + chunk_rows] = e.norm(dim=1) + FP32_SLACK * wf.view(-1, k).norm(dim=1)
++    return q, s, en
++
++
++class ExactHead:
++    """Per target lm_head shard: INT8 copy, static buffers, the peer's bf16 shard (TP2) for the fallback, and per row
++    count the two captured graphs."""
++
++    def __init__(self, weight: torch.Tensor, n_valid: int, start: int, vocab: int, tp: int, rank: int,
++                 peer_weight: torch.Tensor | None):
++        self.w = weight
++        self.n, self.k = weight.shape
++        assert self.k % G == 0 and self.n % G == 0, (self.n, self.k)
++        self.n_valid, self.start, self.vocab, self.tp, self.rank = n_valid, start, vocab, tp, rank
++        self.q, self.s, self.en = quantize(weight)
++        self.nb = self.n // G
++        self.nbp = triton.next_power_of_2(self.nb)
++        dev = weight.device
++        self.hbuf = torch.zeros(MAX_ROWS, self.k, dtype=torch.bfloat16, device=dev)
++        self.kk = torch.ones(MAX_ROWS, dtype=torch.int32, device=dev)
++        self.u = torch.empty(MAX_ROWS, self.n, dtype=torch.float32, device=dev)
++        self.bmax = torch.empty(MAX_ROWS, self.nb, dtype=torch.float32, device=dev)
++        self.scr = torch.empty(MAX_ROWS, S, dtype=torch.int64, device=dev)
++        self.sel = torch.empty(MAX_ROWS, 2 * C, dtype=torch.float32, device=dev)
++        self.pack = torch.zeros(MAX_ROWS, 2 * C, dtype=torch.float32, device=dev)
++        self.gbuf = torch.zeros(tp * MAX_ROWS, 2 * C, dtype=torch.float32, device=dev)
++        self.out = torch.empty(MAX_ROWS, vocab, dtype=torch.bfloat16, device=dev)
++        self.flags = torch.zeros(MAX_ROWS, dtype=torch.int32, device=dev)
++        if tp == 1:
++            self.w_lo, self.w_hi, self.n0 = weight, weight, self.vocab
++        else:
++            assert tp == 2 and peer_weight is not None
++            self.w_lo, self.w_hi = (weight, peer_weight) if rank == 0 else (peer_weight, weight)
++            self.n0 = self.n
++        self.graphs: dict[int, tuple] = {}
++        self.steps = 0
++        self.rows = 0
++        self.fail_total = torch.zeros(1, dtype=torch.int64, device=dev)
++
++    # the kernels of each half, on the static buffers (eager, or recorded into a graph)
++    def _pack_kernels(self, m: int) -> None:
++        bm = 16 if m <= 16 else 32
++        _i8_bound_kernel[(self.nb,)](self.hbuf, self.q, self.s, self.en, self.u, self.bmax, m, self.n_valid, self.n,
++                                     self.nb, K=self.k, G=G, BM=bm, REL=REL, num_warps=8, num_stages=2)
++        _select_kernel[(m,)](self.u, self.bmax, self.sel, self.scr, self.n, self.nb, NBP=self.nbp, C=C, G=G, S=S,
++                             num_warps=8)
++        _exact_kernel[(m, triton.cdiv(C - 1, 16))](self.hbuf, self.w, self.sel, self.pack, self.start, K=self.k, C=C,
++                                                  BC=16, BK=256, num_warps=4)
++
++    def _finish_kernels(self, m: int) -> None:
++        self.out[:m].fill_(float("-inf"))
++        _scatter_kernel[(m,)](self.gbuf, self.kk, self.out, self.flags, self.vocab, m, TP=self.tp, C=C,
++                              CP=triton.next_power_of_2(C - 1), num_warps=4)
++        bm = 16 if m <= 16 else 32
++        _fallback_kernel[(triton.cdiv(self.vocab, G),)](self.hbuf, self.w_lo, self.w_hi, self.flags, self.out, m,
++                                                        self.vocab, self.n0, K=self.k, BM=bm, BN=G, BK=64, num_warps=4)
++
++    def stage(self, h: torch.Tensor, idx: torch.Tensor, temp: torch.Tensor, topk: torch.Tensor) -> torch.Tensor:
++        """Rows in, steps 1-3; returns this rank's pack rows (the all-gather input)."""
++        m = h.shape[0]
++        _stage_kernel[(m,)](h, self.hbuf, idx, temp, topk, self.kk, K=self.k, num_warps=4)
++        g = self.graphs.get(m)
++        if g is not None:
++            g[0].replay()
++        else:
++            self._pack_kernels(m)
++        return self.pack[:m]
++
++    def finish(self, m: int) -> torch.Tensor:
++        """After the pack rows of every rank are in gbuf[:tp * m] (rank-major): steps 4-5; returns the logits rows."""
++        g = self.graphs.get(m)
++        if g is not None:
++            g[1].replay()
++        else:
++            self._finish_kernels(m)
++        self.steps += 1
++        if LOG:
++            self.rows += m
++            self.fail_total += self.flags[:m].sum()
++            if self.steps % LOG_EVERY == 0:
++                logger.info("E105 exact head: %d steps, %d rows, %d rows fell back", self.steps, self.rows,
++                            int(self.fail_total.item()))
++        return self.out[:m]
++
++    def warm_up_and_capture(self) -> None:
++        """Compile every kernel variant (Triton specializes on rows == 1 and rows % 16 == 0, BM 16 or 32; random rows
++        also run the fallback), then capture both halves for every row count. No collective is involved."""
++        dev = self.w.device
++        for m in (1, 2, 16, 17, 32):
++            h = torch.randn(m, self.k, device=dev).to(torch.bfloat16)
++            idx = torch.zeros(m, dtype=torch.int32, device=dev)
++            pack = self.stage(h, idx, torch.ones(1, device=dev),
++                              torch.full((1,), TOPK_MAX, dtype=torch.int32, device=dev))
++            for r in range(self.tp):
++                self.gbuf[r * m:(r + 1) * m].copy_(pack)
++            self.finish(m)
++        torch.cuda.synchronize(dev)
++        pool = torch.cuda.graph_pool_handle()
++        for m in range(1, MAX_ROWS + 1):
++            ga, gb = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
++            with torch.cuda.graph(ga, pool=pool):
++                self._pack_kernels(m)
++            with torch.cuda.graph(gb, pool=pool):
++                self._finish_kernels(m)
++            self.graphs[m] = (ga, gb)
++        torch.cuda.synchronize(dev)
++        self.steps = self.rows = 0
++        self.fail_total.zero_()
++
++
++def usable(sampler, idx_np: np.ndarray, num_rows: int, has_grammar: bool) -> bool:
++    """Host gate: every row needs only its top-k exact and nothing reads the full row."""
++    if has_grammar or num_rows == 0 or num_rows > MAX_ROWS:
++        return False
++    st = sampler.sampling_states
++    temp = st.temperature.np[idx_np]
++    topk = st.top_k.np[idx_np]
++    if not np.all((temp == 0) | ((topk >= 1) & (topk <= TOPK_MAX))):
++        return False
++    if len(sampler.logits_processors) != 3 or getattr(sampler, "trace_replay_state", None) is not None:
++        return False
++    bias, pen, bad = sampler.logits_processors
++    if np.any(pen.use_penalty[idx_np]) or np.any(bias.use_logit_bias[idx_np]):
++        return False
++    if np.any(bad.num_bad_words.np[idx_np] > 0):
++        return False
++    tb = sampler.thinking_budget_state
++    if tb.enabled and np.any(tb.use_thinking_budget[idx_np]):
++        return False
++    return sampler.get_logprobs_dims(idx_np) is None
++
++
++def _peer_shard(w: torch.Tensor, grp) -> tuple[torch.Tensor | None, str | None]:
++    """TP2: the peer rank's bf16 head shard, opened through CUDA IPC on this rank's device and checked against an
++    all-gather of its first rows. Both ranks always run both collectives, whatever fails locally."""
++    from torch.multiprocessing.reductions import reduce_tensor
++
++    from vllm.distributed import tensor_model_parallel_all_gather
++
++    err = None
++    try:
++        payload = reduce_tensor(w)
++    except Exception as e:  # noqa: BLE001
++        payload, err = None, f"IPC handle: {e}"
++    objs: list = [None] * grp.world_size
++    torch.distributed.all_gather_object(objs, payload, group=grp.cpu_group)
++    peer = None
++    other = objs[1 - grp.rank_in_group]
++    if err is None and other is not None:
++        try:
++            pfn, pargs = other
++            pargs = list(pargs)
++            pargs[6] = torch.cuda.current_device()  # storage_device: open the handle on this rank's device
++            peer = pfn(*pargs)
++        except Exception as e:  # noqa: BLE001
++            err = f"IPC open: {e}"
++    elif err is None:
++        err = "peer rank has no IPC handle"
++    probe = tensor_model_parallel_all_gather(w[:8].contiguous(), dim=0)
++    want = probe[8 * (1 - grp.rank_in_group): 8 * (2 - grp.rank_in_group)]
++    if peer is not None and (peer.shape != w.shape or not torch.equal(peer[:8], want)):
++        peer, err = None, "peer head shard read through IPC does not match the all-gather"
++    return peer, err
++
++
++def _check_head(model):
++    """(head, logits processor, tp) or raise: deterministic, so both ranks agree."""
++    owner = next((o for o in (model, getattr(model, "language_model", None))
++                  if o is not None and hasattr(o, "lm_head") and hasattr(o, "logits_processor")), None)
++    head = getattr(owner, "lm_head", None)
++    lp = getattr(owner, "logits_processor", None)
++    if head is None or lp is None:
++        raise RuntimeError(f"no lm_head and logits_processor on {type(model).__name__}")
++    if lp.logits_as_input or lp.scale != 1.0 or lp.soft_cap is not None:
++        raise RuntimeError("logits processor scales or caps the logits")
++    if getattr(lp, "head_dtype", None) not in (None, torch.bfloat16):
++        raise RuntimeError(f"head_dtype {lp.head_dtype}")
++    w = head.weight
++    if w.dtype != torch.bfloat16 or w.dim() != 2 or getattr(head, "meow_prune_map", None) is not None:
++        raise RuntimeError(f"head weight {w.dtype} {tuple(w.shape)} is not a plain bf16 shard")
++    if head.tp_size not in (1, 2):
++        raise RuntimeError(f"TP {head.tp_size}")
++    if head.tp_size == 2 and head.shard_indices.org_vocab_start_index != head.tp_rank * w.shape[0]:
++        raise RuntimeError("shards are not contiguous halves")
++    return head, lp, head.tp_size
++
++
++def build(model) -> "ExactHead | None":
++    """At load: the ExactHead for the target's lm_head, or None (logged) when the head does not qualify. On TP2 both
++    ranks run the same collectives and end with the same answer (a rank that fails turns both off)."""
++    try:
++        head, lp, tp = _check_head(model)
++    except Exception as e:  # noqa: BLE001
++        logger.warning("E105 exact head off: %s", e)
++        return None
++    w = head.weight
++    si = head.shard_indices
++    start = si.org_vocab_start_index
++    n_valid = si.org_vocab_end_index - start
++    peer, err, grp = None, None, None
++    if tp == 2:
++        from vllm.distributed import get_tp_group
++
++        grp = get_tp_group()
++        peer, err = _peer_shard(w, grp)
++    xh = None
++    if err is None:
++        try:
++            xh = ExactHead(w, n_valid, start, lp.org_vocab_size, tp, head.tp_rank, peer)
++            xh.warm_up_and_capture()
++        except Exception as e:  # noqa: BLE001
++            xh, err = None, f"build: {e}"
++    if grp is not None:
++        oks: list = [None] * grp.world_size
++        torch.distributed.all_gather_object(oks, err is None, group=grp.cpu_group)
++        if err is None and not all(oks):
++            xh, err = None, "the peer rank failed"
++    if err is None and grp is not None:
++        comm = getattr(grp.device_communicator, "pynccl_comm", None)
++        dgrp = grp.device_group
++
++        def gather(out: torch.Tensor, inp: torch.Tensor) -> None:
++            # rank-major into the static buffer: pynccl when it is on (as CudaCommunicator.all_gather), else NCCL
++            if comm is not None and not comm.disabled:
++                comm.all_gather(out, inp)
++            else:
++                torch.distributed.all_gather_into_tensor(out, inp, group=dgrp)
++
++        xh.gather = gather
++    if err is not None:
++        logger.warning("E105 exact head off: %s", err)
++        return None
++    logger.info("E105 exact head on: shard %d x %d from token %d (valid %d), vocab %d, TP %d; INT8 copy %.0f MiB",
++                xh.n, xh.k, start, n_valid, xh.vocab, tp, (xh.q.numel() + 4 * xh.s.numel()) / 2**20)
++    return xh
++
++
++def logits(xh: "ExactHead", h: torch.Tensor, sampling_states, expanded_idx_mapping: torch.Tensor) -> torch.Tensor:
++    """The [rows, vocab] bf16 logits for a step that passed usable() (a view of a static buffer, rewritten next step)."""
++    m = h.shape[0]
++    st = sampling_states
++    pack = xh.stage(h.contiguous(), expanded_idx_mapping, st.temperature.gpu, st.top_k.gpu)
++    if xh.tp > 1:
++        xh.gather(xh.gbuf[: xh.tp * m], pack)
++    else:
++        xh.gbuf[:m].copy_(pack)
++    return xh.finish(m)

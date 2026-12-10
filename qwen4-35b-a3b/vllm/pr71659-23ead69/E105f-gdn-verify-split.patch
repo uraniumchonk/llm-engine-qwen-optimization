@@ -1,0 +1,123 @@
+From c936c030d3552755b707f3afd836d56efac2a81d Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105f: SM86 GDN multi-token verify kernel with the V rows split over CTAs
+
+VLLM_MEOW_GDN_SPLIT=1 routes the GDN multi-token (spec-decode verify) step to a CUDA kernel
+built from ext/meow_gdn_split/ into _meow_gdn_split.so beside meow_gdn_split.py; same
+arguments and result as ops.fused_gdn_decode_post_conv_mtp, bit for bit. The library loads at
+import, so a missing build fails at engine start. Unset = upstream op.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105f.
+---
+ .../layers/mamba/gdn/meow_gdn_split.py        | 64 +++++++++++++++++++
+ .../layers/mamba/gdn/qwen_gdn_linear_attn.py  | 11 +++-
+ 2 files changed, 74 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/model_executor/layers/mamba/gdn/meow_gdn_split.py
+
+diff --git a/vllm/model_executor/layers/mamba/gdn/meow_gdn_split.py b/vllm/model_executor/layers/mamba/gdn/meow_gdn_split.py
+new file mode 100644
+index 000000000..df09f4a5e
+--- /dev/null
++++ b/vllm/model_executor/layers/mamba/gdn/meow_gdn_split.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105: SM86 GDN multi-token verify with the V rows split over CTAs.
++
++meow_gdn_split.cu (ext/meow_gdn_split/ in the patch repo), built by its build.py into _meow_gdn_split.so
++beside this file. Same arguments and result as `ops.fused_gdn_decode_post_conv_mtp` (fp32 state, HV/H = 2),
++bit for bit, plus `skip` (the VLLM_MEOW_DCUT_GDN rows: zeros, no state update) in place of the Triton
++meow_gdn_skip kernel. Behind VLLM_MEOW_GDN_SPLIT=1; the library is loaded at import so a missing or broken
++build fails at engine start, not mid-forward.
++"""
++
++import os
++
++import torch
++
++ON = os.environ.get("VLLM_MEOW_GDN_SPLIT", "0") == "1"
++SPLIT_V = int(os.environ.get("VLLM_MEOW_GDN_SPLIT_V", "0"))  # 0: one-wave rule; 1, 2, 4: forced (tests)
++_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_meow_gdn_split.so")
++_loaded = False
++
++
++def load() -> None:
++    global _loaded
++    if not _loaded:
++        torch.ops.load_library(_LIB)
++        _loaded = True
++
++
++def supported(state: torch.Tensor, mixed_qkv: torch.Tensor) -> bool:
++    HV, V, K = state.shape[1:]
++    H = (mixed_qkv.shape[-1] - HV * V) // (2 * K)
++    return state.dtype == torch.float32 and V == K == 128 and HV == 2 * H
++
++
++def fused_gdn_decode_post_conv_mtp_split(
++    mixed_qkv: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++    A_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    state_indices: torch.Tensor,
++    cu_seqlens: torch.Tensor,
++    num_accepted_tokens: torch.Tensor,
++    state: torch.Tensor,
++    output_gate: torch.Tensor,
++    norm_weight: torch.Tensor,
++    out: torch.Tensor,
++    scale: float,
++    norm_eps: float,
++    output_gate_activation: str,
++    skip: torch.Tensor | None = None,
++    split_v: int | None = None,
++    **unused,
++) -> torch.Tensor:
++    load()
++    torch.ops.meow_gdn.mtp_split(
++        mixed_qkv, a, b, A_log, dt_bias, state_indices, cu_seqlens, num_accepted_tokens, state,
++        output_gate, norm_weight, out, scale, norm_eps, output_gate_activation, skip,
++        SPLIT_V if split_v is None else split_v,
++    )
++    return out
++
++
++if ON:
++    load()
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 6e250fc1c..09591eba6 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -97,6 +97,7 @@ from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
+ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
+     fused_gdn_decode_post_conv_mtp_triton,
+ )
++from vllm.model_executor.layers.mamba.gdn import meow_gdn_split as _meow_split
+ from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.multi_stream_utils import execute_in_parallel
+@@ -334,6 +335,9 @@ def supports_fused_mtp_decode() -> bool:
+ def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
+     if current_platform.is_rocm():
+         return fused_gdn_decode_post_conv_mtp_triton
++    if _meow_split.ON:
++        # E105: SM86 V-split verify kernel, bit for bit the op below
++        return _meow_split.fused_gdn_decode_post_conv_mtp_split
+     return ops.fused_gdn_decode_post_conv_mtp
+ 
+ 
+@@ -3322,7 +3326,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             # of speculative decodes alone, whose rows are in request order.
+             skip = get_forward_context().is_padding
+             if skip is not None and skip.shape[0] >= mixed_qkv.shape[0]:
+-                _meow_gdn.fused_gdn_decode_post_conv_mtp_skip(
++                skip_impl = (
++                    _meow_split.fused_gdn_decode_post_conv_mtp_split
++                    if _meow_split.ON
++                    else _meow_gdn.fused_gdn_decode_post_conv_mtp_skip
++                )
++                skip_impl(
+                     mixed_qkv=mixed_qkv,
+                     a=a,
+                     b=b,

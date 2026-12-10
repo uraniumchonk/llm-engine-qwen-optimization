@@ -1,0 +1,333 @@
+From b534a36778b74347e9cf43d7ee44d6ef4640ab89 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E100: fused MoE round 4, a bit mask of build-time changes behind VLLM_MEOW_MOE_FUSED_V4
+
+VLLM_MEOW_MOE_FUSED_V4=<mask> (with E070/E074/E081) builds meow_moefuse.cu with -DMF_V4=<mask>:
+bits 1, 2 L2 prefetch of the shared-expert down weights during the router barrier and
+evict-first routed weight loads; 4, 8 deeper load pipelines; 16 the shared down prefetch after
+the router barrier; 32 that prefetch only in the M <= 8 instance; 64 routed gate/up as two K
+halves with a ticket at few items. Unset = the round 3 build (same source hash, same library).
+Production uses 32.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E100.
+---
+ .../layers/fused_moe/meow_moefuse.cu          | 230 +++++++++++++++++-
+ .../layers/fused_moe/meow_moefuse.py          |   6 +
+ 2 files changed, 232 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/meow_moefuse.cu b/vllm/model_executor/layers/fused_moe/meow_moefuse.cu
+index 0abcbe41e..ae7a21f26 100644
+--- a/vllm/model_executor/layers/fused_moe/meow_moefuse.cu
++++ b/vllm/model_executor/layers/fused_moe/meow_moefuse.cu
+@@ -2587,9 +2587,34 @@ __global__ void __launch_bounds__(MF_K1_THREADS, MF_K1_MINB) mf5_fused(MFParams
+ #define MF_SGI 16                      // shared gate/up items (16 rows each)
+ #define MF_SDU 128                     // shared down units (16 output rows each)
+ #define MF_TK3 (MF_TOPK + 4)           // arrivals per (token, 64-col tile)
++// E100 (round 4 experiments): VLLM_MEOW_MOE_FUSED_V4 -> -DMF_V4=<mask>;
++// unset = 0 = the round 3 kernel. bit 1: while a CTA waits at the router
++// barrier its threads prefetch the shared down weights (MF_KD x MF_ND bf16,
++// 1 MiB, known before routing) into L2 with evict_last. bit 2: routed
++// gate/up and down weights are read with an L2 evict-first policy, so they
++// do not push those lines out. bit 4 / bit 8: D = 8 / 6 load stages in
++// flight per warp in the routed gate/up and down loops (default 4). bit 16:
++// the bit 1 prefetch after the router barrier instead of before it. bit 32:
++// bit 16 only at M <= 8 (NT 1). None changes a value. bit 64: at items <= 2 x
++// grid the routed gate/up items run as two K halves with a ticket (changes the
++// k association of gate/up sums; see the bit 64 block in mf6_fused).
++#ifndef MF_V4
++#define MF_V4 0
++#endif
++#if MF_V4 & 2
++#define MF6_LDW(p) mf_ld_stream_ef((p), pol_ef)
++#else
++#define MF6_LDW(p) mf_ld_stream(p)
++#endif
+ 
+ typedef float MFRed[8][2][4][32][4];
+ 
++// E100 bit 64: compile-time int for the generic gate/up loop (KX = 16 or 8)
++template <int N>
++struct mf_ic {
++  static constexpr int value = N;
++};
++
+ __device__ __forceinline__ int4 mf_zero4() { return make_int4(0, 0, 0, 0); }
+ 
+ // Lane (g, b) holds one int4 (8 consecutive k at k0 + 8b) of weight rows g
+@@ -2946,7 +2971,14 @@ __device__ void mf6_route(const MFParams& P, MFRoute& R, int* c3) {
+ // One CTA per SM (grid = SMs): up to 255 registers, no spills.
+ template <int NT>
+ __global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
+-  constexpr int KT = MF_KD / 16, NTL = 2 * MF_ND / 64, NP = NTL / 2, KTW = KT / 8, D = 4;
++  constexpr int KT = MF_KD / 16, NTL = 2 * MF_ND / 64, NP = NTL / 2, KTW = KT / 8;
++#if MF_V4 & 4
++  constexpr int D = 8;  // E100 bit 4: 8 stages in flight per warp (gate/up and down)
++#elif MF_V4 & 8
++  constexpr int D = 6;  // E100 bit 8: 6 stages in flight per warp
++#else
++  constexpr int D = 4;
++#endif
+   constexpr int KT2 = MF_ND / 16, NTO = MF_KD / 64;
+   __shared__ MFRoute R;
+   __shared__ __align__(16) MFRed red;
+@@ -2958,6 +2990,9 @@ __global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
+   const int g = lane >> 2, b = lane & 3;
+   const bool trc = (P.mode & 8) != 0;
+   const unsigned long long T0 = trc ? mf_gtime() : 0ull;
++#if MF_V4 & 2
++  const unsigned long long pol_ef = mf_pol_evict_first();
++#endif
+   // ---- pre-items: router tiles, shared-expert gate row, shared gate/up
+   constexpr int RT = mf6_rr<NT>::RT, PRE = mf6_rr<NT>::PRE;
+   for (int pi = blockIdx.x; pi < PRE; pi += gridDim.x) {
+@@ -2969,11 +3004,31 @@ __global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
+     }
+   }
+   const unsigned long long T3 = trc ? mf_gtime() : 0ull;
++#if MF_V4 & 1
++  {
++    const char* wdb = reinterpret_cast<const char*>(P.wd);
++    constexpr int LINES = MF_KD * MF_ND * 2 / 128;
++    for (int l = blockIdx.x * MF_K1_THREADS + tid; l < LINES; l += gridDim.x * MF_K1_THREADS)
++      mf_prefetch_l2(wdb + (size_t)l * 128);
++  }
++#endif
+   if (tid == 0) {
+     while (mf_ld_acquire(&c3[MF_V3_RDONE]) < RT + 1) __nanosleep(32);
+   }
+   __syncthreads();
+   const unsigned long long T4 = trc ? mf_gtime() : 0ull;
++#if MF_V4 & (16 | 32)
++  // E100 bit 16: the bit 1 prefetch, issued after the router barrier, so
++  // it overlaps the routing (DRAM idle) instead of the last router items.
++  // bit 32: the same, only in mf6_fused<1> (M <= 8; skew_p3 M=24 was 0.6%
++  // slower with bit 16)
++  if ((MF_V4 & 16) || NT == 1) {
++    const char* wdb = reinterpret_cast<const char*>(P.wd);
++    constexpr int LINES = MF_KD * MF_ND * 2 / 128;
++    for (int l = blockIdx.x * MF_K1_THREADS + tid; l < LINES; l += gridDim.x * MF_K1_THREADS)
++      mf_prefetch_l2(wdb + (size_t)l * 128);
++  }
++#endif
+   mf6_route<NT>(P, R, c3);
+   const int NB = R.NB;
+   if (trc && tid == 0) {
+@@ -2983,6 +3038,172 @@ __global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
+     mf_tr[blockIdx.x][4] = T4;
+     mf_tr[blockIdx.x][6] = 0;
+   }
++#if MF_V4 & 64
++  {  // ---- routed gate / up, E100 bit 64: K split in two halves at few items
++    // items = NB x NP; with items <= 2 x grid every item is two half items (KX =
++    // KTW / 2 k tiles per warp, warp w of half hh takes k tiles (8 hh + w) KX ..);
++    // a half writes its fp32 (gate, up) sums to P.p of its own slots (cols pp x 256
++    // + hh x 128: gate 0..63, up 64..127; down overwrites those rows only after
++    // ready[bi]), then takes ticket cnt[MF_GTK + item]; the second arrival sums
++    // half 0 + half 1, applies mf_silu_mul, writes H, resets the ticket and
++    // releases ready[bi]. Fixed order: run to run identical; not bit-equal to the
++    // one-piece sum (other k association), checked by tolerance.
++    const int items = NB * NP;
++    const int SPL = items <= 2 * (int)gridDim.x ? 2 : 1;
++    const int nits = items * SPL;
++    __shared__ int s_flag;
++    struct Ctx {
++      const int4* wg;
++      const int4* sg;
++      const __nv_bfloat16* xr;
++      bool xv;
++    };
++    int4 qg[D], qu[D], rsg[D], rsu[D];
++    uint32_t xb[D][2];
++    auto setup = [&](Ctx& c, int it) {
++      const int item = it / SPL, hh = it % SPL;
++      const int pp = item % NP, pk = R.blk[item / NP];
++      const int e = R.elist[pk >> 2], i = (pk & 3) * 8 + g;
++      c.xv = i < R.cnt[e];
++      const int slot = c.xv ? R.slots[R.off[e] + i] : 0;
++      const int kw = SPL == 2 ? (hh * 8 + warp) * (KTW / 2) : warp * KTW;
++      c.xr = P.x + (size_t)(slot >> 3) * MF_KD + 2 * b + kw * 16;
++      c.wg = P.w13 + ((size_t)e * KT * NTL + kw * NTL + pp) * 32 + lane;
++      c.sg = reinterpret_cast<const int4*>(P.s13 + (size_t)e * (MF_KD / MF_G) * (2 * MF_ND) +
++                                           (kw / 2) * (2 * MF_ND) + pp * 64 + g * 8);
++    };
++    auto load = [&](const Ctx& c, int st) {
++      qg[st % D] = MF6_LDW(c.wg + st * NTL * 32);
++      qu[st % D] = MF6_LDW(c.wg + (st * NTL + NP) * 32);
++      if ((st & 1) == 0) {
++        rsg[(st >> 1) % D] = __ldg(c.sg + (st >> 1) * (2 * MF_ND) / 8);
++        rsu[(st >> 1) % D] = __ldg(c.sg + ((st >> 1) * (2 * MF_ND) + NP * 64) / 8);
++      }
++      xb[st % D][0] = c.xv ? mf_ld32(c.xr + st * 16) : 0u;
++      xb[st % D][1] = c.xv ? mf_ld32(c.xr + st * 16 + 8) : 0u;
++    };
++    if (tid == 0) s_item = atomicAdd(&c3[MF_V3_GQ], 1);
++    __syncthreads();
++    int it = s_item;
++    Ctx cur;
++    auto run = [&](auto kxc) {
++      constexpr int KX = decltype(kxc)::value;
++      if (it < nits) {
++        setup(cur, it);
++#pragma unroll
++        for (int st = 0; st < D; ++st) load(cur, st);
++      }
++      while (it < nits) {
++        const int item = it / SPL, hh = it % SPL;
++        const int bi = item / NP, pp = item % NP, pk = R.blk[bi];
++        const int e = R.elist[pk >> 2], tb = pk & 3;
++        const int m_e = R.cnt[e], off = R.off[e];
++        float acc[2][4][4];
++#pragma unroll
++        for (int h = 0; h < 2; ++h)
++#pragma unroll
++          for (int w = 0; w < 4; ++w)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) acc[h][w][i] = 0.f;
++        int nx = 0;
++#pragma unroll
++        for (int st = 0; st < KX; ++st) {
++          const int4 cg = qg[st % D], cu = qu[st % D];
++          const int4 csg = rsg[(st >> 1) % D], csu = rsu[(st >> 1) % D];
++          const uint32_t bx[2] = {xb[st % D][0], xb[st % D][1]};
++          if (st + D < KX) load(cur, st + D);
++          if (st == KX - 4 && tid == 0) nx = atomicAdd(&c3[MF_V3_GQ], 1);
++#pragma unroll
++          for (int w = 0; w < 4; ++w) {
++            uint32_t a[4];
++            const __nv_bfloat162 s2g = mf_pair(csg, w);
++            mf_afrag(mf_word(cg, w), mf_bcast(s2g, 0), mf_bcast(s2g, 1), a);
++            mf_mma(acc[0][w], a, bx);
++            const __nv_bfloat162 s2u = mf_pair(csu, w);
++            mf_afrag(mf_word(cu, w), mf_bcast(s2u, 0), mf_bcast(s2u, 1), a);
++            mf_mma(acc[1][w], a, bx);
++          }
++        }
++        if (tid == 0) s_item = nx;
++        __syncthreads();
++        const int nit = s_item;
++        if (nit < nits) {
++          setup(cur, nit);
++#pragma unroll
++          for (int st = 0; st < D; ++st) load(cur, st);
++        }
++#pragma unroll
++        for (int h = 0; h < 2; ++h)
++#pragma unroll
++          for (int w = 0; w < 4; ++w)
++            *reinterpret_cast<float4*>(&red[warp][h][w][lane][0]) =
++                make_float4(acc[h][w][0], acc[h][w][1], acc[h][w][2], acc[h][w][3]);
++        __syncthreads();
++        for (int q = tid; q < 512; q += MF_K1_THREADS) {
++          const int w = q >> 7, ln = (q >> 2) & 31, i = q & 3;
++          const int ti = tb * 8 + 2 * (ln & 3) + (i & 1);
++          if (ti < m_e) {
++            float gs = 0.f, us = 0.f;
++#pragma unroll
++            for (int wp = 0; wp < 8; ++wp) {
++              gs += red[wp][0][w][ln][i];
++              us += red[wp][1][w][ln][i];
++            }
++            const int row = 16 * w + (ln >> 2) + 8 * (i >> 1);
++            const int slot = R.slots[off + ti];
++            if (SPL == 1) {
++              P.h[(size_t)slot * MF_ND + pp * 64 + row] = mf_silu_mul(gs, us);
++            } else {
++              float* d = P.p + (size_t)slot * MF_KD + pp * 256 + hh * 128;
++              d[row] = gs;
++              d[64 + row] = us;
++            }
++          }
++        }
++        __syncthreads();
++        if (SPL == 1) {
++          if (tid == 0) {
++            __threadfence();
++            atomicAdd(&ready[bi], 1);
++          }
++        } else {
++          if (tid == 0) {
++            __threadfence();
++            s_flag = atomicAdd(&P.cnt[MF_GTK + item], 1);
++            __threadfence();
++          }
++          __syncthreads();
++          if (s_flag == 1) {
++            for (int q = tid; q < 512; q += MF_K1_THREADS) {
++              const int w = q >> 7, ln = (q >> 2) & 31, i = q & 3;
++              const int ti = tb * 8 + 2 * (ln & 3) + (i & 1);
++              if (ti < m_e) {
++                const int row = 16 * w + (ln >> 2) + 8 * (i >> 1);
++                const int slot = R.slots[off + ti];
++                const float* d = P.p + (size_t)slot * MF_KD + pp * 256;
++                const float gs = __ldcg(d + row) + __ldcg(d + 128 + row);
++                const float us = __ldcg(d + 64 + row) + __ldcg(d + 192 + row);
++                P.h[(size_t)slot * MF_ND + pp * 64 + row] = mf_silu_mul(gs, us);
++              }
++            }
++            __syncthreads();
++            if (tid == 0) {
++              P.cnt[MF_GTK + item] = 0;
++              __threadfence();
++              atomicAdd(&ready[bi], 1);
++            }
++          }
++        }
++        it = nit;
++      }
++    };
++    if (SPL == 2)
++      run(mf_ic<KTW / 2>{});
++    else
++      run(mf_ic<KTW>{});
++    if (trc && tid == 0) mf_tr[blockIdx.x][2] = mf_gtime();
++  }
++#else
+   {  // ---- routed gate / up: mf5's items from a dynamic queue
+     const int items = NB * NP;
+     struct Ctx {
+@@ -3004,8 +3225,8 @@ __global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
+                                            (warp * KTW / 2) * (2 * MF_ND) + pp * 64 + g * 8);
+     };
+     auto load = [&](const Ctx& c, int st) {
+-      qg[st % D] = mf_ld_stream(c.wg + st * NTL * 32);
+-      qu[st % D] = mf_ld_stream(c.wg + (st * NTL + NP) * 32);
++      qg[st % D] = MF6_LDW(c.wg + st * NTL * 32);
++      qu[st % D] = MF6_LDW(c.wg + (st * NTL + NP) * 32);
+       if ((st & 1) == 0) {
+         rsg[(st >> 1) % D] = __ldg(c.sg + (st >> 1) * (2 * MF_ND) / 8);
+         rsu[(st >> 1) % D] = __ldg(c.sg + ((st >> 1) * (2 * MF_ND) + NP * 64) / 8);
+@@ -3090,6 +3311,7 @@ __global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
+     }
+     if (trc && tid == 0) mf_tr[blockIdx.x][2] = mf_gtime();
+   }
++#endif
+   {  // ---- down: shared units 0..MF_SDU-1, then the routed units of mf5
+     const int units = MF_SDU + NB * NTO;
+     struct Ctx {
+@@ -3111,7 +3333,7 @@ __global__ void __launch_bounds__(MF_K1_THREADS, 1) mf6_fused(MFParams P) {
+                                            g * 8);
+     };
+     auto loadw = [&](const Ctx& c, int st) {
+-      q[st % D] = mf_ld_stream(c.wq + st * NTO * 32);
++      q[st % D] = MF6_LDW(c.wq + st * NTO * 32);
+       if ((st & 1) == 0) sc[(st >> 1) % D] = __ldg(c.sq + (st >> 1) * MF_KD / 8);
+     };
+     auto loadh = [&](const Ctx& c, int st) {
+diff --git a/vllm/model_executor/layers/fused_moe/meow_moefuse.py b/vllm/model_executor/layers/fused_moe/meow_moefuse.py
+index 9533e8ef2..5b33305d0 100644
+--- a/vllm/model_executor/layers/fused_moe/meow_moefuse.py
++++ b/vllm/model_executor/layers/fused_moe/meow_moefuse.py
+@@ -164,6 +164,12 @@ E, TOPK, KD, ND, GROUP, MAX_M = 256, 8, 2048, 256, 32, 32
+ _SRC = Path(__file__).with_name("meow_moefuse.cu")
+ _NVCC_FLAGS = ["-O3", "-std=c++17", "-arch=sm_86", "-shared", "-Xcompiler",
+                "-fPIC", "-cudart", "shared", "-lineinfo"]
++# E100 round 4 experiments: VLLM_MEOW_MOE_FUSED_V4 = bit mask of mf6_fused
++# changes built in with -DMF_V4 (bits in meow_moefuse.cu at MF_V4); unset =
++# the round 3 flags, so the same source hash and the same library.
++_V4 = _int_env("VLLM_MEOW_MOE_FUSED_V4", 1, 255)
++if _V4:
++    _NVCC_FLAGS.append(f"-DMF_V4={_V4}")
+ 
+ _lock = threading.Lock()
+ _lib: ctypes.CDLL | None = None

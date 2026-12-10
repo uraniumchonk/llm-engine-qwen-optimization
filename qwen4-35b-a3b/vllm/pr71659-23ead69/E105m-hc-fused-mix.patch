@@ -1,0 +1,288 @@
+From 0e53ab440f31d313e265fcf44d86f86a05cad04a Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105m: HC pre-mix in one launch (measured slower, not wired)
+
+meow_hc_fused.py: down GEMM + silu and up GEMM + gate-mix in one launch. Bit-identical, slower
+than the two kernels; nothing imports it. Kept for the record.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105m.
+---
+ vllm/model_executor/layers/meow_hc_fused.py | 268 ++++++++++++++++++++
+ 1 file changed, 268 insertions(+)
+ create mode 100644 vllm/model_executor/layers/meow_hc_fused.py
+
+diff --git a/vllm/model_executor/layers/meow_hc_fused.py b/vllm/model_executor/layers/meow_hc_fused.py
+new file mode 100644
+index 000000000..89f0728b5
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_hc_fused.py
+@@ -0,0 +1,268 @@
++# SPDX-License-Identifier: Apache-2.0
++"""meow E105: the HC pre-mix (down GEMM + silu, up GEMM + gate-mix) in one launch (Qwen4Exp, SM86, skinny M).
++
++meow_dense_epi runs the HC mix of every block as two kernels: down_silu (the [lowrank + inject + pad, HC*H] down
++GEMM, split-K with a ticket, silu on the lowrank columns) and up_mix (the [HC*H, lowrank] up GEMM with the gate-mix
++in its epilogue). Each pair reads about 8.6 MB of weights and takes about 18 us in the engine (2026-12-10 trace, 80 pairs
++per step at 1 request); an L2-warm down kernel still takes 7.1 us (E075), so the kernel boundaries, not DRAM, set
++most of that time.
++
++One launch here: every program takes a logical id from an atomic counter when it starts. Ids below the down program
++count do the down work of _meow_dense_epi_kernel MODE 1 unchanged (same plan, same split order, the last arriver of a
++column block sums the partials in split order, rounds, applies silu, stores y) and then bump a `done` counter. The
++other ids each own BNU output columns of the up_mix: they first prefetch their up weight tile into L2 (it does not
++depend on the down result), wait until `done` counts every down column block, then read the lowrank rows from y and
++finish as _meow_hc_upmix4_kernel (four gate accumulators in K order, rounding 1, gate-mix in stream order,
++rounding 2). A program waits only on programs that took a smaller id, which already run: no deadlock whatever the
++residency or the other streams. The last up program resets the counters for the next launch.
++
++Outputs y (the down output, lowrank silu'd) and the mixed block input equal down_silu + up_mix bit for bit
++(our test, not published).
++
++RESULT (one RTX 3090, 2026-12-10, 80 cold weight pairs per CUDA graph): SLOWER, not wired. Two kernels 15.8-16.1 us per pair;
++fused 19.3-21.8 us (prefetch mode 0), 21.5-23.2 (L2 prefetch); counters on separate lines and nanosleep in the wait
++change nothing. diag_hcf.py: the fused down part alone 8.2-8.5 us (down kernel 7.9), and with the wait removed
++(wrong output, timing bound) still 14.4 us at M=5 and 19.0 at M=1, against 16.1: each of the two kernels already
++runs at the 560-600 GB/s these Triton skinny GEMMs reach at 4 MB, so merging saves at most about 1.7 us a pair even
++without the dependency. The hooks in hyperconnection.py / meow_dense_epi.py were reverted; this module stays as the
++record (nothing imports it). Switch: VLLM_MEOW_HC_FUSED=1, with VLLM_MEOW_DENSE_EPI=1 and VLLM_MEOW_DENSE_GEMM=1
++(read at import); HC = 4 and M whose down plan exists and whose BLOCK_M has an UPF entry; otherwise the two kernels.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++from vllm.model_executor.layers import meow_dense_epi as _epi
++
++logger = init_logger(__name__)
++
++ON = _epi.ON and os.environ.get("VLLM_MEOW_HC_FUSED", "0") == "1"
++PRE = int(os.environ.get("VLLM_MEOW_HC_FUSED_PRE", "2"))  # 0: no prefetch, 2: L2 prefetch of the up tile
++_SLOTS = 8
++CS = 32  # counter stride in int32: order, done, fin and each split-K ticket on its own 128-byte line
++SLEEP = int(os.environ.get("VLLM_MEOW_HC_FUSED_SLEEP", "0"))  # ns of nanosleep between polls (0: none)
++_CNT = 3 * 32 + 32 * 32
++# BLOCK_M of the down plan -> (BNU, BKU, warps, stages) of the up part
++UPF: dict[int, tuple[int, int, int, int]] = {16: (16, 64, 4, 3), 32: (16, 32, 4, 3), 64: (16, 32, 4, 3)}
++
++_stats = {"calls": 0, "warm": 0}
++
++
++@triton.jit
++def _meow_hc_fused_kernel(xn_ptr, wd_ptr, y_ptr, wu_ptr, out_ptr, ws_ptr, cnt_ptr, M, stride_xm, stride_ym,
++                          stride_om, SILU_N, KD: tl.constexpr, ND: tl.constexpr, H: tl.constexpr, KU: tl.constexpr,
++                          BM: tl.constexpr, BND: tl.constexpr, BKD: tl.constexpr, SK: tl.constexpr,
++                          BNU: tl.constexpr, BKU: tl.constexpr, PRE: tl.constexpr, CS: tl.constexpr,
++                          SLEEP: tl.constexpr, DBG: tl.constexpr = 0):
++    NB_D: tl.constexpr = ND // BND
++    N_DOWN: tl.constexpr = NB_D * SK
++    N_UP: tl.constexpr = H // BNU
++    t = tl.atomic_add(cnt_ptr, 1, sem="relaxed", scope="gpu")
++    offs_m = tl.arange(0, BM)
++    mask_m = offs_m < M
++    if t < N_DOWN:
++        pid_n = t // SK
++        pid_k = t % SK
++        k_per: tl.constexpr = KD // SK
++        offs_n = pid_n * BND + tl.arange(0, BND)
++        offs_k = tl.arange(0, BKD)
++        x_ptrs = xn_ptr + offs_m[:, None] * stride_xm + (pid_k * k_per + offs_k)[None, :]
++        w_ptrs = wd_ptr + offs_n[:, None] * KD + (pid_k * k_per + offs_k)[None, :]
++        acc = tl.zeros((BM, BND), dtype=tl.float32)
++        for _ in range(0, k_per, BKD):
++            x = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
++            w = tl.load(w_ptrs)
++            acc = tl.dot(x, tl.trans(w), acc)
++            x_ptrs += BKD
++            w_ptrs += BKD
++        y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :]
++        if SK == 1:
++            v = acc.to(y_ptr.dtype.element_ty).to(tl.float32)
++            tt = v / 4
++            o = tl.where((offs_n < SILU_N)[None, :], tt * tl.sigmoid(tt), v)
++            tl.store(y_ptrs, o.to(y_ptr.dtype.element_ty), mask=mask_m[:, None])
++            tl.debug_barrier()
++            tl.atomic_add(cnt_ptr + CS, 1, sem="release", scope="gpu")
++        else:
++            part = ws_ptr + offs_m[:, None] * ND + offs_n[None, :]
++            tl.store(part + pid_k * (BM * ND), acc, mask=mask_m[:, None])
++            tl.debug_barrier()
++            ticket = tl.atomic_add(cnt_ptr + (3 + pid_n) * CS, 1, sem="acq_rel", scope="gpu")
++            if ticket == SK - 1:
++                total = tl.zeros((BM, BND), dtype=tl.float32)
++                for s in range(SK):
++                    total += tl.load(part + s * (BM * ND), mask=mask_m[:, None], other=0.0, cache_modifier=".cg")
++                v = total.to(y_ptr.dtype.element_ty).to(tl.float32)
++                tt = v / 4
++                o = tl.where((offs_n < SILU_N)[None, :], tt * tl.sigmoid(tt), v)
++                tl.store(y_ptrs, o.to(y_ptr.dtype.element_ty), mask=mask_m[:, None])
++                tl.atomic_xchg(cnt_ptr + (3 + pid_n) * CS, 0, sem="relaxed", scope="gpu")
++                tl.debug_barrier()
++                tl.atomic_add(cnt_ptr + CS, 1, sem="release", scope="gpu")
++    elif DBG != 1:  # DBG (timing only): 1 = up programs exit at once, 2 = they skip the wait
++        u = t - N_DOWN
++        offs_nu = u * BNU + tl.arange(0, BNU)
++        if PRE == 2:  # one prefetch per 128-byte line of the tile, into L2 (kept: evict_last)
++            lines = wu_ptr + offs_nu[:, None] * KU + (tl.arange(0, KU // 64) * 64)[None, :]
++            for s in tl.static_range(4):
++                tl.inline_asm_elementwise("prefetch.global.L2::evict_last [$1];\n mov.u32 $0, 0;", "=r,l",
++                                          [lines + s * H * KU], dtype=tl.int32, is_pure=False, pack=1)
++        d = tl.atomic_add(cnt_ptr + CS, 0, sem="acquire", scope="gpu")
++        if DBG == 2:
++            d = NB_D
++        while d < NB_D:
++            if SLEEP > 0:
++                d = tl.inline_asm_elementwise("nanosleep.u32 $2;\n mov.u32 $0, $1;", "=r,r,r", [d, d * 0 + SLEEP],
++                                              dtype=tl.int32, is_pure=False, pack=1)
++            d = tl.atomic_add(cnt_ptr + CS, 0, sem="acquire", scope="gpu")
++        acc0 = tl.zeros((BM, BNU), dtype=tl.float32)
++        acc1 = tl.zeros((BM, BNU), dtype=tl.float32)
++        acc2 = tl.zeros((BM, BNU), dtype=tl.float32)
++        acc3 = tl.zeros((BM, BNU), dtype=tl.float32)
++        ok = tl.arange(0, BKU)
++        xp = y_ptr + offs_m[:, None] * stride_ym + ok[None, :]
++        wp = wu_ptr + offs_nu[:, None] * KU + ok[None, :]
++        for _ in range(0, KU, BKU):
++            x = tl.load(xp, mask=mask_m[:, None], other=0.0, cache_modifier=".cg")
++            acc0 = tl.dot(x, tl.trans(tl.load(wp)), acc0)
++            acc1 = tl.dot(x, tl.trans(tl.load(wp + H * KU)), acc1)
++            acc2 = tl.dot(x, tl.trans(tl.load(wp + 2 * H * KU)), acc2)
++            acc3 = tl.dot(x, tl.trans(tl.load(wp + 3 * H * KU)), acc3)
++            xp += BKU
++            wp += BKU
++        xb = xn_ptr + offs_m[:, None] * stride_xm + offs_nu[None, :]
++        mix = tl.zeros((BM, BNU), dtype=tl.float32)
++        g = acc0.to(out_ptr.dtype.element_ty)
++        mix += tl.sigmoid(g.to(tl.float32)) * tl.load(xb, mask=mask_m[:, None], other=0.0).to(tl.float32)
++        g = acc1.to(out_ptr.dtype.element_ty)
++        mix += tl.sigmoid(g.to(tl.float32)) * tl.load(xb + H, mask=mask_m[:, None], other=0.0).to(tl.float32)
++        g = acc2.to(out_ptr.dtype.element_ty)
++        mix += tl.sigmoid(g.to(tl.float32)) * tl.load(xb + 2 * H, mask=mask_m[:, None], other=0.0).to(tl.float32)
++        g = acc3.to(out_ptr.dtype.element_ty)
++        mix += tl.sigmoid(g.to(tl.float32)) * tl.load(xb + 3 * H, mask=mask_m[:, None], other=0.0).to(tl.float32)
++        mix /= 4
++        tl.store(out_ptr + offs_m[:, None] * stride_om + offs_nu[None, :], mix.to(out_ptr.dtype.element_ty),
++                 mask=mask_m[:, None])
++        fin = tl.atomic_add(cnt_ptr + 2 * CS, 1, sem="acq_rel", scope="gpu")
++        if fin == N_UP - 1:
++            tl.atomic_xchg(cnt_ptr + CS, 0, sem="relaxed", scope="gpu")
++            tl.atomic_xchg(cnt_ptr + 2 * CS, 0, sem="relaxed", scope="gpu")
++            tl.atomic_xchg(cnt_ptr, 0, sem="relaxed", scope="gpu")
++
++
++class _Scratch:
++    def __init__(self, device: torch.device, ws: int) -> None:
++        self.ws = torch.empty((_SLOTS, triton.cdiv(ws, 64) * 64), dtype=torch.float32, device=device)
++        self.cnt = torch.zeros((_SLOTS, _CNT), dtype=torch.int32, device=device)
++        self.by_stream: dict[int, int] = {}
++
++    def slot(self, stream: int) -> int | None:
++        s = self.by_stream.get(stream)
++        if s is None and len(self.by_stream) < _SLOTS:
++            s = len(self.by_stream)
++            self.by_stream[stream] = s
++        return s
++
++
++_scratch: dict[int, _Scratch] = {}
++_retired: list[_Scratch] = []
++
++
++def _cfg(wd: torch.Tensor, wu: torch.Tensor, m: int, silu_n: int, hc: int):
++    """(down plan, up config) at M, or None."""
++    nd, kd = int(wd.shape[0]), int(wd.shape[1])
++    if hc != 4 or tuple(wu.shape) != (kd, silu_n) or silu_n > nd or kd % hc:
++        return None
++    dcfg = _epi.down_cfg(wd, m)
++    if dcfg is None:
++        return None
++    bm, bnd, bkd, sk = dcfg[0], dcfg[1], dcfg[2], dcfg[3]
++    up = UPF.get(bm)
++    if up is None or nd % bnd or kd % (sk * bkd) or (3 + nd // bnd) * CS > _CNT:
++        return None
++    bnu, bku = up[0], up[1]
++    if (kd // hc) % bnu or silu_n % bku or silu_n % 64:
++        return None
++    return dcfg, up
++
++
++def _scratch_for(device: torch.device, ws: int) -> _Scratch | None:
++    sc = _scratch.get(device.index)
++    if sc is not None and ws <= sc.ws.shape[1]:
++        return sc
++    if torch.cuda.is_current_stream_capturing():
++        return None
++    new = _Scratch(device, max(ws, sc.ws.shape[1] if sc is not None else 0))
++    if sc is not None:
++        new.by_stream = dict(sc.by_stream)
++        _retired.append(sc)
++    _scratch[device.index] = new
++    return new
++
++
++def _launch(xn, wd, wu, silu_n, cfg, ws, cnt, pre=None, cs=None, sleep=None, dbg=0):
++    (bm, bnd, bkd, sk, _nw, _ns, _dot), (bnu, bku, nw, ns) = cfg
++    m = xn.shape[0]
++    nd, kd = wd.shape
++    h = kd // 4
++    y = torch.empty((m, nd), dtype=xn.dtype, device=xn.device)
++    out = torch.empty((m, h), dtype=xn.dtype, device=xn.device)
++    grid = ((nd // bnd) * sk + h // bnu,)
++    _meow_hc_fused_kernel[grid](
++        xn, wd, y, wu, out, ws, cnt, m, xn.stride(0), y.stride(0), out.stride(0), silu_n,
++        KD=kd, ND=nd, H=h, KU=silu_n, BM=bm, BND=bnd, BKD=bkd, SK=sk, BNU=bnu, BKU=bku,
++        PRE=PRE if pre is None else pre, CS=CS if cs is None else cs, SLEEP=SLEEP if sleep is None else sleep,
++        DBG=dbg, num_warps=nw, num_stages=ns)
++    return y, out
++
++
++def mix(xn: torch.Tensor, wd: torch.Tensor, wu: torch.Tensor, silu_n: int, hc: int, pre: int | None = None,
++        cfg=None, cs: int | None = None, sleep: int | None = None):
++    """(y, out) of down_silu(xn, wd) + up_mix(y[:, :silu_n], xn, wu) in one launch; None = run the two kernels."""
++    m = xn.shape[0]
++    if cfg is None:
++        cfg = _cfg(wd, wu, m, silu_n, hc) if xn.dim() == 2 else None
++    if (cfg is None or not _epi._ok2d(xn) or not wd.is_contiguous() or not wu.is_contiguous()
++            or xn.shape[1] != wd.shape[1]):
++        return None
++    dc = cfg[0]
++    sc = _scratch_for(xn.device, dc[3] * dc[0] * int(wd.shape[0]))
++    if sc is None:
++        return None
++    s = sc.slot(torch._C._cuda_getCurrentRawStream(xn.device.index))
++    if s is None:
++        return None
++    if _stats["calls"] == 0:
++        logger.info("E105 HC fused mix on (VLLM_MEOW_HC_FUSED=1, prefetch mode %d): down+silu and up+gate-mix "
++                    "in one launch", PRE if pre is None else pre)
++    _stats["calls"] += 1
++    return _launch(xn, wd, wu, silu_n, cfg, sc.ws[s], sc.cnt[s], pre, cs, sleep)
++
++
++def warmup(wd: torch.Tensor, wu: torch.Tensor, silu_n: int, hc: int) -> None:
++    """Compile and run every planned M once, outside capture (zeros; once per shape pair)."""
++    if not ON or not wd.is_cuda:
++        return
++    key = (tuple(wd.shape), tuple(wu.shape), silu_n, hc)
++    if key in _warmed:
++        return
++    _warmed.add(key)
++    from vllm.model_executor.layers.meow_dense_gemm import _load_plans
++
++    per_m = _load_plans().get(tuple(wd.shape), {})
++    if not per_m:
++        return
++    x = torch.zeros((max(per_m), wd.shape[1]), dtype=torch.bfloat16, device=wd.device)
++    for m in sorted(per_m):
++        if _cfg(wd, wu, m, silu_n, hc) is not None:
++            mix(x[:m], wd, wu, silu_n, hc)
++    _stats["warm"] += 1
++
++
++_warmed: set = set()

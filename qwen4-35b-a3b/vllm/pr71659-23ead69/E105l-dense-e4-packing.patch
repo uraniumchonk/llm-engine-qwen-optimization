@@ -1,0 +1,647 @@
+From e076bf66fd0dd62293d1c65f6a6bcb31b81b0278 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105l: lossless 12-bit packing of the largest dense weights (research, off)
+
+VLLM_MEOW_DENSE_E4=1 (with E067): rows whose 128-groups each fit 16 exponents are stored as
+sign+mantissa bytes plus a 4-bit exponent code and read by a variant of the skinny GEMM;
+VLLM_MEOW_DENSE_E4_DROP=1 drops the bf16 copy. Measured, not adopted; unset = unchanged.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105l.
+---
+ vllm/model_executor/layers/linear.py          |   5 +-
+ vllm/model_executor/layers/meow_dense_e4.py   | 574 ++++++++++++++++++
+ vllm/model_executor/layers/meow_dense_gemm.py |   9 +
+ 3 files changed, 587 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/model_executor/layers/meow_dense_e4.py
+
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index 312185727..52037f85c 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -265,7 +265,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
+             and bias is None
+             and x.dtype == torch.bfloat16
+         ):
+-            if getattr(layer, "meow_dense_w8", False):  # E105 VLLM_MEOW_MTP_W8=1: drafter int8 codes
++            e4 = getattr(layer, "meow_e4", None)
++            if e4 is not None:  # E105 VLLM_MEOW_DENSE_E4=1: lossless 12-bit packed weight
++                y = torch.ops.vllm.meow_dense_gemm_e4(x.reshape(-1, x.shape[-1]), layer.weight, *e4)
++            elif getattr(layer, "meow_dense_w8", False):  # E105 VLLM_MEOW_MTP_W8=1: drafter int8 codes
+                 y = torch.ops.vllm.meow_dense_gemm_w8(
+                     x.reshape(-1, x.shape[-1]), layer.weight, layer.meow_w8_q, layer.meow_w8_s)
+             else:
+diff --git a/vllm/model_executor/layers/meow_dense_e4.py b/vllm/model_executor/layers/meow_dense_e4.py
+new file mode 100644
+index 000000000..7c2221bf4
+--- /dev/null
++++ b/vllm/model_executor/layers/meow_dense_e4.py
+@@ -0,0 +1,574 @@
++# SPDX-License-Identifier: Apache-2.0
++"""meow E105: lossless 12-bit packing ("E4") of the largest bf16 dense weights, read by a variant of the
++meow_dense_gemm kernel (Qwen4Exp, sm86, skinny M).
++
++A bf16 weight is sign (1 bit), exponent (8), mantissa (7). In each group of 128 inputs of a row the exponents of
++the target's dense weights span few values (2.6-2.9 bits of entropy; 1.0-1.1% of groups have one more than 15
++below the group's largest). Packed form of [N, K]:
++  rows whose every group fits 16 exponents (about 84-85% of the rows):
++    sm  uint8 [Np, K]      sign << 7 | mantissa
++    cb  uint8 [Np, K / 2]  4-bit exponent codes, byte j of a 128-group = code[j] | code[j + 64] << 4
++    e0  uint8 [Np, K/128]  the group's largest exponent - 15 (code = exponent - e0)
++  the other rows unchanged as bf16 wr [Nr, K]; perm int32 [Np + Nr] gives each packed / bf16 row's output column.
++About 1.59 bytes per weight instead of 2. The kernel decodes every weight to its exact bf16 bits (prmt / lop3, four
++weights per call) and runs tl.dot over two K = 64 halves per 128-group, in K order. The weights are the original
++bits; the output equals meow_dense_gemm's up to the tensor core's summation inside one MMA (the decoded operand stays
++in registers and Triton orders K differently inside the instruction): on one RTX 3090, 0.02-0.07% of the outputs differ by
++one bf16 step (our module tests, not published).
++
++One RTX 3090, real in_proj_qkv weights, M 1/5/8 (bf16 plan vs E4, us): 6144x2048 30.7/30.9/31.1 -> 26.6/26.9/28.0,
++5248x2048 26.2/26.6/26.7 -> 22.9/23.2/24.1, 2048x2048 11.5 -> 11.2-11.5 (not packed).
++
++Switch: VLLM_MEOW_DENSE_E4=1, with VLLM_MEOW_DENSE_GEMM=1 (read at import). Packed: the planned layers whose [N, K]
++is in SHAPES. The E4 kernel runs every M up to MAX_M with its own tiles (TILES).
++Without VLLM_MEOW_DENSE_E4_DROP=1 the bf16 weight stays and every other call runs the bf16 path on it, so the packed
++copy is extra memory (0.71 GiB per rank for the 41 layers of Qwen4-35B-A3B at TP2, 2026-12-10 profile).
++VLLM_MEOW_DENSE_E4_DROP=1: mark() decodes the packed form back to a full bf16 matrix, checks it equals the weight bit
++for bit, and only then frees the bf16 weight; layer.weight keeps its shape, dtype and device as one NaN element
++expanded to [N, K] (a caller that still reads it gets NaN, not a silent wrong value). Every call the E4 kernel does not
++take (M > MAX_M, prefill, an unusual x layout) decodes the weight into a scratch [N, K] (_unpack_kernel, rows back in
++their original order) and runs the same bf16 path on it as without the switch (the plan, or F.linear), so those
++outputs equal the bf16 weight's bit for bit; the scratch is an ordinary allocation on the caller's stream.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++from vllm.model_executor.layers import meow_dense_gemm as _mdg
++
++logger = init_logger(__name__)
++
++ON = _mdg.ON and os.environ.get("VLLM_MEOW_DENSE_E4", "0") == "1"
++DROP = ON and os.environ.get("VLLM_MEOW_DENSE_E4_DROP", "0") == "1"
++SHAPES = {(6144, 2048), (5248, 2048)}
++G = 128
++UNPACK_ROWS = 16
++# E4 kernel tiles (BLOCK_M, BLOCK_N, warps, stages) by largest M, one RTX 3090, 2026-12-10 (our sweep, not published; the
++# bf16 plan's BLOCK_M 32 / 64 tiles ran 1.4-1.9x the bf16 plan): 6144 M 17-32 30-31 us (bf16 plan 33), M 33-64 49-53
++# (39-42), M 65-128 64x64 98 (F.linear 92, unpack + F.linear 159); 5248 M 17-32 26-29 (27-28), M 33-64 44-46 (29-30),
++# M 65-128 80 (43, 98). M above BLOCK_M runs cdiv(M, BLOCK_M) program rows.
++TILES = {(6144, 2048): ((16, (16, 32, 4, 3)), (32, (32, 64, 8, 3)), (64, (32, 64, 8, 3)), (128, (64, 64, 4, 2))),
++         (5248, 2048): ((16, (16, 32, 4, 3)), (32, (16, 32, 4, 3)), (64, (32, 64, 8, 3)), (128, (64, 64, 4, 2)))}
++# test_e4_drop.py timed M 17-32 at 1.05-1.3x the bf16 plan (the sweep at 0.93-1.0x): with the bf16 weight kept, M
++# above 16 runs the bf16 path; without it, the E4 kernel up to M 128 (faster than unpack + F.linear: 6144 M 65 97 us
++# against about 120) and unpack + F.linear above (+46-74 us per call, outputs equal to F.linear's).
++MAX_M = 128 if DROP else 16
++
++_stats = {"layers": 0, "rows_bf16": 0, "rows": 0, "bytes": 0, "dropped": 0, "dropped_bytes": 0, "drop_failed": 0}
++
++
++def encode(w: torch.Tensor):
++    """bf16 [N, K] (K % 128 == 0) -> (sm, cb, e0, wr, perm, n_packed, n_bf16)."""
++    n, k = w.shape
++    b = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
++    e = (b >> 7) & 0xFF
++    eg = e.view(n, k // G, G)
++    e0 = eg.amax(-1) - 15
++    ok = ((eg >= e0[..., None]) & (eg > 0)).all(-1) & (e0 >= 1)
++    packed = ok.all(-1)
++    rp = packed.nonzero().flatten()
++    rr = (~packed).nonzero().flatten()
++    bp = b[rp]
++    sm = (((bp >> 8) & 0x80) | (bp & 0x7F)).to(torch.uint8).contiguous()
++    code = (e[rp].view(-1, k // G, G) - e0[rp][..., None]).to(torch.uint8)
++    cb = (code[..., : G // 2] | (code[..., G // 2:] << 4)).reshape(-1, k // 2).contiguous()
++    e0p = e0[rp].to(torch.uint8).contiguous()
++    del b, e, eg, bp, code
++    wr = w[rr].contiguous()
++    if wr.shape[0] == 0:
++        wr = torch.zeros(1, k, dtype=w.dtype, device=w.device)
++    if sm.shape[0] == 0:
++        sm = torch.zeros(1, k, dtype=torch.uint8, device=w.device)
++        cb = torch.zeros(1, k // 2, dtype=torch.uint8, device=w.device)
++        e0p = torch.zeros(1, k // G, dtype=torch.uint8, device=w.device)
++    perm = torch.cat([rp, rr]).to(torch.int32).contiguous()
++    return sm, cb, e0p, wr, perm, int(rp.numel()), int(rr.numel())
++
++
++def check(w: torch.Tensor, pk) -> bool:
++    """Host-side decode of the packed rows equals the weight's bits (run once per layer at load)."""
++    sm, cb, e0, wr, perm, n_p, n_r = pk
++    n, k = w.shape
++    ok = True
++    if n_p:
++        c = cb.view(n_p, k // G, G // 2)
++        code = torch.cat([c & 15, c >> 4], -1).view(n_p, k).to(torch.int32)
++        ex = e0.to(torch.int32).repeat_interleave(G, dim=1) + code
++        s = sm.to(torch.int32)
++        bits = (((s & 0x80) << 8) | (ex << 7) | (s & 0x7F)).to(torch.int16)
++        ok = torch.equal(bits, w[perm[:n_p].long()].view(torch.int16))
++    if n_r:
++        ok = ok and torch.equal(wr, w[perm[n_p:].long()])
++    return ok
++
++
++@triton.jit
++def _dec(s, c, e0):
++    e = tl.broadcast_to(e0[:, None], s.shape)
++    return tl.inline_asm_elementwise(
++        """
++        {
++        .reg .b32 ex, t, u, v, es;
++        add.u32 ex, $3, $4;
++        prmt.b32 t, $2, 0, 0x4140;
++        prmt.b32 es, ex, 0, 0x4140;
++        shl.b32 es, es, 7;
++        shl.b32 u, t, 8;
++        lop3.b32 v, t, 0x007F007F, es, 0xEA;
++        lop3.b32 $0, u, 0x80008000, v, 0xEA;
++        prmt.b32 t, $2, 0, 0x4342;
++        prmt.b32 es, ex, 0, 0x4342;
++        shl.b32 es, es, 7;
++        shl.b32 u, t, 8;
++        lop3.b32 v, t, 0x007F007F, es, 0xEA;
++        lop3.b32 $1, u, 0x80008000, v, 0xEA;
++        }
++        """,
++        "=r,=r,r,r,r", [s, c, e], dtype=tl.bfloat16, is_pure=True, pack=4)
++
++
++@triton.jit
++def _e4_kernel(x_ptr, sm_ptr, cb_ptr, e0_ptr, wr_ptr, perm_ptr, y_ptr, M, NP, NR, K, stride_xm, stride_ym,
++               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
++    pid = tl.program_id(0)
++    nbp = tl.cdiv(NP, BLOCK_N)
++    offs_m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_h = tl.arange(0, 64)
++    mask_m = offs_m < M
++    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_h[None, :]
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    if pid < nbp:
++        offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
++        mask_n = offs_n < NP
++        s_ptrs = sm_ptr + offs_n[:, None] * K + offs_h[None, :]
++        c_ptrs = cb_ptr + offs_n[:, None] * (K // 2) + offs_h[None, :]
++        e_ptrs = e0_ptr + offs_n * (K // 128)
++        for _ in range(0, K, 128):
++            xa = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
++            xb = tl.load(x_ptrs + 64, mask=mask_m[:, None], other=0.0)
++            sa = tl.load(s_ptrs, mask=mask_n[:, None], other=0)
++            sb = tl.load(s_ptrs + 64, mask=mask_n[:, None], other=0)
++            c = tl.load(c_ptrs, mask=mask_n[:, None], other=0)
++            e0 = tl.load(e_ptrs, mask=mask_n, other=0)
++            acc = tl.dot(xa, tl.trans(_dec(sa, c & 15, e0)), acc)
++            acc = tl.dot(xb, tl.trans(_dec(sb, c >> 4, e0)), acc)
++            x_ptrs += 128
++            s_ptrs += 128
++            c_ptrs += 64
++            e_ptrs += 1
++        cols = tl.load(perm_ptr + offs_n, mask=mask_n, other=0)
++    else:
++        offs_n = (pid - nbp) * BLOCK_N + tl.arange(0, BLOCK_N)
++        mask_n = offs_n < NR
++        w_ptrs = wr_ptr + offs_n[:, None] * K + offs_h[None, :]
++        for _ in range(0, K, 128):
++            xa = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
++            xb = tl.load(x_ptrs + 64, mask=mask_m[:, None], other=0.0)
++            wa = tl.load(w_ptrs, mask=mask_n[:, None], other=0.0)
++            wb = tl.load(w_ptrs + 64, mask=mask_n[:, None], other=0.0)
++            acc = tl.dot(xa, tl.trans(wa), acc)
++            acc = tl.dot(xb, tl.trans(wb), acc)
++            x_ptrs += 128
++            w_ptrs += 128
++        cols = tl.load(perm_ptr + NP + offs_n, mask=mask_n, other=0)
++    mask_mn = mask_m[:, None] & mask_n[None, :]
++    tl.store(y_ptr + offs_m[:, None] * stride_ym + cols[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask_mn)
++
++
++@triton.jit
++def _unpack_kernel(sm_ptr, cb_ptr, e0_ptr, wr_ptr, perm_ptr, w_ptr, NP, NR, K, BLOCK_R: tl.constexpr):
++    """Packed form -> bf16 w [NP + NR, K] in the original row order (row perm[i] of w is packed / bf16 row i)."""
++    pid = tl.program_id(0)
++    nbp = tl.cdiv(NP, BLOCK_R)
++    offs_h = tl.arange(0, 64)
++    if pid < nbp:
++        offs_r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
++        mask_r = offs_r < NP
++        rows = tl.load(perm_ptr + offs_r, mask=mask_r, other=0)
++        s_ptrs = sm_ptr + offs_r[:, None] * K + offs_h[None, :]
++        c_ptrs = cb_ptr + offs_r[:, None] * (K // 2) + offs_h[None, :]
++        e_ptrs = e0_ptr + offs_r * (K // 128)
++        o_ptrs = w_ptr + rows[:, None] * K + offs_h[None, :]
++        for _ in range(0, K, 128):
++            sa = tl.load(s_ptrs, mask=mask_r[:, None], other=0)
++            sb = tl.load(s_ptrs + 64, mask=mask_r[:, None], other=0)
++            c = tl.load(c_ptrs, mask=mask_r[:, None], other=0)
++            e0 = tl.load(e_ptrs, mask=mask_r, other=0)
++            tl.store(o_ptrs, _dec(sa, c & 15, e0), mask=mask_r[:, None])
++            tl.store(o_ptrs + 64, _dec(sb, c >> 4, e0), mask=mask_r[:, None])
++            s_ptrs += 128
++            c_ptrs += 64
++            e_ptrs += 1
++            o_ptrs += 128
++    else:
++        offs_r = (pid - nbp) * BLOCK_R + tl.arange(0, BLOCK_R)
++        mask_r = offs_r < NR
++        rows = tl.load(perm_ptr + NP + offs_r, mask=mask_r, other=0)
++        i_ptrs = wr_ptr + offs_r[:, None] * K + offs_h[None, :]
++        o_ptrs = w_ptr + rows[:, None] * K + offs_h[None, :]
++        for _ in range(0, K, 64):
++            tl.store(o_ptrs, tl.load(i_ptrs, mask=mask_r[:, None], other=0.0), mask=mask_r[:, None])
++            i_ptrs += 64
++            o_ptrs += 64
++
++
++def unpack(sm: torch.Tensor, cb: torch.Tensor, e0: torch.Tensor, wr: torch.Tensor, perm: torch.Tensor,
++           n_p: int, n_r: int) -> torch.Tensor:
++    """The packed form back to the bf16 weight [n_p + n_r, K], bit for bit (a new allocation)."""
++    k = sm.shape[1]
++    w = torch.empty((n_p + n_r, k), dtype=torch.bfloat16, device=sm.device)
++    grid = (triton.cdiv(n_p, UNPACK_ROWS) + triton.cdiv(n_r, UNPACK_ROWS),)
++    _unpack_kernel[grid](sm, cb, e0, wr, perm, w, n_p, n_r, k, BLOCK_R=UNPACK_ROWS, num_warps=4)
++    return w
++
++
++def _cfg(n: int, k: int, m: int):
++    """The E4 kernel's tile (BLOCK_M, BLOCK_N, warps, stages) for this M, or None (M above MAX_M, shape not in TILES)."""
++    if m > MAX_M:
++        return None
++    for top, tile in TILES.get((n, k), ()):
++        if m <= top:
++            return tile
++    return None
++
++
++def _x_ok(x: torch.Tensor, k: int) -> bool:
++    # x-side half of meow_dense_gemm._usable: the layout the kernel was compiled and warmed for.
++    return (x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16 and x.shape[1] == k and x.stride(1) == 1
++            and x.stride(0) % 16 == 0 and x.data_ptr() % 16 == 0)
++
++
++def _is_stub(weight: torch.Tensor) -> bool:
++    return weight.dim() == 2 and weight.stride(0) == 0
++
++
++def _launch(x, sm, cb, e0, wr, perm, n_p, n_r, cfg, nw: int | None = None, ns: int | None = None):
++    """cfg: (BLOCK_M, BLOCK_N[, warps, stages]); M above BLOCK_M takes cdiv(M, BLOCK_M) program rows (grid axis 1)."""
++    k = x.shape[1]
++    bm, bn = cfg[0], cfg[1]
++    nw = nw or (cfg[2] if len(cfg) > 2 else 4)
++    ns = ns or (cfg[3] if len(cfg) > 3 else 3)
++    y = torch.empty((x.shape[0], n_p + n_r), dtype=x.dtype, device=x.device)
++    grid = (triton.cdiv(n_p, bn) + triton.cdiv(n_r, bn), triton.cdiv(x.shape[0], bm))
++    _e4_kernel[grid](x, sm, cb, e0, wr, perm, y, x.shape[0], n_p, n_r, k, x.stride(0), y.stride(0),
++                     BLOCK_M=bm, BLOCK_N=bn, num_warps=nw, num_stages=ns)
++    return y
++
++
++def meow_dense_e4_linear(x: torch.Tensor, weight: torch.Tensor, sm: torch.Tensor, cb: torch.Tensor,
++                         e0: torch.Tensor, wr: torch.Tensor, perm: torch.Tensor, n_p: int, n_r: int) -> torch.Tensor:
++    """F.linear(x, weight) through the packed weight; where E4 does not apply, the bf16 path (the plan or F.linear) on
++    the weight, or on a decoded copy when the weight was dropped (VLLM_MEOW_DENSE_E4_DROP=1)."""
++    k = sm.shape[1]
++    cfg = _cfg(n_p + n_r, k, x.shape[0]) if x.dim() == 2 else None
++    if cfg is not None and _x_ok(x, k):
++        return _launch(x, sm, cb, e0, wr, perm, n_p, n_r, cfg)
++    if _is_stub(weight):
++        return _mdg.meow_dense_linear(x, unpack(sm, cb, e0, wr, perm, n_p, n_r))
++    return _mdg.meow_dense_linear(x, weight)
++
++
++def _fake(x, weight, sm, cb, e0, wr, perm, n_p, n_r):
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++direct_register_custom_op(op_name="meow_dense_gemm_e4", op_func=meow_dense_e4_linear, fake_impl=_fake)
++
++
++def mark(layer: torch.nn.Module, weight: torch.Tensor) -> None:
++    """Pack a planned layer's weight when its [N, K] is in SHAPES; warm every packed M outside capture."""
++    nk = (int(weight.shape[0]), int(weight.shape[1]))
++    if not ON or nk not in SHAPES or nk not in TILES or not weight.is_cuda:
++        return
++    pk = encode(weight.data)
++    if not check(weight.data, pk):
++        logger.warning("E105 E4: %s %s decode check failed, layer stays bf16", getattr(layer, "prefix", "?"), nk)
++        return
++    n, k = nk
++    drop = DROP
++    if drop:
++        w2 = unpack(*pk)
++        drop = torch.equal(w2.view(torch.int16), weight.data.view(torch.int16))
++        del w2
++        if not drop:
++            _stats["drop_failed"] += 1
++            logger.warning("E105 E4: %s %s unpack differs from the weight, bf16 weight kept",
++                           getattr(layer, "prefix", "?"), nk)
++    layer.meow_e4 = pk
++    xw = torch.zeros((MAX_M, k), dtype=torch.bfloat16, device=weight.device)
++    for m in range(1, MAX_M + 1):  # every M: Triton specializes M == 1 and M % 16 == 0
++        _launch(xw[:m], *pk, _cfg(n, k, m))
++    if drop:
++        weight.data = torch.full((1, 1), float("nan"), dtype=weight.dtype, device=weight.device).expand(n, k)
++        # compile the unpack path (and cuBLAS's handle for this shape) outside any capture
++        meow_dense_e4_linear(torch.zeros((MAX_M + 1, k), dtype=torch.bfloat16, device=weight.device), weight, *pk)
++        _stats["dropped"] += 1
++        _stats["dropped_bytes"] += 2 * n * k
++    _stats["layers"] += 1
++    _stats["rows"] += n
++    _stats["rows_bf16"] += pk[6]
++    _stats["bytes"] += pk[0].numel() + pk[1].numel() + pk[2].numel() + 2 * pk[6] * k + 4 * n
++    logger.info_once("E105 E4 packed weights on (VLLM_MEOW_DENSE_E4=1, drop %d): shapes %s", int(DROP),
++                     str(sorted(SHAPES)))
++    logger.debug("E105 E4: %s %s, %d of %d rows bf16", getattr(layer, "prefix", "?"), nk, pk[6], n)
++
++
++def summary() -> str:
++    s = _stats
++    return (f"{s['layers']} layers packed, {s['rows_bf16']} of {s['rows']} rows kept bf16, "
++            f"{s['bytes'] / 2**20:.0f} MiB packed; bf16 weight dropped in {s['dropped']} layers "
++            f"({s['dropped_bytes'] / 2**20:.0f} MiB), drop check failed in {s['drop_failed']}")
++
++
++# ---------------------------------------------------------------- E105 E4 in row order (HC up)
++# The HC up+gate-mix kernel reads rows j, N + j, 2N + j, 3N + j for output column j, so its packed form keeps the row
++# order: every row has sm / cb / e0 (zeros for a row that does not pack) and ri[row] = -1 for a packed row, else the
++# row's index in wr (bf16). HC up [8192, 256]: 96-98% of rows pack (1.53 bytes per weight with ri and wr).
++
++
++def encode_rows(w: torch.Tensor):
++    """bf16 [N, K] -> (sm [N, K], cb [N, K/2], e0 [N, K/128], ri int32 [N], wr [max(Nr, 1), K], n_r)."""
++    n, k = w.shape
++    b = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
++    e = (b >> 7) & 0xFF
++    eg = e.view(n, k // G, G)
++    e0 = eg.amax(-1) - 15
++    ok = (((eg >= e0[..., None]) & (eg > 0)).all(-1) & (e0 >= 1)).all(-1)
++    sm = torch.where(ok[:, None], ((b >> 8) & 0x80) | (b & 0x7F), 0).to(torch.uint8).contiguous()
++    code = torch.where(ok[:, None, None], eg - e0[..., None], 0).to(torch.uint8)
++    cb = (code[..., : G // 2] | (code[..., G // 2:] << 4)).reshape(n, k // 2).contiguous()
++    e0p = torch.where(ok[:, None], e0, 0).to(torch.uint8).contiguous()
++    rr = (~ok).nonzero().flatten()
++    ri = torch.full((n,), -1, dtype=torch.int32, device=w.device)
++    ri[rr] = torch.arange(rr.numel(), dtype=torch.int32, device=w.device)
++    wr = w[rr].contiguous() if rr.numel() else torch.zeros(1, k, dtype=w.dtype, device=w.device)
++    return sm, cb, e0p, ri, wr, int(rr.numel())
++
++
++def check_rows(w: torch.Tensor, pk) -> bool:
++    sm, cb, e0, ri, wr, n_r = pk
++    n, k = w.shape
++    c = cb.view(n, k // G, G // 2)
++    code = torch.cat([c & 15, c >> 4], -1).view(n, k).to(torch.int32)
++    ex = e0.to(torch.int32).repeat_interleave(G, dim=1) + code
++    s = sm.to(torch.int32)
++    bits = (((s & 0x80) << 8) | (ex << 7) | (s & 0x7F)).to(torch.int16)
++    p = ri < 0
++    ok = torch.equal(bits[p], w.view(torch.int16)[p])
++    if n_r:
++        ok = ok and torch.equal(wr[ri[~p].long()], w[~p])
++    return ok
++
++
++@triton.jit
++def _rows_e4(sm_ptr, cb_ptr, e0_ptr, wr_ptr, rows, ri, mask_n, kk, K, offs_h):
++    """Rows `rows` of the row-order packed weight, columns [kk, kk + 128): two bf16 [BN, 64] halves."""
++    pk = mask_n & (ri < 0)
++    rk = mask_n & (ri >= 0)
++    s_ptrs = sm_ptr + rows[:, None] * K + kk + offs_h[None, :]
++    sa = tl.load(s_ptrs, mask=pk[:, None], other=0)
++    sb = tl.load(s_ptrs + 64, mask=pk[:, None], other=0)
++    c = tl.load(cb_ptr + rows[:, None] * (K // 2) + kk // 2 + offs_h[None, :], mask=pk[:, None], other=0)
++    e0 = tl.load(e0_ptr + rows * (K // 128) + kk // 128, mask=pk, other=0)
++    r_ptrs = wr_ptr + ri[:, None] * K + kk + offs_h[None, :]
++    ra = tl.load(r_ptrs, mask=rk[:, None], other=0.0)
++    rb = tl.load(r_ptrs + 64, mask=rk[:, None], other=0.0)
++    wa = tl.where(rk[:, None], ra, _dec(sa, c & 15, e0))
++    wb = tl.where(rk[:, None], rb, _dec(sb, c >> 4, e0))
++    return wa, wb
++
++
++@triton.jit
++def _hc_upmix4_e4_kernel(x_ptr, sm_ptr, cb_ptr, e0_ptr, ri_ptr, wr_ptr, y_ptr, xn_ptr, M, N, K,
++                         stride_xm, stride_ym, stride_xnm, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
++    """meow_dense_epi._meow_hc_upmix4_kernel on the row-order packed weight: the four streams' gate tiles over
++    128-groups in K order (two tl.dot of K 64 each), rounding 1, gate-mix in stream order, rounding 2."""
++    pid_n = tl.program_id(0)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_h = tl.arange(0, 64)
++    mask_m = offs_m < M
++    mask_n = offs_n < N
++    i0 = tl.load(ri_ptr + offs_n, mask=mask_n, other=-1)
++    i1 = tl.load(ri_ptr + N + offs_n, mask=mask_n, other=-1)
++    i2 = tl.load(ri_ptr + 2 * N + offs_n, mask=mask_n, other=-1)
++    i3 = tl.load(ri_ptr + 3 * N + offs_n, mask=mask_n, other=-1)
++    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_h[None, :]
++    acc0 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    acc1 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    acc2 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    acc3 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for kk in range(0, K, 128):
++        xa = tl.load(x_ptrs + kk, mask=mask_m[:, None], other=0.0)
++        xb = tl.load(x_ptrs + kk + 64, mask=mask_m[:, None], other=0.0)
++        wa, wb = _rows_e4(sm_ptr, cb_ptr, e0_ptr, wr_ptr, offs_n, i0, mask_n, kk, K, offs_h)
++        acc0 = tl.dot(xb, tl.trans(wb), tl.dot(xa, tl.trans(wa), acc0))
++        wa, wb = _rows_e4(sm_ptr, cb_ptr, e0_ptr, wr_ptr, offs_n + N, i1, mask_n, kk, K, offs_h)
++        acc1 = tl.dot(xb, tl.trans(wb), tl.dot(xa, tl.trans(wa), acc1))
++        wa, wb = _rows_e4(sm_ptr, cb_ptr, e0_ptr, wr_ptr, offs_n + 2 * N, i2, mask_n, kk, K, offs_h)
++        acc2 = tl.dot(xb, tl.trans(wb), tl.dot(xa, tl.trans(wa), acc2))
++        wa, wb = _rows_e4(sm_ptr, cb_ptr, e0_ptr, wr_ptr, offs_n + 3 * N, i3, mask_n, kk, K, offs_h)
++        acc3 = tl.dot(xb, tl.trans(wb), tl.dot(xa, tl.trans(wa), acc3))
++    mask_mn = mask_m[:, None] & mask_n[None, :]
++    xb_ = xn_ptr + offs_m[:, None] * stride_xnm + offs_n[None, :]
++    mix = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    g = acc0.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb_, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    g = acc1.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb_ + N, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    g = acc2.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb_ + 2 * N, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    g = acc3.to(y_ptr.dtype.element_ty)
++    xv = tl.load(xb_ + 3 * N, mask=mask_mn, other=0.0)
++    mix += tl.sigmoid(g.to(tl.float32)) * xv.to(tl.float32)
++    mix /= 4
++    tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :], mix.to(y_ptr.dtype.element_ty), mask=mask_mn)
++
++
++def launch_up4_e4(lr: torch.Tensor, xn: torch.Tensor, pk, bm: int, bn: int, nw: int, ns: int) -> torch.Tensor:
++    sm, cb, e0, ri, wr, _n_r = pk
++    m, k = lr.shape
++    n = sm.shape[0] // 4
++    y = torch.empty((m, n), dtype=xn.dtype, device=xn.device)
++    _hc_upmix4_e4_kernel[(triton.cdiv(n, bn),)](lr, sm, cb, e0, ri, wr, y, xn, m, n, k, lr.stride(0), y.stride(0),
++                                                xn.stride(0), BLOCK_M=bm, BLOCK_N=bn, num_warps=nw, num_stages=ns)
++    return y
++
++
++# ---------------------------------------------------------------- E105 E4 with per-group escapes (HC down)
++# HC down [256 + inject (+ pad), 8192]: rows are long (64 groups), only about half of them pack whole, but about 99% of
++# the 128-groups do. Row order kept; a group that does not fit 16 exponents is an escape: gi[row, group] is its index in
++# gw [n_esc, 128] (bf16), -1 for a packed group.
++
++
++def encode_groups(w: torch.Tensor):
++    """bf16 [N, K] -> (sm [N, K], cb [N, K/2], e0 [N, K/128], gi int32 [N, K/128], gw [max(n_esc, 1), 128], n_esc)."""
++    n, k = w.shape
++    b = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
++    e = (b >> 7) & 0xFF
++    eg = e.view(n, k // G, G)
++    e0 = (eg.amax(-1) - 15).clamp(min=0)  # a group whose exponents are all <= 15 (zeros, the pad rows) has e0 0
++    okg = (eg >= e0[..., None]).all(-1)
++    okk = okg.repeat_interleave(G, dim=1)
++    sm = torch.where(okk, ((b >> 8) & 0x80) | (b & 0x7F), 0).to(torch.uint8).contiguous()
++    code = torch.where(okg[..., None], eg - e0[..., None], 0).to(torch.uint8)
++    cb = (code[..., : G // 2] | (code[..., G // 2:] << 4)).reshape(n, k // 2).contiguous()
++    e0p = torch.where(okg, e0, 0).to(torch.uint8).contiguous()
++    esc = (~okg).nonzero()
++    gi = torch.full((n, k // G), -1, dtype=torch.int32, device=w.device)
++    gi[esc[:, 0], esc[:, 1]] = torch.arange(esc.shape[0], dtype=torch.int32, device=w.device)
++    gw = (w.view(n, k // G, G)[esc[:, 0], esc[:, 1]].contiguous() if esc.shape[0]
++          else torch.zeros(1, G, dtype=w.dtype, device=w.device))
++    return sm, cb, e0p, gi, gw, int(esc.shape[0])
++
++
++def check_groups(w: torch.Tensor, pk) -> bool:
++    sm, cb, e0, gi, gw, n_esc = pk
++    n, k = w.shape
++    c = cb.view(n, k // G, G // 2)
++    code = torch.cat([c & 15, c >> 4], -1).view(n, k).to(torch.int32)
++    ex = e0.to(torch.int32).repeat_interleave(G, dim=1) + code
++    s = sm.to(torch.int32)
++    bits = (((s & 0x80) << 8) | (ex << 7) | (s & 0x7F)).to(torch.int16)
++    p = (gi < 0).repeat_interleave(G, dim=1)
++    ok = torch.equal(bits[p], w.view(torch.int16)[p])
++    if n_esc:
++        q = gi >= 0
++        ok = ok and torch.equal(gw[gi[q].long()], w.view(n, k // G, G)[q])
++    return ok
++
++
++@triton.jit
++def _grp_e4(sm_ptr, cb_ptr, e0_ptr, gw_ptr, rows, gidx, mask_n, kk, K, offs_h):
++    """Rows `rows`, columns [kk, kk + 128) of the group-escape packed weight: two bf16 [BN, 64] halves."""
++    pk = mask_n & (gidx < 0)
++    rk = mask_n & (gidx >= 0)
++    s_ptrs = sm_ptr + rows[:, None] * K + kk + offs_h[None, :]
++    sa = tl.load(s_ptrs, mask=pk[:, None], other=0)
++    sb = tl.load(s_ptrs + 64, mask=pk[:, None], other=0)
++    c = tl.load(cb_ptr + rows[:, None] * (K // 2) + kk // 2 + offs_h[None, :], mask=pk[:, None], other=0)
++    e0 = tl.load(e0_ptr + rows * (K // 128) + kk // 128, mask=pk, other=0)
++    r_ptrs = gw_ptr + gidx[:, None] * 128 + offs_h[None, :]
++    ra = tl.load(r_ptrs, mask=rk[:, None], other=0.0)
++    rb = tl.load(r_ptrs + 64, mask=rk[:, None], other=0.0)
++    wa = tl.where(rk[:, None], ra, _dec(sa, c & 15, e0))
++    wb = tl.where(rk[:, None], rb, _dec(sb, c >> 4, e0))
++    return wa, wb
++
++
++@triton.jit
++def _hc_down_e4_kernel(x_ptr, sm_ptr, cb_ptr, e0_ptr, gi_ptr, gw_ptr, y_ptr, ws_ptr, cnt_ptr, M, N, K,
++                       stride_xm, stride_ym, k_per, N_PAD, SILU_N,
++                       BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, SPLIT_K: tl.constexpr, HC: tl.constexpr):
++    """meow_dense_epi._meow_dense_epi_kernel MODE 1 (HC down GEMM + hc_silu on columns < SILU_N, split-K with the
++    same workspace / ticket) on the group-escape packed weight, 128-groups in K order (two tl.dot of K 64)."""
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_h = tl.arange(0, 64)
++    mask_m = offs_m < M
++    mask_n = offs_n < N
++    k0 = pid_k * k_per
++    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_h[None, :]
++    g_ptrs = gi_ptr + offs_n * (K // 128)
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for kk in range(k0, k0 + k_per, 128):
++        xa = tl.load(x_ptrs + kk, mask=mask_m[:, None], other=0.0)
++        xb = tl.load(x_ptrs + kk + 64, mask=mask_m[:, None], other=0.0)
++        gidx = tl.load(g_ptrs + kk // 128, mask=mask_n, other=-1)
++        wa, wb = _grp_e4(sm_ptr, cb_ptr, e0_ptr, gw_ptr, offs_n, gidx, mask_n, kk, K, offs_h)
++        acc = tl.dot(xb, tl.trans(wb), tl.dot(xa, tl.trans(wa), acc))
++    mask_mn = mask_m[:, None] & mask_n[None, :]
++    y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :]
++    if SPLIT_K == 1:
++        v = acc.to(y_ptr.dtype.element_ty).to(tl.float32)
++        t = v / HC
++        out = tl.where((offs_n < SILU_N)[None, :], t * tl.sigmoid(t), v)
++        tl.store(y_ptrs, out.to(y_ptr.dtype.element_ty), mask=mask_mn)
++    else:
++        part = ws_ptr + offs_m[:, None] * N_PAD + offs_n[None, :]
++        tl.store(part + pid_k * (BLOCK_M * N_PAD), acc, mask=mask_m[:, None])
++        tl.debug_barrier()
++        ticket = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
++        if ticket == SPLIT_K - 1:
++            total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++            for s in range(SPLIT_K):
++                total += tl.load(part + s * (BLOCK_M * N_PAD), mask=mask_m[:, None], other=0.0,
++                                 cache_modifier=".cg")
++            v = total.to(y_ptr.dtype.element_ty).to(tl.float32)
++            t = v / HC
++            out = tl.where((offs_n < SILU_N)[None, :], t * tl.sigmoid(t), v)
++            tl.store(y_ptrs, out.to(y_ptr.dtype.element_ty), mask=mask_mn)
++            tl.atomic_xchg(cnt_ptr + pid_n, 0, sem="relaxed", scope="gpu")
++
++
++def launch_down_e4(x: torch.Tensor, pk, cfg, silu_n: int, hc: int, ws: torch.Tensor, cnt: torch.Tensor,
++                   bn: int | None = None, sk: int | None = None, nw: int | None = None,
++                   ns: int | None = None) -> torch.Tensor:
++    """cfg: the bf16 plan of the down weight (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, warps, stages, dot); bn / sk / nw /
++    ns override it (the workspace must fit BLOCK_M x cdiv(N, bn) * bn x sk fp32)."""
++    sm, cb, e0, gi, gw, _ = pk
++    m, k = x.shape
++    n = sm.shape[0]
++    bm = cfg[0]
++    bn = bn or cfg[1]
++    sk = sk or cfg[3]
++    nw = nw or cfg[4]
++    ns = ns or cfg[5]
++    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
++    nb = triton.cdiv(n, bn)
++    _hc_down_e4_kernel[(nb, sk)](x, sm, cb, e0, gi, gw, y, ws, cnt, m, n, k, x.stride(0), y.stride(0), k // sk,
++                                 nb * bn, silu_n, BLOCK_M=bm, BLOCK_N=bn, SPLIT_K=sk, HC=hc,
++                                 num_warps=nw, num_stages=ns)
++    return y
+diff --git a/vllm/model_executor/layers/meow_dense_gemm.py b/vllm/model_executor/layers/meow_dense_gemm.py
+index 73cc0e6ba..6008085d0 100644
+--- a/vllm/model_executor/layers/meow_dense_gemm.py
++++ b/vllm/model_executor/layers/meow_dense_gemm.py
+@@ -409,6 +409,7 @@ direct_register_custom_op(
+ # codes (half the weight bytes). Drafts only: the rejection sampler keeps the target's distribution whatever the
+ # drafter computes. The bf16 weight stays for M outside the plan and for callers that pass the weight directly.
+ W8 = ON and os.environ.get("VLLM_MEOW_MTP_W8", "0") == "1"
++E4 = ON and os.environ.get("VLLM_MEOW_DENSE_E4", "0") == "1"  # E105: meow_dense_e4.py
+ 
+ 
+ W8_G = 128
+@@ -474,6 +475,10 @@ def _log_summary() -> None:
+         _SLOTS,
+         (sc.ws_bytes / 2**20) if sc is not None else 0.0,
+     )
++    if E4:
++        from vllm.model_executor.layers import meow_dense_e4
++
++        logger.info("E105 E4 packed weights: %s", meow_dense_e4.summary())
+ 
+ 
+ def _warmup(weight: torch.Tensor, q: torch.Tensor | None = None, scale: torch.Tensor | None = None) -> None:
+@@ -533,6 +538,10 @@ def maybe_mark_meow_dense(layer: torch.nn.Module) -> None:
+             _stats["w8"] = _stats.get("w8", 0) + 1
+         logger.info("E105 drafter INT8 weights: %s %s, g128 relative error %.4f: %s", getattr(layer, "prefix", "?"),
+                     tuple(weight.shape), rel, "int8" if use else "kept bf16")
++    if E4 and weight.is_cuda:  # E105 VLLM_MEOW_DENSE_E4=1: lossless 12-bit packing of the largest shapes
++        from vllm.model_executor.layers import meow_dense_e4
++
++        meow_dense_e4.mark(layer, weight)
+     _stats["layers"] += 1
+     _stats["shapes"][nk] = _stats["shapes"].get(nk, 0) + 1
+     if weight.is_cuda and getattr(layer, "meow_epi", None) is not None:

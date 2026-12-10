@@ -1,0 +1,154 @@
+From 3431eb97df4fe230c04698cbd4fcfd95b3445a67 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105i: MTP fc_embedding / fc_hidden replicated on every TP rank (VLLM_MEOW_MTP_FC_REPL=1)
+
+Removes the two all-gathers per draft step of the MTP drafter's input projections. Unset =
+upstream.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105i.
+---
+ vllm/models/qwen4_exp/nvidia/mtp.py          | 26 +++++++++++---
+ vllm/v1/worker/gpu/sample/meow_exact_head.py | 36 +++++++++++---------
+ 2 files changed, 41 insertions(+), 21 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index 068ea19ae..4987c58fe 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -15,6 +15,8 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
+ 
+ from collections.abc import Iterable
+ 
++import os
++
+ import regex as re
+ import torch
+ from torch import nn
+@@ -23,9 +25,10 @@ from transformers import Qwen4ExpTextConfig
+ from vllm import envs
+ from vllm.config import VllmConfig, replace, set_current_vllm_config
+ from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
+ from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
+ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+-from vllm.model_executor.layers.linear import ColumnParallelLinear
++from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+@@ -66,6 +69,8 @@ from .model import (
+     get_qsa_topk_buffer_width,
+ )
+ 
++logger = init_logger(__name__)
++
+ 
+ def _remap_ignored_layers(
+     ignored_layers: list[str],
+@@ -236,24 +241,35 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+             # embedding, fc_hidden (shared across HC branches) projects the
+             # backbone hidden; the embedding is added as a residual to every
+             # branch (see mtp_residual_linear_shared.md).
+-            self.fc_embedding = ColumnParallelLinear(
++            # E105 VLLM_MEOW_MTP_FC_REPL=1: both projections replicated on every TP
++            # rank (the full 2048 x 2048 weight, 8 MiB in bf16): no all-gather per draft step (each NCCL gather
++            # of the column-parallel output costs 15-18 us with its launch gap and the layout copy, against about
++            # 4.6 us more GEMM). Drafts need not be bit-identical; the rejection sampler keeps the target exact.
++            fc_cls, fc_kw = (
++                (ReplicatedLinear, {})
++                if os.environ.get("VLLM_MEOW_MTP_FC_REPL", "0") == "1"
++                else (ColumnParallelLinear, {"gather_output": True})
++            )
++            self.fc_embedding = fc_cls(
+                 self.hidden_size,
+                 self.hidden_size,
+-                gather_output=True,
+                 bias=False,
+                 return_bias=False,
+                 quant_config=draft_vllm_config.quant_config,
+                 prefix=f"{prefix}.fc_embedding",
++                **fc_kw,
+             )
+-            self.fc_hidden = ColumnParallelLinear(
++            self.fc_hidden = fc_cls(
+                 self.hidden_size,
+                 self.hidden_size,
+-                gather_output=True,
+                 bias=False,
+                 return_bias=False,
+                 quant_config=draft_vllm_config.quant_config,
+                 prefix=f"{prefix}.fc_hidden",
++                **fc_kw,
+             )
++            if fc_cls is ReplicatedLinear:
++                logger.info_once("E105 MTP fc_embedding / fc_hidden replicated on every TP rank")
+             self.layers = nn.ModuleList(
+                 Qwen4ExpDecoderLayer(
+                     draft_vllm_config,
+diff --git a/vllm/v1/worker/gpu/sample/meow_exact_head.py b/vllm/v1/worker/gpu/sample/meow_exact_head.py
+index 254b612b4..5ba02d4e1 100644
+--- a/vllm/v1/worker/gpu/sample/meow_exact_head.py
++++ b/vllm/v1/worker/gpu/sample/meow_exact_head.py
+@@ -47,6 +47,7 @@ TOPK_MAX = 20  # host gate: every sampled row has top_k <= TOPK_MAX
+ C = 64  # selection width per rank: 63 candidates and the bound
+ G = 128  # INT8 scale group (input columns) and the block of the block maxima
+ MAX_ROWS = 32
++FB_PROGS = 164  # fallback grid: 2 programs per SM of a 3090
+ S = 256  # compaction slots of the selection
+ REL = 2.0**-14
+ FP32_SLACK = 4e-4
+@@ -179,25 +180,27 @@ def _scatter_kernel(g_ptr, kk_ptr, out_ptr, flag_ptr, V, M, TP: tl.constexpr, C:
+ 
+ 
+ @triton.jit
+-def _fallback_kernel(x_ptr, w_lo_ptr, w_hi_ptr, flag_ptr, out_ptr, M, V, N0, K: tl.constexpr, BM: tl.constexpr,
++def _fallback_kernel(x_ptr, w_lo_ptr, w_hi_ptr, flag_ptr, out_ptr, M, V, N0, NBLK, K: tl.constexpr, BM: tl.constexpr,
+                      BN: tl.constexpr, BK: tl.constexpr):
++    # a fixed grid of FB_PROGS programs, each looping over column blocks: when no row failed every program exits after
++    # one flag read (about 3 us, against 8 us for one program per column block)
+     m = tl.arange(0, BM)
+     f = tl.load(flag_ptr + m, mask=m < M, other=0)
+     if tl.sum(f, axis=0) == 0:
+         return
+-    pid = tl.program_id(0)
+-    n = pid * BN + tl.arange(0, BN)
+-    lo = n < N0
+-    hi = (n >= N0) & (n < V)
+-    acc = tl.zeros((BM, BN), tl.float32)
+-    for k0 in range(0, K, BK):
+-        k = k0 + tl.arange(0, BK)
+-        x = tl.load(x_ptr + m[:, None] * K + k[None, :], mask=(m < M)[:, None], other=0.0)
+-        w = tl.load(w_lo_ptr + n[:, None].to(tl.int64) * K + k[None, :], mask=lo[:, None], other=0.0)
+-        w += tl.load(w_hi_ptr + (n - N0)[:, None].to(tl.int64) * K + k[None, :], mask=hi[:, None], other=0.0)
+-        acc += tl.dot(x, tl.trans(w))
+-    keep = (f > 0)[:, None] & (lo | hi)[None, :]
+-    tl.store(out_ptr + m[:, None].to(tl.int64) * V + n[None, :], acc.to(tl.bfloat16), mask=keep)
++    keep_m = (f > 0)[:, None]
++    for nb in range(tl.program_id(0), NBLK, tl.num_programs(0)):
++        n = nb * BN + tl.arange(0, BN)
++        lo = n < N0
++        hi = (n >= N0) & (n < V)
++        acc = tl.zeros((BM, BN), tl.float32)
++        for k0 in range(0, K, BK):
++            k = k0 + tl.arange(0, BK)
++            x = tl.load(x_ptr + m[:, None] * K + k[None, :], mask=(m < M)[:, None], other=0.0)
++            w = tl.load(w_lo_ptr + n[:, None].to(tl.int64) * K + k[None, :], mask=lo[:, None], other=0.0)
++            w += tl.load(w_hi_ptr + (n - N0)[:, None].to(tl.int64) * K + k[None, :], mask=hi[:, None], other=0.0)
++            acc += tl.dot(x, tl.trans(w))
++        tl.store(out_ptr + m[:, None].to(tl.int64) * V + n[None, :], acc.to(tl.bfloat16), mask=keep_m & (lo | hi)[None, :])
+ 
+ 
+ def quantize(w: torch.Tensor, chunk_rows: int = 8192):
+@@ -267,8 +270,9 @@ class ExactHead:
+         _scatter_kernel[(m,)](self.gbuf, self.kk, self.out, self.flags, self.vocab, m, TP=self.tp, C=C,
+                               CP=triton.next_power_of_2(C - 1), num_warps=4)
+         bm = 16 if m <= 16 else 32
+-        _fallback_kernel[(triton.cdiv(self.vocab, G),)](self.hbuf, self.w_lo, self.w_hi, self.flags, self.out, m,
+-                                                        self.vocab, self.n0, K=self.k, BM=bm, BN=G, BK=64, num_warps=4)
++        nblk = triton.cdiv(self.vocab, G)
++        _fallback_kernel[(min(FB_PROGS, nblk),)](self.hbuf, self.w_lo, self.w_hi, self.flags, self.out, m, self.vocab,
++                                                 self.n0, nblk, K=self.k, BM=bm, BN=G, BK=64, num_warps=4)
+ 
+     def stage(self, h: torch.Tensor, idx: torch.Tensor, temp: torch.Tensor, topk: torch.Tensor) -> torch.Tensor:
+         """Rows in, steps 1-3; returns this rank's pack rows (the all-gather input)."""

@@ -1,0 +1,279 @@
+From 00958b1886c63967a8d21065c7e50daeadc5e78b Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E105c: pruned draft lm_head (VLLM_MEOW_DRAFT_VOCAB, FR-Spec style)
+
+The quantized lm_head copy a drafter shares from the target keeps only the rows of a token
+list (topped up to a multiple of 64 per TP rank, re-sharded evenly). Only the local top-token
+reductions read it; full logits and log probs from a pruned head are refused. The target
+verifies every draft, so outputs do not change; only acceptance can. Unset = upstream.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E105c.
+---
+ .../model_executor/layers/logits_processor.py | 24 +++++-
+ .../layers/quantization/online/lm_head.py     | 43 ++++++++---
+ .../layers/quantization/online/meow_prune.py  | 73 +++++++++++++++++++
+ .../v1/worker/gpu/spec_decode/dflash/utils.py |  9 ++-
+ vllm/v1/worker/gpu/spec_decode/eagle/utils.py |  6 +-
+ 5 files changed, 141 insertions(+), 14 deletions(-)
+ create mode 100644 vllm/model_executor/layers/quantization/online/meow_prune.py
+
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 34038daee..1da7ef1a3 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -193,6 +193,11 @@ class LogitsProcessor(PluggableLayer):
+         skip_gather: bool = False,
+     ) -> torch.Tensor | None:
+         # Get the logits for the next tokens.
++        if getattr(lm_head, "meow_prune_map", None) is not None:
++            raise RuntimeError(
++                "a pruned draft lm_head (VLLM_MEOW_DRAFT_VOCAB) serves only "
++                "use_local_argmax_reduction"
++            )
+         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+         if skip_gather:
+             return logits
+@@ -261,8 +266,12 @@ class LogitsProcessor(PluggableLayer):
+             local_max_vals, local_max_indices = logits.max(dim=-1)
+ 
+         # Convert shard-local indices to global vocab indices.
+-        vocab_start = lm_head.shard_indices.org_vocab_start_index
+-        global_indices = local_max_indices + vocab_start
++        prune_map = getattr(lm_head, "meow_prune_map", None)
++        if prune_map is not None:  # E105 pruned draft head: kept row -> token id
++            global_indices = prune_map[local_max_indices]
++        else:
++            vocab_start = lm_head.shard_indices.org_vocab_start_index
++            global_indices = local_max_indices + vocab_start
+ 
+         if tp_size == 1:
+             return global_indices
+@@ -327,7 +336,16 @@ class LogitsProcessor(PluggableLayer):
+ 
+         values, ids = _topk(logits, k)
+         # Convert shard-local indices to global vocab indices.
+-        ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
++        prune_map = getattr(lm_head, "meow_prune_map", None)
++        if prune_map is not None:  # E105 pruned draft head: kept row -> token id
++            if return_log_probs:
++                raise RuntimeError(
++                    "a pruned draft lm_head (VLLM_MEOW_DRAFT_VOCAB) has no "
++                    "full-vocabulary log partition"
++                )
++            ids = prune_map[ids.to(torch.int64)]
++        else:
++            ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
+ 
+         if lm_head.tp_size > 1:
+             values = tensor_model_parallel_all_gather(values, dim=-1)
+diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
+index 6df34db05..7cc63c2db 100644
+--- a/vllm/model_executor/layers/quantization/online/lm_head.py
++++ b/vllm/model_executor/layers/quantization/online/lm_head.py
+@@ -232,7 +232,11 @@ def lm_head_padding_size(tp_size: int) -> int:
+     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
+ 
+ 
+-def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:
++def _quantize_copy(
++    lm_head: ParallelLMHead,
++    quantization: str,
++    prune: tuple[list[int], list[int]] | None = None,
++) -> ParallelLMHead:
+     if (
+         not isinstance(
+             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+@@ -247,20 +251,37 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
+     # Online methods take their output dtype from the default dtype, which is
+     # only the model dtype while the model itself is being built.
+     dtype = lm_head.weight.dtype
++    num_embeddings, org_vocab, padding = (
++        lm_head.num_embeddings,
++        lm_head.org_vocab_size,
++        lm_head.padding_size,
++    )
++    source = lm_head.weight.data
++    prune_map = None
++    if prune is not None:
++        # E105 pruned draft head (meow_prune.py): the kept rows, re-sharded evenly.
++        from vllm.model_executor.layers.quantization.online import meow_prune
++
++        source, prune_map, per = meow_prune.pruned_weight(lm_head, prune)
++        num_embeddings = org_vocab = per * lm_head.tp_size
++        padding = lm_head_padding_size(lm_head.tp_size)
+     with set_default_torch_dtype(dtype):
+         head = ParallelLMHead(
+-            lm_head.num_embeddings,
++            num_embeddings,
+             lm_head.embedding_dim,
+             params_dtype=dtype,
+-            org_num_embeddings=lm_head.org_vocab_size,
+-            padding_size=lm_head.padding_size,
++            org_num_embeddings=org_vocab,
++            padding_size=padding,
+             prefix=lm_head.prefix,
+             disable_tp=lm_head.disable_tp,
+             quant_method=_LM_HEAD_METHODS[quantization](),
+         )
+     # Never loaded: a new param sharing the source storage, never a copy of it.
+-    head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
++    head.weight = torch.nn.Parameter(source, requires_grad=False)
+     head.quant_method.process_weights_after_loading(head)
++    if prune_map is not None:
++        assert head.output_size_per_partition == prune_map.numel()
++        head.meow_prune_map = prune_map
+     # The copy is never loaded. The online loader wrapper captures the layer,
+     # so keeping it would leave each copy to the cycle collector.
+     for param in head.parameters(recurse=False):
+@@ -271,11 +292,15 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
+ 
+ # Each quantized copy maps to the head it is derived from. Weak keys, and no
+ # module attribute, so the copy never owns the source as a submodule.
+-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDictionary()
++_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str, tuple | None]] = (
++    WeakKeyDictionary()
++)
+ 
+ 
+ def quantized_lm_head_copy(
+-    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4"]
++    lm_head: ParallelLMHead,
++    quantization: Literal["fp8", "nvfp4"],
++    prune: tuple[list[int], list[int]] | None = None,
+ ) -> ParallelLMHead:
+     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
+ 
+@@ -285,11 +310,11 @@ def quantized_lm_head_copy(
+     unchanged and no bf16 copy of its weight is made. The copy is derived state:
+     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
+     """
+-    head = _quantize_copy(lm_head, quantization)
++    head = _quantize_copy(lm_head, quantization, prune)
+     # Keep it out of layerwise reload, which would re-run
+     # process_weights_after_loading on the already-quantized weight.
+     get_layerwise_info(head).reset()
+-    _SOURCES[head] = (lm_head, quantization)
++    _SOURCES[head] = (lm_head, quantization, prune)
+     logger.info(
+         "Quantized a %s copy of the lm_head (%d x %d per rank).",
+         quantization,
+diff --git a/vllm/model_executor/layers/quantization/online/meow_prune.py b/vllm/model_executor/layers/quantization/online/meow_prune.py
+new file mode 100644
+index 000000000..7e1464d7e
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/online/meow_prune.py
+@@ -0,0 +1,73 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E105: pruned draft lm_head (FR-Spec style).
++
++VLLM_MEOW_DRAFT_VOCAB=<ids.json> ({"ids": [...], "ranked": [...]},
++a token-frequency count of ours): the quantized lm_head copy a drafter shares from the
++target (draft_lm_head_quantization, VLLM_DFLASH_LM_HEAD_QUANT) keeps only the rows of
++those tokens. The kept set is topped up from "ranked" to a multiple of 64 per TP rank and
++split evenly over the ranks in id order (re-sharded: the listed tokens sit almost all in
++the first half of the vocabulary, so keeping each rank's own shard would leave rank 0
++with nearly all of them). Each rank's rows come from the ranks that hold them in one
++reduce-scatter at load. The head carries meow_prune_map: kept row -> global token id.
++Only the local reductions (LogitsProcessor.get_top_tokens, get_top_k_tokens without log
++probs) read the map; full logits and log probs from a pruned head are refused. A token
++outside the set can never be drafted; the target still verifies every draft, so outputs
++do not change, only acceptance can.
++"""
++
++import json
++import os
++
++import torch
++
++PATH = os.environ.get("VLLM_MEOW_DRAFT_VOCAB") or None
++_ALIGN = 64
++
++
++def load_ids() -> tuple[list[int], list[int]]:
++    with open(PATH) as f:
++        d = json.load(f)
++    return sorted(set(int(i) for i in d["ids"])), [int(i) for i in d.get("ranked", [])]
++
++
++def plan(prune: tuple[list[int], list[int]], world: int) -> tuple[list[int], int]:
++    """The kept token ids (sorted) and the rows per rank."""
++    ids, ranked = prune
++    per = -(-len(ids) // (world * _ALIGN)) * _ALIGN
++    keep, have = list(ids), set(ids)
++    for i in ranked:
++        if len(keep) >= per * world:
++            break
++        if i not in have:
++            keep.append(i)
++            have.add(i)
++    if len(keep) < per * world:
++        raise ValueError("VLLM_MEOW_DRAFT_VOCAB: 'ranked' cannot fill the pruned head")
++    return sorted(keep), per
++
++
++def pruned_weight(lm_head, prune) -> tuple[torch.Tensor, torch.Tensor, int]:
++    """This rank's rows of the pruned head ([per, hidden], source dtype), their global
++    token ids, and per. Collective over the head's TP group when it is sharded."""
++    world, rank = lm_head.tp_size, lm_head.tp_rank
++    keep, per = plan(prune, world)
++    w = lm_head.weight.data
++    s = lm_head.shard_indices
++    start, end = s.org_vocab_start_index, s.org_vocab_end_index
++    kt = torch.tensor(keep, dtype=torch.int64, device=w.device)
++    if world == 1:
++        rows = w[kt - start].contiguous()
++    else:
++        group = lm_head.parallel_group
++        if group is None:
++            from vllm.distributed import get_tp_group
++
++            group = get_tp_group()
++        held = (kt >= start) & (kt < end)
++        buf = torch.zeros(len(keep), w.shape[1], dtype=w.dtype, device=w.device)
++        buf[held] = w[kt[held] - start]
++        rows = torch.empty(per, w.shape[1], dtype=w.dtype, device=w.device)
++        # each kept row is held by exactly one rank, so the sum is that row exactly
++        torch.distributed.reduce_scatter_tensor(rows, buf, group=group.device_group)
++        del buf
++    return rows, kt[rank * per : (rank + 1) * per].contiguous(), per
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index f98dc38e7..4862c9372 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -102,10 +102,17 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+         lm_head_quant = _meow_dflash_lm_head_quant(speculative_config)
+         if draft_lm_head is not None:
+             del dflash_model.lm_head
++        # E105: VLLM_MEOW_DRAFT_VOCAB prunes the quantized copy to a token subset.
++        from vllm.model_executor.layers.quantization.online import meow_prune
++
+         dflash_model.lm_head = (
+             target_lm_head
+             if lm_head_quant is None
+-            else quantized_lm_head_copy(target_lm_head, lm_head_quant)
++            else quantized_lm_head_copy(
++                target_lm_head,
++                lm_head_quant,
++                meow_prune.load_ids() if meow_prune.PATH else None,
++            )
+         )
+ 
+     return dflash_model
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+index bea6da875..ff9868b49 100644
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+@@ -70,7 +70,11 @@ def share_target_lm_head(
+         return None
+     head = target_lm_head
+     if quantization is not None:
+-        head = quantized_lm_head_copy(target_lm_head, quantization)
++        # E105: VLLM_MEOW_DRAFT_VOCAB prunes the copy to a token subset.
++        from vllm.model_executor.layers.quantization.online import meow_prune
++
++        prune = meow_prune.load_ids() if meow_prune.PATH else None
++        head = quantized_lm_head_copy(target_lm_head, quantization, prune)
+     if draft_lm_head is not None:
+         del draft_model.lm_head
+     draft_model.lm_head = head
