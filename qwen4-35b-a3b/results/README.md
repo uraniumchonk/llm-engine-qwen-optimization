@@ -17,8 +17,9 @@ Conventions on this page:
 
 ## v2 against v1 (2026-12-11, one window)
 
-- **v1** (production 2026-12-05 to 12-11): 27 patches; MTP 3 greedy drafts at 1–2 requests and 2 from 3 up, local argmax.
-- **v2** (production since 2026-12-11): 43 patches (switches in [model README](../README.md#production-environment-switches)); MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
+- **v1** (production since 2026-12-05): 27 patches; MTP 3 greedy drafts at 1–2 requests and 2 from 3 up, local argmax.
+- **v2** (in production 2026-12-11 06:05–07:54, then rolled back after a report of broken replies; its sampling path is being checked): 43 patches (switches in [model README](../README.md#production-environment-switches)); MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
+- **Provisional:** sampled-traffic gains (replay, long prompts) are provisional: they rest on accepted tokens per step, which the pending check of the sampling path could lower; step time and temperature-0 results do not depend on it.
 - **Window:** 2026-12-11 06:15–06:45, both on the production model folder (Qwen's 2026-12-07 MTP weights), v1 first then v2, each a fresh engine with the same test LMCache server pair and no unpublished code switched on. **One run per version.** Usual background load: 1-minute load about 8–18.
 
 ### Sampled replay of our own traffic

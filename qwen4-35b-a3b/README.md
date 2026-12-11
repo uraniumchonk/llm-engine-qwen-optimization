@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on 2× RTX 3090
 
-vLLM and LMCache patches for **Qwen4-35B-A3B** (MoE with Gated DeltaNet, QSA sparse attention, a per-layer n-gram PLE table, and a 1-layer MTP head) served with MTP speculative decoding. Live in production since **2026-12-05 07:47** (replacing Qwen3.8-27B); current **v2** stack (patches 28–43: E100, E105a–n, E106) since **2026-12-11 06:05**.
+vLLM and LMCache patches for **Qwen4-35B-A3B** (MoE with Gated DeltaNet, QSA sparse attention, a per-layer n-gram PLE table, and a 1-layer MTP head) served with MTP speculative decoding. Live in production since **2026-12-05 07:47** (replacing Qwen3.8-27B) as **v1** (patches 1–27). The **v2** stack (patches 28–43: E100, E105a–n, E106) was in production on 2026-12-11 from 06:05 to 07:54, then rolled back after a report of broken replies; live is v1 while the v2 sampling path is checked.
 
 Agents start at [`AGENTS.md`](../AGENTS.md) · All experiments and measured tables: [`results/README.md`](results/README.md)
 
@@ -38,8 +38,9 @@ We test no other model, GPU, quantization, or parallel size, and we do not suppo
 
 ### v2 against v1 (2026-12-11, one window)
 
-- **v1** (2026-12-05 to 12-11): 27 patches, MTP 3 greedy drafts at 1–2 requests and 2 from 3 up.
-- **v2** (since 2026-12-11): 43 patches, MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
+- **v1** (live since 2026-12-05): 27 patches, MTP 3 greedy drafts at 1–2 requests and 2 from 3 up.
+- **v2** (rolled back on 2026-12-11, under check): 43 patches, MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
+- Measured before the rollback. Sampled-traffic gains (replay, long prompts) are provisional: they rest on accepted tokens per step, which the pending check of the sampling path could lower; step time and temperature-0 results do not depend on it.
 - Same production model folder, one window, no unpublished code switched on, one run per version. Details: [`results/README.md`](results/README.md#v2-against-v1-2026-12-11-one-window).
 
 | Metric | v1 | v2 |
@@ -93,14 +94,14 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 --engram-config.disk_offload true \
 --prefix-match-unit 64 \
 --prefix-cache-retention-interval 4352 \
---speculative-config '{"method":"mtp","num_speculative_tokens":4,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4","num_speculative_tokens_per_batch_size":[[1,2,4],[3,512,2]],"draft_sample_method":"probabilistic","rejection_sample_method":"block"}' \
+--speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4","use_local_argmax_reduction":true,"num_speculative_tokens_per_batch_size":[[1,2,3],[3,512,2]]}' \
 --compilation-config '{"prefill_cudagraph_capture_token_sizes":[1,2,3,4,6,8,12,16,24,32,40,48,64,128,256,512]}' \
 --reasoning-parser qwen4 \
 --tool-call-parser qwen4 \
 --enable-auto-tool-choice
 ```
 
-- **Speculative config history:** v2 (2026-12-11) uses 4 drafts at 1–2 requests, 2 from 3 up, probabilistic drafts with block verification (E105g). v1 (from 2026-12-07) ran `num_speculative_tokens: 3`, schedule `[[1,2,3],[3,512,2]]`, `use_local_argmax_reduction: true`; the 2026-12-05 stack ran `num_speculative_tokens: 2` with local argmax.
+- **Speculative config history:** the command above is v1 (live, from 2026-12-07): 3 greedy drafts at 1–2 requests, 2 from 3 up, local argmax. v2 (2026-12-11, rolled back) ran `num_speculative_tokens: 4`, schedule `[[1,2,4],[3,512,2]]`, `draft_sample_method: probabilistic` and `rejection_sample_method: block` (E105g) in place of `use_local_argmax_reduction`; the 2026-12-05 stack ran `num_speculative_tokens: 2` with local argmax.
 
 **LMCache server flags:**
 
@@ -154,7 +155,7 @@ LMCACHE_MEOW_CKPT_K=4
 # Uncensored switch (E059 card): loaded for all requests; only the second model name sends a = 1.5
 VLLM_MEOW_ABL_VEC=<vllm/pr71659-23ead69/directions/heretic-ablation.safetensors>
 
-# v2 (2026-12-11): drafting, exact target head, communication, MoE build, GDN verify kernel
+# v2 (2026-12-11; rolled back the same day, not live): drafting, exact target head, communication, MoE build, GDN verify kernel
 VLLM_MEOW_DRAFT_VOCAB=<your token list .json>   # E105c (ours is not published; card)
 VLLM_MEOW_DRAFT_TRUNC=1                         # E105g
 VLLM_MEOW_DRAFT_FASTPROB=2                      # E105g
