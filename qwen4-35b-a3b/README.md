@@ -59,7 +59,7 @@ The sampled replay and `typev2` suite (results page) are the v2-vs-v1 comparison
 |---|---|---|
 | **Aggregate tok/s**<br>*(1 / 2 / 4 / 8 req)* | **282.0&nbsp;/&nbsp;457.8**<br>**741.4&nbsp;/&nbsp;1,130.3** | • vs unpatched PR tree, MTP off: 125.1 / 222.3 / 387.1 / 630.7 *(2.25×–1.79×)*<br>• vs third-party no-NVLink, MTP 1: 173.1 / 293.1 / 523.7 / 779.4 *(1.63×–1.45×)*<br>• One run per level |
 | **Decode step**<br>*(1 req, MTP 2)* | **7.49&nbsp;ms** | 290.2 tok/s per stream, 1.17 accepted draft tokens/step |
-| **KV pool** | **597,328 tokens** | BF16 KV at 262,144-token context limit |
+| **KV pool** | **597,328&nbsp;tokens** | BF16 KV at 262,144-token context limit |
 | **Short agent turn TTFT**<br>*(128K cached)* | **62–73&nbsp;ms** | Down from 121–295&nbsp;ms |
 | **Concurrent LMCache restores** | **0 / 36 failed** | Down from 2 / 36 before E085 |
 

@@ -66,17 +66,17 @@ v2 (rolled back, status above) vs v1 (live), one run each on the same model fold
 
 | Metric | Before | After | Main drivers |
 |---|---|---|---|
-| **Decode step**<br>*(1 req, temp-0 sweep)* | 9.66&nbsp;ms<br>*(PR tree, MTP 1)* | **7.39&nbsp;ms** *(v2, MTP 4)*<br>7.49&nbsp;ms *(12&#8209;05, MTP 2)* | • PCIe IPC all-reduce &amp; IPC all-gather (E105k, E105n)<br>• Async NVMe PLE overlap (E066, E072, E080)<br>• Small-M GEMM, exact &amp; pruned heads (E067, E071, E105c, E105h)<br>• Fused MoE rounds 1–4 (E070, E074, E081, E100) |
+| **Decode step**<br>*(1 req, temp-0 sweep)* | 9.66&nbsp;ms<br>*(PR tree, MTP 1)* | **7.49&nbsp;ms** *(12&#8209;05, MTP 2)*<br>7.39&nbsp;ms *(v2, rolled back)* | • PCIe IPC all-reduce &amp; IPC all-gather (E105k, E105n)<br>• Async NVMe PLE overlap (E066, E072, E080)<br>• Small-M GEMM, exact &amp; pruned heads (E067, E071, E105c, E105h)<br>• Fused MoE rounds 1–4 (E070, E074, E081, E100) |
 | **Short agent turn TTFT**<br>*(128K cached history)* | +50: 121&nbsp;ms<br>+200: 295&nbsp;ms | **+50: 62–67&nbsp;ms**<br>**+200: 69–73&nbsp;ms** | • Lookup gate, in-block turn, tokenizer memo (E083)<br>• Prefill CUDA graph list |
 | **Concurrent LMCache restores**<br>*(6 agents × 140K, 36 restores)* | 2 of 36 failed | **0 of 36 failed** | • Retrieve relock (E085)<br>• kv_load_failure_policy: recompute |
-| **KV pool**<br>*(262,144 max context, BF16 KV)* | — | **561,182 tokens** *(v2)*<br>597,328 *(12&#8209;05)* | Start-log readings of production configs |
+| **KV pool**<br>*(262,144 max context, BF16 KV)* | — | **584,403 tokens** *(v1)*<br>561,182 *(v2, rolled back)*<br>597,328 *(12&#8209;05)* | Start-log readings of production configs |
 
 Every number above was recounted from the raw run files.
 
 <details>
-<summary><strong>Step-time breakdown (9.7 → 7.4 ms) &amp; 35B vs 27B by prompt type (typev2)</strong></summary>
+<summary><strong>Step-time breakdown (9.7 → 7.5 ms) &amp; 35B vs 27B by prompt type (typev2)</strong></summary>
 
-![Qwen4-35B-A3B decode step time per patch stage and v2, 9.7 to 7.4 ms](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_step_time_by_stage_20261211.svg)
+![Qwen4-35B-A3B decode step time per patch stage: 9.7 to 7.5 ms (merged build, 2026-12-05); v2 7.4 ms, rolled back](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_step_time_by_stage_20261211.svg)
 
 Per-stream decode tok/s at 1 stream on the [`typev2`](skills/measurement/references/typev2-method.md) suite (2026-12-05 vs 2026-11-28, 2 repeats, temp 0):
 
@@ -218,16 +218,16 @@ v2 output is not bitwise identical to v1: top-20 decode logit KL is 4.4–4.7e-4
 | Path | Contents |
 |---|---|
 | [AGENTS.md](AGENTS.md) | Entry point for coding agents: guardrails, routes, writing rules |
-| [scripts/](scripts/) | apply.sh (zero-fuzz patcher on scratch copy first) and check-upstream.sh |
-| [skills/](skills/) | Agent skills: apply-patch-set, port-to-your-hardware, optimization-method, measurement, engine-internals |
-| [hardware/pcie-p2p.md](hardware/pcie-p2p.md) | PCIe P2P on GeForce RTX 3090 without NVLink:<br>PCIe switch, open kernel modules with P2P patch, measured gains, traps |
+| [scripts/](scripts/) | apply.sh (zero-fuzz patcher on scratch copy first)<br>and check-upstream.sh |
+| [skills/](skills/) | Agent skills: apply-patch-set, port-to-your-hardware,<br>optimization-method, measurement, engine-internals |
+| [hardware/pcie-p2p.md](hardware/pcie-p2p.md) | PCIe P2P on GeForce RTX 3090 without NVLink:<br>PCIe switch, open kernel modules with P2P patch,<br>measured gains, traps |
 | [qwen4-35b-a3b/vllm/pr71659-23ead69/](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 43 zero-fuzz patches on vLLM PR #71659 head 23ead69<br>(v1, E091, E059, v2 E100–E106), per-patch cards,<br>E059 direction file, and ext/meow_gdn_split source |
 | [qwen4-35b-a3b/lmcache/v0.5.6/](qwen4-35b-a3b/lmcache/v0.5.6/README.md) | 27B LMCache set (by relative path) + E041, E078, E084, E085 |
 | [qwen4-35b-a3b/results/](qwen4-35b-a3b/results/README.md) | 35B v2 vs v1 (replay, typev2, long prompts, CPU load),<br>baselines, step ladder, PLE FP8/BF16 &amp; NVMe/RAM, turns |
 | [qwen3.8-27b/vllm/v0.33.0/](qwen3.8-27b/vllm/v0.33.0/README.md) | 16 zero-fuzz vLLM 0.33.0 patches:<br>v1 (E003–E031), v2 (E042–E053), E058, E059 + direction file |
-| [qwen3.8-27b/lmcache/v0.5.6/](qwen3.8-27b/lmcache/v0.5.6/README.md) | 5 LMCache 0.5.6 patches (E014, E030, E033, E034, E062) + bitwise kv_probe test patch |
+| [qwen3.8-27b/lmcache/v0.5.6/](qwen3.8-27b/lmcache/v0.5.6/README.md) | 5 LMCache 0.5.6 patches (E014, E030, E033, E034, E062)<br>+ bitwise kv_probe test patch |
 | [qwen3.8-27b/vllm/v0.28.0/](qwen3.8-27b/vllm/v0.28.0/README.md) | Earlier vLLM 0.28.0 E003 patch, superseded by 0.33.0 |
-| [qwen3.8-27b/results/](qwen3.8-27b/results/README.md) | Every 27B experiment (adopted, dead, blocked, open) + [step-anatomy.md](qwen3.8-27b/results/step-anatomy.md) |
+| [qwen3.8-27b/results/](qwen3.8-27b/results/README.md) | Every 27B experiment (adopted, dead, blocked, open)<br>+ [step-anatomy.md](qwen3.8-27b/results/step-anatomy.md) |
 
 ## Scope & license
 
