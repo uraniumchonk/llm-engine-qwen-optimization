@@ -1,0 +1,95 @@
+From f79b4fe623ffd9b5dbcbe2a81fede9f9dc239c0c Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E106: fold a fitted low-rank correction into the pruned draft lm_head rows (VLLM_MEOW_HEAD_FIX)
+
+VLLM_MEOW_HEAD_FIX=<file.pt> with VLLM_MEOW_HEAD_FIX_MODE=fold: at load, the rows the pruned
+draft lm_head copy (E105c) is built from become W' = W + (W U) V^T before quantization, so the
+draft step runs no extra op. Only draft logits change; verification keeps the target's
+distribution. The fitted file is not part of this repo (card). Unset = the rows unchanged.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106 head fix.
+---
+ .../layers/quantization/online/lm_head.py     |  4 ++
+ .../quantization/online/meow_head_fix.py      | 57 +++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+ create mode 100644 vllm/model_executor/layers/quantization/online/meow_head_fix.py
+
+diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
+index c7026d7..64af506 100644
+--- a/vllm/model_executor/layers/quantization/online/lm_head.py
++++ b/vllm/model_executor/layers/quantization/online/lm_head.py
+@@ -274,6 +274,10 @@ def _quantize_copy(
+         from vllm.model_executor.layers.quantization.online import meow_prune
+ 
+         source, prune_map, per = meow_prune.pruned_weight(lm_head, prune)
++        # E106 VLLM_MEOW_HEAD_FIX: a fitted low-rank correction, folded into the kept rows.
++        from vllm.model_executor.layers.quantization.online import meow_head_fix
++
++        source = meow_head_fix.fold(source)
+         num_embeddings = org_vocab = per * lm_head.tp_size
+         padding = lm_head_padding_size(lm_head.tp_size)
+     with set_default_torch_dtype(dtype):
+diff --git a/vllm/model_executor/layers/quantization/online/meow_head_fix.py b/vllm/model_executor/layers/quantization/online/meow_head_fix.py
+new file mode 100644
+index 0000000..020f702
+--- /dev/null
++++ b/vllm/model_executor/layers/quantization/online/meow_head_fix.py
+@@ -0,0 +1,57 @@
++"""E106 VLLM_MEOW_HEAD_FIX=<file.pt>: a fitted low-rank correction folded into the pruned draft lm_head copy.
++
++The file is what our fitting script (not published) saves: a dict of fits, each with U and V of
++shape [1, d, r] for h' = h + U (V^T h), h the row the draft logits are computed from. VLLM_MEOW_HEAD_FIX_NAME picks the
++fit (default: the first in the file). The pruned draft lm_head copy is built from W' = W + (W U) V^T before it is
++quantized (lm_head.py _quantize_copy), so W' h = W h' and a draft step runs no extra op.
++
++Only the draft logits change: the next draft step's inputs keep the head's own rows, and verification keeps the
++target's distribution whatever the draft row is. A fit belongs to the pair (MTP module, draft vocabulary file) it was
++fitted on.
++
++Unset: the rows are returned as they are. VLLM_MEOW_HEAD_FIX_MODE other than fold (the test trees also had a mode that
++computed h' in the draft step) is refused, as is a file that does not fit the rows.
++"""
++
++import os
++
++import torch
++
++PATH = os.environ.get("VLLM_MEOW_HEAD_FIX")
++NAME = os.environ.get("VLLM_MEOW_HEAD_FIX_NAME", "")
++MODE = os.environ.get("VLLM_MEOW_HEAD_FIX_MODE", "fold")
++
++
++def _say(msg: str) -> None:
++    from vllm.logger import init_logger
++
++    init_logger(__name__).info("E106 HEAD-FIX %s", msg)
++
++
++def _read():
++    blob = torch.load(PATH, map_location="cpu", weights_only=True)
++    name = NAME or next(iter(blob))
++    U, V = blob[name]["U"], blob[name]["V"]
++    if U.dim() != 3 or U.shape != V.shape or U.shape[0] != 1:
++        raise ValueError(f"VLLM_MEOW_HEAD_FIX {PATH} fit {name}: U {tuple(U.shape)} V {tuple(V.shape)}, want [1, d, r]")
++    return name, U[0], V[0]
++
++
++def fold(rows: torch.Tensor) -> torch.Tensor:
++    """rows [n, d] of the draft lm_head copy before it is quantized -> the rows of W' (a new tensor, same dtype)."""
++    if not PATH:
++        return rows
++    if MODE != "fold":
++        raise ValueError(f"VLLM_MEOW_HEAD_FIX_MODE={MODE}: this tree folds only")
++    name, u, v = _read()
++    if u.shape[0] != rows.shape[1]:
++        raise ValueError(f"VLLM_MEOW_HEAD_FIX {PATH} fit {name}: width {u.shape[0]}, the rows have {rows.shape[1]}")
++    u = u.to(device=rows.device, dtype=torch.float32)
++    v = v.to(device=rows.device, dtype=torch.float32)
++    w = rows.float()
++    out = w + (w @ u) @ v.T
++    _say(
++        f"fold: fit {name} from {PATH}, rank {u.shape[1]}, rows {tuple(rows.shape)}, "
++        f"|dW|/|W| {float((out - w).norm() / w.norm()):.4f}"
++    )
++    return out.to(rows.dtype)

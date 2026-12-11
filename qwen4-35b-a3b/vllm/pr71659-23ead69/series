@@ -42,3 +42,6 @@ E105l-dense-e4-packing.patch
 E105m-hc-fused-mix.patch
 E105n-ar-combine.patch
 E106-cow-guard.patch
+E106-cow-guard-cached.patch
+E106c-qsa-sm86-tiles.patch
+E106-head-fix-fold.patch

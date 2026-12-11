@@ -56,11 +56,15 @@ our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcach
 | E105m | none (not imported) | no | new `model_executor/layers/meow_hc_fused.py` |
 | E105n | `VLLM_MEOW_AR_COMBINE=1`; `VLLM_MEOW_AR_COMBINE_CHECK=1` (test) | yes (AR+combine), since 2026-12-11 | new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`, `hyperconnection.py`, `fused_moe/runner/moe_runner.py` |
 | E106 | `VLLM_MEOW_COW_GUARD` (default on; `0` = upstream) | yes, since 2026-12-11 | `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`, `v1/core/single_type_kv_cache_manager.py` |
+| E106 (patch 44) | the same `VLLM_MEOW_COW_GUARD` | yes, since 2026-12-12 | `v1/core/block_pool.py`, `v1/core/single_type_kv_cache_manager.py` |
+| E106c | `VLLM_MEOW_QSA_SM86` (default `1`, sm_86 only; `0` = upstream table) | yes, since 2026-12-12 | `models/qwen4_exp/nvidia/ops/qsa.py` |
+| E106 head fix | `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c) | yes, with our fit file (not published), since 2026-12-12 | new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py` |
 
-With every switch unset, each patch except E065a, E065b, E105a and E106 runs the upstream code
-path. E065a changes one call so that it works with the merge base's library; E065b only adds the
-`dflash` method and its taps, which run only with a DFlash drafter; E105a changes the DFlash2
-probabilistic draft path only. E106 is on by default (`VLLM_MEOW_COW_GUARD=0` turns it off).
+With every switch unset, each patch except E065a, E065b, E105a, E106 and E106c runs the upstream
+code path. E065a changes one call so that it works with the merge base's library; E065b only adds
+the `dflash` method and its taps, which run only with a DFlash drafter; E105a changes the DFlash2
+probabilistic draft path only. E106 (patches 43 and 44) is on by default (`VLLM_MEOW_COW_GUARD=0`
+turns it off); E106c is on by default on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0` turns it off).
 
 2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05,
 back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live).
@@ -71,6 +75,13 @@ E106; E105b, E105d, E105e, E105j, E105l and E105m are research code that product
 (cards below say what each measured). v2 also changed the speculative config: MTP 4 drafts at 1–2
 requests and 2 from 3 up, probabilistic drafts, block verification
 ([model README](../../README.md#production-flags)).
+
+2026-12-12 (v2.1): production added this series' patches 44–46 on 2026-12-12 06:18 (v2 ran from
+2026-12-11 09:51 to then). They are the three engine commits on top of v2: the E106 completion
+(patch 44), E106c and the E106 head fix (cards under
+[Cards: v2.1](#cards-v21-patches-4446-in-production-since-2026-12-12)). The head fix runs with our
+fitted file, which is not published. Serving flags, model folder and the speculative config are
+v2's.
 
 Patch ids: E006a/b/c, E043–E047 and E058 are the Qwen3.8-27B patches of the same ids, ported
 (E065 was the port and bring-up of this model; its own two patches are E065a and E065b). E059 is
@@ -149,6 +160,17 @@ through a link in that cache folder.
     2026-12-05 rewrite. Our v2 tree still lacks E091 (it carries the `libcudart.so` link instead),
     and its unpublished E079 code is the other difference. `check-upstream.sh` 43 of 43 OK (33
     files created by the series).
+- 2026-12-12: patches 44–46 (E106 completion, E106c, E106 head fix), one per engine commit of our
+  v2.1 production tree, in commit order. Each commit's changes under `vllm/` applied with zero
+  fuzz to the 43-patch state; 4 comment lines that named our scripts, our project or a lab
+  suffix were rewritten.
+  - Check on clean 23ead69 files: `apply.sh --check` CLEAN (46 of 46), apply OK, then APPLIED;
+    the result equals the replay in all 85 files the series touches. In the five files of the
+    three commits, patches 44–46 change the 43-patch state exactly as the three commits changed
+    our v2 production tree into our v2.1 production tree, apart from the 4 rewritten lines; no
+    other file of the two production trees differs under `vllm/`. `check-upstream.sh` 46 of 46 OK
+    (34 files created by the series).
+  - The head fix's fitted file is part of our production tree and not of this folder (card).
 
 ## Cards
 
@@ -878,7 +900,8 @@ ms within a window). Whole-stack numbers against the previous production stack a
 ### E106 A prefix-cache hit ending inside a block taken in the same schedule call waits a step
 - Switch: `VLLM_MEOW_COW_GUARD`, default on; `0` = upstream.
 - Files: `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`,
-  `v1/core/single_type_kv_cache_manager.py`.
+  `v1/core/single_type_kv_cache_manager.py`; patch 44 (`E106-cow-guard-cached.patch`, 2026-12-12)
+  changes `block_pool.py` and a comment in `single_type_kv_cache_manager.py`.
 - Problem: two requests with a shared cached prefix that ends inside a block enter one schedule
   call. The first gets a copy-on-write block that is cached under its full-block hash at schedule
   time, before the step writes it; the second hits that block and queues a copy out of it. Both
@@ -887,11 +910,13 @@ ms within a window). Whole-stack numbers against the previous production stack a
   fills it: no assertion, unwritten slots in the second request's context.
 - Change: the block pool records the blocks taken since the schedule call began; a request whose
   partial hit ends in one of them reports more blocks than the pool has (the form of the existing
-  Mamba guard), so it waits one schedule call.
+  Mamba guard), so it waits one schedule call. Patch 44 (2026-12-12): the pool also records a
+  block when `BlockPool._insert_block_hash` gives it a prefix-cache entry (full-block hash,
+  partial entry, or the destination of `move_block_hashes`), whenever the block was taken.
 - Keep when porting: upstream vLLM PR #69899 ("Track unmaterialized blocks in BlockPool to prevent
-  same-step CoW hazards", merged 2026-12-10) fixes both forms; this patch is its deferral half,
-  without the marking at hash insertion (Known gap below). Use the upstream fix when your vLLM
-  has it.
+  same-step CoW hazards", merged 2026-12-10) fixes both forms; patch 43 is its deferral half, and
+  patch 44 adds its marking at hash insertion (patch 43 alone has the Known gap below). Use the
+  upstream fix when your vLLM has it.
 - Known gap (found 2026-12-11, after this card was first published): the guard marks a block
   when it is taken from the pool. With speculative decoding the scheduler asks for
   `num_lookahead_tokens` more slots, so a prefill chunk that ends on a block boundary also takes
@@ -902,6 +927,10 @@ ms within a window). Whole-stack numbers against the previous production stack a
   engines' logs (a week of v1, the first hour of v2). Upstream #69899 also marks a block when its
   hash is inserted, which covers it; the same addition on top of this patch (one line in
   `BlockPool._insert_block_hash`) passed our CPU checks and is not published yet.
+  Closed since 2026-12-12: that addition is patch 44 and runs in our production since
+  2026-12-12 06:18. On the CPU replay rig with the scripted third request, patch 43 alone copies
+  unwritten slots in the call that keys the block; with patch 44 the request waits one call
+  and copies from the written block.
 - Signs it is off or broken: with it off and two requests as above, the assertion above on both
   ranks.
 - Measured (2026-12-11):
@@ -914,4 +943,71 @@ ms within a window). Whole-stack numbers against the previous production stack a
     the assertion;
   - one request step 8.13–8.19 ms with the guard, 8.18 ms without (similar load).
 - Upstream status: fixed upstream by #69899; #67451 (open) proposes the same deferral.
+- Written by: Claude.
+
+## Cards: v2.1 (patches 44–46, in production since 2026-12-12)
+
+v2.1 is v2 plus these three patches, live since 2026-12-12 06:18 (the E106 completion of patch
+44 is in the E106 card above). Neither card below was timed alone in the engine; the three
+together against v2, in one test session on 2026-12-12 before the swap (sampled replay of 81 of
+our agent requests, v2's production flags in both arms plus the head-fix switches in the v2.1
+arm, KV pool 561,182 tokens in both):
+
+| Measure | v2 | v2.1 | Change<br>*(95% interval)* |
+|---|---:|---:|---|
+| Decode tok/s, 1 request | 399.4 | 408.2 | +2.2%<br>*(−0.4 to +4.9)* |
+| Decode step, 1 request | 8.110&nbsp;ms | 8.068&nbsp;ms | −0.5%<br>*(−0.8 to −0.2)* |
+| Decode tok/s per stream, 4 requests | 217.5 | 225.8 | +3.8%<br>*(+1.6 to +6.1)* |
+| Aggregate tok/s, 4 requests | 676.8 | 689.8 | +1.9%<br>*(one pass each)* |
+
+Intervals: paired by request, bootstrap over requests. The 1-request tok/s interval includes zero.
+0 errors in 81 requests in each of the four passes.
+
+### E106c Split-K tile table for the QSA attention kernel on sm_86
+- Switch: `VLLM_MEOW_QSA_SM86`, default `1`; `0` = the upstream table. Acts only on sm_86 GPUs
+  (RTX 3090 class).
+- Files: `models/qwen4_exp/nvidia/ops/qsa.py`.
+- Problem: the QSA kernel's tile choice (`_select_config`) has tables for sm_90, sm_100 and
+  sm_120; every other GPU gets the default table, tuned on GB300, which on sm_86 was slow at 5 to
+  24 rows (one row per query token here: one KV head per rank).
+- Change: `_select_sm86_config` returns (BLOCK_N, target splits, warps) for bf16 KV: 5–7 rows
+  (16, 32, 4), 8–11 rows (32, 16, 4), 12–24 rows (16, 16, 4), and (16, 1, 2) for prefill above
+  2,048 programs; every other row count and FP8 KV keep the default table.
+- Keep when porting: the table was swept for 8 query heads on one KV head per rank, head_dim 256,
+  bf16 KV, page 1088 and a selection width of 2051 (this model at TP2). Other shapes or GPUs need
+  their own sweep.
+- Signs it is off or broken: no log line. Replies are not bit-identical to the default table
+  (the fp32 sums run in another order).
+- Measured (2026-12-11, one RTX 3090, ten layers in one CUDA graph, 14K context, median µs per
+  call, default table → this one; from the patch's docstring): 5 rows 16.2 → 14.6, 10 rows
+  28.0 → 19.9, 12 rows 34.9 → 25.3, 24 rows 66.6 → 45.6, a 4,352-row prefill chunk 6.68 →
+  5.76 ms; 1 and 4 rows within 5%. Error against an fp32 reference: the same as the default
+  table's. FP8 KV not measured. In the engine only as part of v2.1 (table above).
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E106 head fix Fold a fitted low-rank correction into the pruned draft lm_head
+- Switch: `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (the only mode; any
+  other value stops the load); `VLLM_MEOW_HEAD_FIX_NAME` picks a fit in the file (default: the
+  first). Needs E105c's pruned draft head. Unset = the rows unchanged.
+- Files: new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py`.
+- Problem: the draft row the MTP head's output `h` gives through the draft lm_head differs from
+  the target's next-token distribution; every difference costs accepted drafts.
+- Change: the file holds a pair U, V of shape [1, d, r] for h' = h + U (Vᵀ h). At load, the rows
+  the pruned draft lm_head copy is quantized from become W' = W + (W U) Vᵀ, so W' h = W h' and a
+  draft step runs no extra op. Only draft logits change; verification keeps the target's
+  distribution.
+- The fitted file: ours is rank 16, one pair for all draft steps, made for one MTP module (the
+  production model folder's) and one draft token list (E105c's, not published). It is not
+  included here: it was fitted on captures of our own traffic. How such a file is fitted: run the
+  engine with a capture hook that saves, per verified draft row, `h` and the target's top
+  probabilities; train U and V on those rows with cross-entropy against the target row plus the
+  token-wise rejection of the engine's cut draft row, and score on requests held out from the fit.
+  The capture hook and the fitting script are not published.
+- Keep when porting: a fit belongs to the pair (MTP module, draft token list) it was fitted on; a
+  new token list or new MTP weights need a new fit. The file is loaded with `weights_only=True`.
+- Signs it is off or broken: one line per TP rank, "E106 HEAD-FIX fold: fit <name> from <path>,
+  rank <r>, rows (<n>, <d>), |dW|/|W| <x>"; a file whose width differs from the rows stops the load.
+- Measured: not timed alone in the engine; in the engine only as part of v2.1 (table above).
+- Upstream status: not proposed.
 - Written by: Claude.

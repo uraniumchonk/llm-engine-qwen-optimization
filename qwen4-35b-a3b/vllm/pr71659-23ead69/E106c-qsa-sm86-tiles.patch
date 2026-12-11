@@ -1,0 +1,75 @@
+From 4a0e3f3123b0448809efb86c6f77e83d9eea66f8 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E106c: sm_86 split-K tile table for the QSA attention kernel (VLLM_MEOW_QSA_SM86, default 1)
+
+On sm_86 (RTX 3090) with bf16 KV: 5-7 rows (16, 32, 4), 8-11 rows (32, 16, 4), 12-24 rows
+(16, 16, 4), prefill (16, 1, 2) as (BLOCK_N, target splits, warps); other row counts, other
+GPUs and FP8 KV keep the default table. Not bit-identical to the default table (another fp32
+accumulation order). VLLM_MEOW_QSA_SM86=0 = upstream table.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106c.
+---
+ vllm/models/qwen4_exp/nvidia/ops/qsa.py | 42 ++++++++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+index 725527a..ef1cc16 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -67,6 +67,39 @@ def _is_sm80() -> bool:
+     return current_platform.get_device_capability() == (8, 0)
+ 
+ 
++@lru_cache(maxsize=1)
++def _is_sm86() -> bool:
++    """True on sm_86 (RTX 3090/A6000) with VLLM_MEOW_QSA_SM86 (default 1): selects _select_sm86_config."""
++    import os
++
++    return (
++        os.environ.get("VLLM_MEOW_QSA_SM86", "1") == "1"
++        and current_platform.get_device_capability() == (8, 6)
++    )
++
++
++def _select_sm86_config(
++    base_programs: int, use_prefill_config: bool, is_fp8: bool
++) -> tuple[int, int, int] | None:
++    """E106c (our tile sweep, one RTX 3090, 2026-12-11): sm_86 tiles for 8 query heads on one KV
++    head per rank, head_dim 256, bf16 KV, page 1088, selection width 2051 (Qwen4-35B-A3B at TP2). Median us per call
++    of ten layers in one CUDA graph, 14K context, default table -> this one: 5 rows 16.2 -> 14.6, 10 rows 28.0 -> 19.9,
++    12 rows 34.9 -> 25.3, 24 rows 66.6 -> 45.6, a 4,352-row prefill chunk 6.68 -> 5.76 ms; 1 and 4 rows within 5%, so
++    they and every other region keep the default table (None). Not bit-identical to the default table (another fp32
++    accumulation order); the error against an fp32 reference is the same. FP8 KV was not measured: default."""
++    if is_fp8:
++        return None
++    if base_programs > 2048:
++        return (16, 1, 2) if use_prefill_config else None
++    if 5 <= base_programs <= 7:
++        return 16, 32, 4
++    if 8 <= base_programs <= 11:
++        return 32, 16, 4
++    if 12 <= base_programs <= 24:
++        return 16, 16, 4
++    return None
++
++
+ @lru_cache(maxsize=1)
+ def _is_sm90() -> bool:
+     """True on sm_90 (H100/H200/H20): selects the sm_90 tuning table."""
+@@ -670,7 +703,14 @@ def _select_config(
+     _select_sm100_config.
+     """
+     base_programs = num_rows * num_kv_heads
+-    if _is_sm120():
++    sm86 = (
++        _select_sm86_config(base_programs, use_prefill_config, is_fp8)
++        if _is_sm86()
++        else None
++    )
++    if sm86 is not None:
++        BLOCK_N, target_splits, num_warps = sm86
++    elif _is_sm120():
+         BLOCK_N, target_splits, num_warps = _select_sm120_config(
+             base_programs, use_prefill_config, is_fp8
+         )

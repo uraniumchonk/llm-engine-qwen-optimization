@@ -1,0 +1,77 @@
+From b8223662d1daa85f22aeca9a827a101fe9603198 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E106: the copy-on-write guard also records a block when it is given a prefix-cache entry
+
+Completes patch 43. A prefill chunk that ends on a block boundary is allocated with
+num_lookahead_tokens more slots, so the next block is taken one schedule call before the chunk
+that fills it and keys it under its full-block hash. BlockPool._insert_block_hash now records
+the block as well (full-block hash, partial entry, destination of move_block_hashes), the set
+upstream vLLM PR #69899 keeps, so a hit that ends inside it in the keying call waits a step.
+Same switch: VLLM_MEOW_COW_GUARD, default on; 0 = upstream.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106.
+---
+ vllm/v1/core/block_pool.py                   | 21 ++++++++++++++------
+ vllm/v1/core/single_type_kv_cache_manager.py |  3 ++-
+ 2 files changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index 6a020c3..0893e89 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -179,18 +179,22 @@ class BlockPool:
+         # is on, so `free_blocks` pays one dict truth test.
+         self._deprioritize_when_freed: dict[int, Any] = {}
+         # E106 (VLLM_MEOW_COW_GUARD, default on; 0 turns it off): ids of the
+-        # blocks taken from the pool since `new_step_starts`, i.e. in the
+-        # current schedule call. Such a block is filled by the step being
+-        # scheduled, and that step's copy-on-write copies run before it: a
+-        # prefix-cache hit that ends inside one waits for the next step
+-        # (`SingleTypeKVCacheManager.get_num_blocks_to_allocate`).
++        # blocks taken from the pool or given a prefix-cache entry since
++        # `new_step_starts`, i.e. in the current schedule call. Such a block is
++        # filled by the step being scheduled, and that step's copy-on-write
++        # copies run before it: a prefix-cache hit that ends inside one waits
++        # for the next step (`SingleTypeKVCacheManager.get_num_blocks_to_allocate`).
++        # Both sources are needed: a chunk that ends on a block boundary is
++        # allocated with `num_lookahead_tokens` more slots, so the next block is
++        # taken one call before the chunk that fills it and caches it
++        # (`_insert_block_hash`).
+         self._record_step_new_blocks = (
+             os.environ.get("VLLM_MEOW_COW_GUARD", "1") != "0"
+         )
+         self.step_new_block_ids: set[int] = set()
+ 
+     def new_step_starts(self) -> None:
+-        """A schedule call starts: forget the blocks taken in the last one."""
++        """A schedule call starts: forget the blocks taken or cached in the last one."""
+         if self.step_new_block_ids:
+             self.step_new_block_ids.clear()
+ 
+@@ -681,6 +685,11 @@ class BlockPool:
+                 block_hash_with_group_id
+             )
+         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
++        if self._record_step_new_blocks:
++            # E106: the block becomes reachable by a prefix-cache lookup in
++            # this schedule call (full-block hash, partial entry, or the
++            # destination of `move_block_hashes`), whenever it was taken.
++            self.step_new_block_ids.add(block.block_id)
+ 
+     def move_block_hashes(
+         self,
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 0a1124a..eab1d3f 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -380,7 +380,8 @@ class SingleTypeKVCacheManager(ABC):
+             if new_computed_blocks[-1].block_id in self.block_pool.step_new_block_ids:
+                 # E106 (VLLM_MEOW_COW_GUARD): the hit ends inside a block that an
+                 # earlier request of this same schedule call took from the pool
+-                # (its CoW destination or a new block, cached under its
++                # or cached (its CoW destination, a new block, or a block that
++                # a lookahead allocation took a call earlier; cached under its
+                 # full-block hash before the step runs). The CoW copy out of it
+                 # would run before the step that fills it, and with a CoW
+                 # destination as its source the worker's one-kernel copy asserts
