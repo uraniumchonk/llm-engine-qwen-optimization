@@ -99,7 +99,7 @@ Full breakdowns and raw-file basis: [`results/README.md`](results/README.md).
 ```bash
 --tensor-parallel-size 2 \
 --max-model-len 262144 \
---gpu-memory-utilization 0.92 \
+--gpu-memory-utilization 0.906 \
 --max-num-seqs 8 \
 --max-num-batched-tokens 4352 \
 --engram-config.disk_offload true \
@@ -183,6 +183,9 @@ VLLM_MEOW_MOE_FUSED_V4=32                       # E100
 # v2.1 (2026-12-12): draft-head correction; E106c is on by default on sm_86 (VLLM_MEOW_QSA_SM86=0 turns it off)
 VLLM_MEOW_HEAD_FIX=<your fitted .pt>            # E106 head fix (ours is not published; card)
 VLLM_MEOW_HEAD_FIX_MODE=fold                    # E106 head fix
+
+# 2026-12-12 07:46: QSA prefill workspace (upstream, default 512), with utilization 0.906
+VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128
 ```
 
 **LMCache server process:**
@@ -202,10 +205,14 @@ LMCACHE_MEOW_SYNC_EVICT=1
 
 ### Before you change these for your machine
 
-What we measured on this rig for the settings readers change first (2026-12-04 to 12-11):
+What we measured on this rig for the settings readers change first (2026-12-04 to 12-12):
 
 - **P2P and the PCIe all-reduce:** These cards have no NVLink bridge and run P2P over a PCIe switch. On the PR tree without our patches (MTP 1, one run per level), FlashInfer PCIe IPC all-reduce beat `NCCL_P2P_DISABLE=1` + `--disable-custom-all-reduce` by 10–15% at 1 req and 12.5–30.7% at 4/6/12/16/24 req (54.6% at 8, where P2P-off dipped below its 6-req level). Run `nvidia-smi topo -p2p r` before disabling either; setup: [`hardware/pcie-p2p.md`](../hardware/pcie-p2p.md).
 - **KV cache dtype:** FP8 KV grew the pool from 343,188 to 563,055 tokens but ran 5.6–8.8% slower at 1–8 requests ([results](results/README.md#speed-against-the-baselines-2026-12-05-one-window-one-run-per-level)); we run BF16 KV.
+- **QSA prefill workspace on 24 GB cards:** a 512 MiB one-block request in every prefill call ended the engine when 317–358 MiB were free; since 2026-12-12 we run `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128` with utilization 0.906.
+  - *Failure:* each prefill call of a QSA layer asks for the indexer's logits budget (512 MiB by default) as one block. At utilization 0.92 that request failed once in production (2026-12-06, a prompt near the context limit) and in nine test runs.
+  - *Why both settings:* the start-up memory profile touches the same budget, so 128 MiB alone hands the space to the KV pool (561,182 → 587,396 tokens at 0.92). With 0.906 the pool stays at 561,182 tokens and about 0.3 GiB more per card stays free; the failing case then ran 10 of 10 times.
+  - *Cost:* prefill of a 254K-token prompt 9,518 / 9,445 / 9,414 → 9,353 / 9,346 / 9,341 tok/s (three runs each, −1.2%); a 16K prompt 10,782 vs 10,770 tok/s.
 - **MTP depth:**
   - *Original weights (2026-12-04, PR tree + E045–E047/E058/E066, one run/level):* MTP 3 ran 224.99 / 350.15 / 611.56 / 852.87 tok/s vs MTP 2's 232.18 / 372.75 / 635.00 / 1,001.93 at 1/2/4/8 req. Depths 5–8 hit an upstream assert on the QSA draft-token ring (vLLM #54552, fix PR #54912, open on 2026-12-05).
   - *Qwen 12-07 MTP weights (v1 → v2):* v1 ran 3 drafts at 1–2 req / 2 from 3 up; v2 runs 4 and 2 with probabilistic drafts. At 2 req with probabilistic drafts, 4 drafts were no faster than 3 (2026-12-10 sampled replay, two interleaved runs: aggregate 285.8 / 274.5 tok/s with 3 drafts vs 279.2 / 270.1 with 4); v2 keeps 4 at 2 req. Temperature-0 requests lose ~10% with probabilistic drafts (E105g card).
