@@ -198,10 +198,10 @@ Ranges are the min–max of the named runs.
 |---|---|---|---|
 | **Agent-loop TTFT**<br>*(29.5K turns, fixed system & tools)* | p50 796&nbsp;ms<br>p90 1,247&nbsp;ms | **p50 230&nbsp;ms**<br>**p90 538&nbsp;ms** | **E031**: 64-token prefix hits inside 1,600-token hybrid blocks + CoW copy fix |
 | **Decode step**<br>*(1 req, greedy, short prompt, 6 runs)* | 25.11–26.03&nbsp;ms | **15.81–15.84&nbsp;ms** | • v1: E003, E005, E006a/b/c, E031, PCIe IPC *(18.25–18.31 ms)*<br>• v2: E042–E047, Triton GDN decode, E052, E053 |
-| **Decode step by context**<br>*(16K / 64K / 128K)* | 26.0 / 27.9 / 29.1&nbsp;ms | **16.6 / 18.1 / 20.1&nbsp;ms** | Same series |
+| **Decode step by context**<br>*(16K / 64K / 128K)* | 16K:&nbsp;26.0&nbsp;ms<br>64K:&nbsp;27.9&nbsp;ms<br>128K:&nbsp;29.1&nbsp;ms | **16K:&nbsp;16.6&nbsp;ms**<br>**64K:&nbsp;18.1&nbsp;ms**<br>**128K:&nbsp;20.1&nbsp;ms** | Same series |
 | **Decode tok/s per stream**<br>*(typev2, 6 types)* | 0.33.0, no patches | **+57–65%** *(1 stream)*<br>**+29–44%** *(4 streams)* | e.g., 1 stream:<br>numeric 312 → 507, code 269 → 434 tok/s |
-| **First token after prefix hit**<br>*(+50 tok on 16K / 64K / 128K)* | 166 / 940 / 562&nbsp;ms | **83 / 106 / 197&nbsp;ms** | • **E031**: 64-token hits<br>• **E047**: short-prefill kernel |
-| **GPU KV pool** | 393,229 tokens | **466,666 tokens**<br>*(+18.7%)* | **E005**: VLLM_KV_GROUP_SIZE=16 removes padding for 5 drafter layers |
+| **First token after prefix hit**<br>*(+50 tok on 16K / 64K / 128K)* | 16K:&nbsp;166&nbsp;ms<br>64K:&nbsp;940&nbsp;ms<br>128K:&nbsp;562&nbsp;ms | **16K:&nbsp;83&nbsp;ms**<br>**64K:&nbsp;106&nbsp;ms**<br>**128K:&nbsp;197&nbsp;ms** | • **E031**: 64-token hits<br>• **E047**: short-prefill kernel |
+| **GPU KV pool** | 393,229&nbsp;tokens | **466,666&nbsp;tokens**<br>*(+18.7%)* | **E005**: VLLM_KV_GROUP_SIZE=16 removes padding for 5 drafter layers |
 | **LMCache L2 disk use**<br>*(test workload)* | 11.30 GB | **6.39 GB**<br>*(−43%)* | **E014**: GDN & drafter states stored at checkpoints (K=4) |
 | **LMCache lookup latency**<br>*(4 parallel agent chains)* | 396.2&nbsp;ms | **30.7&nbsp;ms** | **E033**: skip locally held chunks, 5 ms lookup wait budget |
 | **LMCache L1 under pressure**<br>*(1 GB L1, 4 chains)* | hits dropped to 0 twice | **no drops** | **E034**: synchronous eviction on allocation failure, reserve fallback |
