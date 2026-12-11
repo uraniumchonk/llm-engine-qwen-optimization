@@ -111,8 +111,8 @@ build it and does not copy it. A library rebuilt there loads; its sha256 differs
 the one our production process loads, and the rebuilt file was not run on a GPU
 (checked 2026-11-28).
 
-Qwen4-35B-A3B v2 (2026-12-11; rolled back in our production the same day, its sampling path is
-being checked: status line of the model README): the switches and the speculative config are in the
+Qwen4-35B-A3B v2 (2026-12-11; in our production since 09:51): the switches and the
+speculative config are in the
 [model README](../../qwen4-35b-a3b/README.md#production-flags). Two of them need a file first:
 - `VLLM_MEOW_GDN_SPLIT=1` (E105f) needs `_meow_gdn_split.so` in the patched tree. Build it with
   the engine's python: `CUDA_HOME=<toolkit> <venv>/bin/python

@@ -17,10 +17,13 @@ Conventions on this page:
 
 ## v2 against v1 (2026-12-11, one window)
 
-- **v1** (production since 2026-12-05): 27 patches; MTP 3 greedy drafts at 1–2 requests and 2 from 3 up, local argmax.
-- **v2** (in production 2026-12-11 06:05–07:54, then rolled back after a report of broken replies; its sampling path is being checked): 43 patches (switches in [model README](../README.md#production-environment-switches)); MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
-- **Provisional:** sampled-traffic gains (replay, long prompts) are provisional: they rest on accepted tokens per step, which the pending check of the sampling path could lower; step time and temperature-0 results do not depend on it.
-- **Window:** 2026-12-11 06:15–06:45, both on the production model folder (Qwen's 2026-12-07 MTP weights), v1 first then v2, each a fresh engine with the same test LMCache server pair and no unpublished code switched on. **One run per version.** Usual background load: 1-minute load about 8–18.
+- **v1** (production 2026-12-05 to 12-11, the previous build): 27 patches; MTP 3 greedy drafts at 1–2 requests and 2 from 3 up, local argmax.
+- **v2** (production since 2026-12-11 09:51): 43 patches (switches in [model README](../README.md#production-environment-switches)); MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
+- **First v2 run:** 2026-12-11 06:05–07:54, rolled back to v1 after broken replies. The cause was the prefix cache, not v2's decoding or sampling:
+  - The cached recurrent state (GDN and PLE state pages) is laid out by the draft count (3 in v1, 4 in v2). LMCache's object key does not carry that layout, and both builds read one store, so each build restored state the other had written.
+  - In a test window a build restoring the other build's cached state gave broken first replies; on its own cache, none in 40.
+  - The store is now emptied at every switch between builds; v2 went live again on an empty store.
+- **Window:** 2026-12-11 06:15–06:45, both on the production model folder (Qwen's 2026-12-07 MTP weights), v1 first then v2, each a fresh engine with the same test LMCache server pair (emptied before each arm) and no unpublished code switched on. **One run per version.** Usual background load: 1-minute load about 8–18.
 
 ### Sampled replay of our own traffic
 

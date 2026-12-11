@@ -40,30 +40,32 @@ our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcach
 | E084 | `VLLM_MEOW_KV_EVICT_STORED=1` (B3, with LMCache's `LMCACHE_MEOW_EVICT_STORED=1`), `VLLM_MEOW_KV_B4=1` (B4) | yes (both) | new `meow_b4.py`, 15 files under `v1/core/`, `v1/attention/backends/`, `v1/worker/gpu/`, `model_executor/layers/mamba/`, `third_party/flash_linear_attention/ops/`, `models/qwen4_exp/*/ple_layer.py` |
 | E091 | with E070; `VLLM_MEOW_MOE_FUSED_STRICT=1` (optional) | no (our production build has the `libcudart.so` link E091 makes unnecessary) | `fused_moe/meow_moefuse.py` |
 | E059 | `VLLM_MEOW_ABL_VEC=<direction .safetensors>`, then `vllm_xargs {"meow_abl": a}` per request | the same mode, through our unpublished E079 code (second model name, a = 1.5) | new `meow_abl.py`, `envs.py`, `models/qwen4_exp/nvidia/model.py`, `v1/engine/input_processor.py`, `v1/worker/gpu/model_runner.py`; direction file in [`directions/`](directions/) |
-| E100 | `VLLM_MEOW_MOE_FUSED_V4=<bit mask>` (with E070, E074, E081; we use 32) | yes (32), 2026-12-11 06:05–07:54 only (v2 rolled back) | `meow_moefuse.cu`, `meow_moefuse.py` |
+| E100 | `VLLM_MEOW_MOE_FUSED_V4=<bit mask>` (with E070, E074, E081; we use 32) | yes (32), since 2026-12-11 | `meow_moefuse.cu`, `meow_moefuse.py` |
 | E105a | none (DFlash2 probabilistic drafts only) | in the tree; production drafts with MTP | `v1/worker/gpu/spec_decode/dflash2/speculator.py` |
 | E105b | `VLLM_MEOW_DRAFT_CONF_LOG=<path>`, `VLLM_MEOW_DCUT=<table.json>` (DFlash2), `VLLM_MEOW_DCUT_GDN=1` | no (research tools) | new `meow_conf_log.py`, new `meow_dcut.py`, new `mamba/gdn/meow_gdn_skip.py`, `qwen_gdn_linear_attn.py`, `model_runner.py`, `spec_decode/speculator.py`, `dflash2/speculator.py`, `rejection_sampler.py` |
-| E105c | `VLLM_MEOW_DRAFT_VOCAB=<ids.json>` | yes, 2026-12-11 06:05–07:54 only (v2 rolled back) | new `quantization/online/meow_prune.py`, `quantization/online/lm_head.py`, `logits_processor.py`, `spec_decode/dflash/utils.py`, `spec_decode/eagle/utils.py` |
+| E105c | `VLLM_MEOW_DRAFT_VOCAB=<ids.json>` | yes, since 2026-12-11 | new `quantization/online/meow_prune.py`, `quantization/online/lm_head.py`, `logits_processor.py`, `spec_decode/dflash/utils.py`, `spec_decode/eagle/utils.py` |
 | E105d | `VLLM_MEOW_DRAFT_HEAD_QUANT=int8` (MTP), `VLLM_DFLASH_LM_HEAD_QUANT=int8` (DFlash2) | no | new `quantization/online/meow_int8_head.py`, `lm_head.py`, `dflash/utils.py`, `eagle/utils.py` |
 | E105e | with E067, DFlash2 drafter only | no (MTP is used) | `meow_dense_gemm_plans.py`, `model_executor/models/qwen3_dflash.py` |
-| E105f | `VLLM_MEOW_GDN_SPLIT=1`; needs `_meow_gdn_split.so` built from [`ext/meow_gdn_split/`](ext/meow_gdn_split/) | yes, 2026-12-11 06:05–07:54 only (v2 rolled back) | new `mamba/gdn/meow_gdn_split.py`, `qwen_gdn_linear_attn.py` |
-| E105g | `VLLM_MEOW_DRAFT_TRUNC=1`, `VLLM_MEOW_DRAFT_FASTPROB=2`, `VLLM_MEOW_DRAFT_TOPK=1`, `VLLM_MEOW_DRAFT_TRUNC_KMAX=<K>` (we use 32), with speculative-config `draft_sample_method: probabilistic` | yes, 2026-12-11 06:05–07:54 only (v2 rolled back) | new `spec_decode/meow_trunc.py`, new `meow_qrow.py`, new `meow_topk.py`, `spec_decode/speculator.py`, `model_runner.py` |
-| E105h | `VLLM_MEOW_EXACT_HEAD=1`; `VLLM_MEOW_HDUMP=<path>` (debug) | yes (exact head), 2026-12-11 06:05–07:54 only (v2 rolled back) | new `v1/worker/gpu/sample/meow_exact_head.py`, `model_runner.py` |
-| E105i | `VLLM_MEOW_MTP_FC_REPL=1` | yes, 2026-12-11 06:05–07:54 only (v2 rolled back) | `models/qwen4_exp/nvidia/mtp.py`, `meow_exact_head.py` |
+| E105f | `VLLM_MEOW_GDN_SPLIT=1`; needs `_meow_gdn_split.so` built from [`ext/meow_gdn_split/`](ext/meow_gdn_split/) | yes, since 2026-12-11 | new `mamba/gdn/meow_gdn_split.py`, `qwen_gdn_linear_attn.py` |
+| E105g | `VLLM_MEOW_DRAFT_TRUNC=1`, `VLLM_MEOW_DRAFT_FASTPROB=2`, `VLLM_MEOW_DRAFT_TOPK=1`, `VLLM_MEOW_DRAFT_TRUNC_KMAX=<K>` (we use 32), with speculative-config `draft_sample_method: probabilistic` | yes, since 2026-12-11 | new `spec_decode/meow_trunc.py`, new `meow_qrow.py`, new `meow_topk.py`, `spec_decode/speculator.py`, `model_runner.py` |
+| E105h | `VLLM_MEOW_EXACT_HEAD=1`; `VLLM_MEOW_HDUMP=<path>` (debug) | yes (exact head), since 2026-12-11 | new `v1/worker/gpu/sample/meow_exact_head.py`, `model_runner.py` |
+| E105i | `VLLM_MEOW_MTP_FC_REPL=1` | yes, since 2026-12-11 | `models/qwen4_exp/nvidia/mtp.py`, `meow_exact_head.py` |
 | E105j | `VLLM_MEOW_MTP_W8=1` (with E067) | no | `linear.py`, `meow_dense_gemm.py` |
-| E105k | `VLLM_MEOW_IPC_AG=1` | yes, 2026-12-11 06:05–07:54 only (v2 rolled back) | new `v1/worker/gpu/meow_ipc_ag.py`, `meow_tp_bcast.py`, `meow_exact_head.py`, `spec_decode/speculator.py`, `model_executor/warmup/kernel_warmup.py` |
+| E105k | `VLLM_MEOW_IPC_AG=1` | yes, since 2026-12-11 | new `v1/worker/gpu/meow_ipc_ag.py`, `meow_tp_bcast.py`, `meow_exact_head.py`, `spec_decode/speculator.py`, `model_executor/warmup/kernel_warmup.py` |
 | E105l | `VLLM_MEOW_DENSE_E4=1`, `VLLM_MEOW_DENSE_E4_DROP=1` (with E067) | no | new `model_executor/layers/meow_dense_e4.py`, `linear.py`, `meow_dense_gemm.py` |
 | E105m | none (not imported) | no | new `model_executor/layers/meow_hc_fused.py` |
-| E105n | `VLLM_MEOW_AR_COMBINE=1`; `VLLM_MEOW_AR_COMBINE_CHECK=1` (test) | yes (AR+combine), 2026-12-11 06:05–07:54 only (v2 rolled back) | new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`, `hyperconnection.py`, `fused_moe/runner/moe_runner.py` |
-| E106 | `VLLM_MEOW_COW_GUARD` (default on; `0` = upstream) | yes, 2026-12-11 06:05–07:54 only (v2 rolled back) | `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`, `v1/core/single_type_kv_cache_manager.py` |
+| E105n | `VLLM_MEOW_AR_COMBINE=1`; `VLLM_MEOW_AR_COMBINE_CHECK=1` (test) | yes (AR+combine), since 2026-12-11 | new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`, `hyperconnection.py`, `fused_moe/runner/moe_runner.py` |
+| E106 | `VLLM_MEOW_COW_GUARD` (default on; `0` = upstream) | yes, since 2026-12-11 | `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`, `v1/core/single_type_kv_cache_manager.py` |
 
 With every switch unset, each patch except E065a, E065b, E105a and E106 runs the upstream code
 path. E065a changes one call so that it works with the merge base's library; E065b only adds the
 `dflash` method and its taps, which run only with a DFlash drafter; E105a changes the DFlash2
 probabilistic draft path only. E106 is on by default (`VLLM_MEOW_COW_GUARD=0` turns it off).
 
-2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05 and
-back to patches 1–27 at 07:54, after a report of broken replies; the v2 sampling path is being checked.
+2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05,
+back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live).
+The broken replies came from LMCache state shared by the two builds, not from these patches
+(model README, first paragraph); the store is now emptied at every switch between builds.
 The v2 production switches are E100 (`=32`), E105c, E105f, E105g, E105h, E105i, E105k, E105n and
 E106; E105b, E105d, E105e, E105j, E105l and E105m are research code that production leaves off
 (cards below say what each measured). v2 also changed the speculative config: MTP 4 drafts at 1–2
@@ -632,7 +634,9 @@ models:
 - A client that reaches vLLM directly, past the proxy, can still send the flag; keep the vLLM
   port private.
 
-## Cards: v2 (patches 28–43, rolled back 2026-12-11)
+<a id="cards-v2-patches-2843-rolled-back-2026-12-11"></a>
+
+## Cards: v2 (patches 28–43, in production since 2026-12-11)
 
 Most numbers below come from one-request A/B runs in one window on 2026-12-10 and 2026-12-11: arms
 interleaved, the same engine flags apart from the switch under test, MTP with the 2026-12-07

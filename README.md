@@ -2,9 +2,9 @@
 
 vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwen models (Gated DeltaNet + attention) with speculative decoding on **2× RTX 3090 (PCIe peer-to-peer through a switch, no NVLink)**.
 
-> **Live in production (since 2026-12-05):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP with 3 greedy drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
+> **Live in production (since 2026-12-05; v2 since 2026-12-11):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP with 4 probabilistic drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
 >
-> **v2 status:** in production on 2026-12-11 from 06:05 to 07:54, then rolled back after a report of broken replies; live is v1 while the v2 sampling path is checked.
+> **v2 status:** live since 2026-12-11 09:51. Its first run that day (06:05 to 07:54) was rolled back after broken replies; the cause was the prefix cache, not v2's decoding: cached recurrent state is laid out by the draft count (3 in v1, 4 in v2) and the LMCache key does not carry it, so the two builds read each other's state. The store is now emptied at every switch between builds.
 
 [Qwen4-35B-A3B](#qwen4-35b-a3b) · [Other builds](#other-builds) · [Coding agent](#use-it-with-your-coding-agent) · [Findings & traps](#key-findings--traps) · [Previous stack (27B)](#previous-stack-qwen38-27b) · [Repo map](#whats-inside)
 
@@ -16,15 +16,15 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tables: [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md)
 
-![Qwen4-35B-A3B on 2x RTX 3090: upstream build without patches vs our patches, aggregate tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261211.svg)
+![Qwen4-35B-A3B on 2x RTX 3090: upstream build without patches vs our patches (v2, live), aggregate tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261211.svg)
 
 *Measured in two sessions (dates in the legend), same six prompts. All five arms: [throughput sweep](#throughput-sweep-upstream--v1--v2-temperature-0).*
 
 ### v2 against v1 (2026-12-11, same window)
 
-v2 (rolled back, status above) vs v1 (live), one run each on the same model folder and test LMCache pair, measured before the rollback. Sampled-traffic gains (replay, long prompts) are provisional: they rest on accepted tokens per step, which the pending check of the sampling path could lower; step time and temperature-0 results do not depend on it.
+v2 (live since 2026-12-11) vs v1 (previous build, 2026-12-05 to 12-11), one run each on the same model folder and test LMCache pair, each arm on its own freshly emptied test cache:
 
-| Workload | v1<br>*(live)* | v2<br>*(rolled back)* | Change |
+| Workload | v1<br>*(previous)* | v2<br>*(live)* | Change |
 |---|---:|---:|---:|
 | **Sampled replay (1 req)**<br>*(41 agent requests, own sampling)* | 339.7&nbsp;tok/s<br>*(8.56&nbsp;ms,<br>1.919 acc/step)* | **387.9&nbsp;tok/s**<br>*(8.24&nbsp;ms,<br>2.211 acc/step)* | **+14.2%** |
 | **Long prompts (1 req, sampled)**<br>*(16K–254K prompt × 1K–8K out)* | 300.0–379.4&nbsp;tok/s | **332.0–429.0&nbsp;tok/s** | **11 / 12 faster**<br>*(+1.5%–23.3%)* |
@@ -33,12 +33,14 @@ v2 (rolled back, status above) vs v1 (live), one run each on the same model fold
 | **KV pool**<br>*(production engine, 262K max len)* | 584,403 tokens | 561,182 tokens | −4.0% |
 
 - **Other `typev2` categories (aggregate, 1 / 4 / 8 streams):** `prose` +1% to +4%, `mixed` −1% to +5%; `chitchat` −9% to −12% and `realjob` −6% to +5% (cells for these two types moved up to ~30% between repeat runs in other windows, so one run does not separate builds).
-- **Per-lever breakdown:** [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md#v2-against-v1-2026-12-11-one-window).
+- **Per-lever breakdown (all lossless by construction):** [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md#v2-against-v1-2026-12-11-one-window).
 
 <details>
-<summary><strong>v1 vs v2 chart: output types (typev2, temperature 0)</strong></summary>
+<summary><strong>v1 vs v2 charts: output types (typev2) &amp; long prompts (16K–254K)</strong></summary>
 
 ![Qwen4-35B-A3B output types (typev2), v1 vs v2: decode tok/s at 1 request](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_typev2_v1_to_v2_20261211.svg)
+
+![Qwen4-35B-A3B long prompts, v1 vs v2: decode tok/s at 16K to 254K prompt tokens and 1K to 8K output tokens](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_long_prompts_v1_to_v2_20261211.svg)
 
 </details>
 
@@ -66,17 +68,17 @@ v2 (rolled back, status above) vs v1 (live), one run each on the same model fold
 
 | Metric | Before | After | Main drivers |
 |---|---|---|---|
-| **Decode step**<br>*(1 req, temp-0 sweep)* | 9.66&nbsp;ms<br>*(PR tree, MTP 1)* | **7.49&nbsp;ms** *(12&#8209;05, MTP 2)*<br>7.39&nbsp;ms *(v2, rolled back)* | • PCIe IPC all-reduce &amp; IPC all-gather (E105k, E105n)<br>• Async NVMe PLE overlap (E066, E072, E080)<br>• Small-M GEMM, exact &amp; pruned heads (E067, E071, E105c, E105h)<br>• Fused MoE rounds 1–4 (E070, E074, E081, E100) |
+| **Decode step**<br>*(1 req, temp-0 sweep)* | 9.66&nbsp;ms<br>*(PR tree, MTP 1)* | **7.39&nbsp;ms** *(v2, MTP 4)*<br>7.49&nbsp;ms *(12&#8209;05, MTP 2)* | • PCIe IPC all-reduce &amp; IPC all-gather (E105k, E105n)<br>• Async NVMe PLE overlap (E066, E072, E080)<br>• Small-M GEMM, exact &amp; pruned heads (E067, E071, E105c, E105h)<br>• Fused MoE rounds 1–4 (E070, E074, E081, E100) |
 | **Short agent turn TTFT**<br>*(128K cached history)* | +50: 121&nbsp;ms<br>+200: 295&nbsp;ms | **+50: 62–67&nbsp;ms**<br>**+200: 69–73&nbsp;ms** | • Lookup gate, in-block turn, tokenizer memo (E083)<br>• Prefill CUDA graph list |
 | **Concurrent LMCache restores**<br>*(6 agents × 140K, 36 restores)* | 2 of 36 failed | **0 of 36 failed** | • Retrieve relock (E085)<br>• kv_load_failure_policy: recompute |
-| **KV pool**<br>*(262,144 max context, BF16 KV)* | — | **584,403 tokens** *(v1)*<br>561,182 *(v2, rolled back)*<br>597,328 *(12&#8209;05)* | Start-log readings of production configs |
+| **KV pool**<br>*(262,144 max context, BF16 KV)* | — | **561,182 tokens** *(v2)*<br>584,403 *(v1)*<br>597,328 *(12&#8209;05)* | Start-log readings of production configs |
 
 Every number above was recounted from the raw run files.
 
 <details>
-<summary><strong>Step-time breakdown (9.7 → 7.5 ms) &amp; 35B vs 27B by prompt type (typev2)</strong></summary>
+<summary><strong>Step-time breakdown (9.7 → 7.4 ms) &amp; 35B vs 27B by prompt type (typev2)</strong></summary>
 
-![Qwen4-35B-A3B decode step time per patch stage: 9.7 to 7.5 ms (merged build, 2026-12-05); v2 7.4 ms, rolled back](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_step_time_by_stage_20261211.svg)
+![Qwen4-35B-A3B decode step time per patch stage: 9.7 to 7.4 ms (v2, live)](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_step_time_by_stage_20261211.svg)
 
 Per-stream decode tok/s at 1 stream on the [`typev2`](skills/measurement/references/typev2-method.md) suite (2026-12-05 vs 2026-11-28, 2 repeats, temp 0):
 
@@ -111,7 +113,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 
 | Build | GPUs | Model | Weights · KV | Drafter | 1 req | Our patches |
 |---|---|---|---|---|---:|---|
-| [This repo, live](#ob-ours-35b) | 2× 3090<br>*(PCIe, no NVLink)* | Qwen4&#8209;35B&#8209;A3B | W4A16 + FP8 PLE<br>BF16&nbsp;·&nbsp;584K | MTP 3<br>*(greedy)* | 322&nbsp;tok/s<br>*(temp&nbsp;0)* | — |
+| [This repo, live](#ob-ours-35b) | 2× 3090<br>*(PCIe, no NVLink)* | Qwen4&#8209;35B&#8209;A3B | W4A16 + FP8 PLE<br>BF16&nbsp;·&nbsp;561K | MTP 4<br>*(probabilistic)* | 340&nbsp;tok/s<br>*(temp&nbsp;0)* | — |
 | [This repo, previous](#ob-ours-27b) | 2× 3090<br>*(PCIe, no NVLink)* | Qwen3.8&#8209;27B | AWQ-INT4<br>FP8&nbsp;·&nbsp;467K | DFlash2 W4A16<br>*(K=7)* | 130–507<br>tok/s | — |
 | [TheInfamousJrod<br>27B, 4 GPUs](#ob-jrod-27b) | 4× 3090<br>*(2 NVLink pairs)* | Qwen3.8&#8209;27B | BF16<br>BF16&nbsp;·&nbsp;262K | DFlash2 Kapitsa<br>*(W4A16, k=11)* | 327&nbsp;tok/s | yes<br>*(8 patches)* |
 | [TheInfamousJrod<br>27B, 2 GPUs](#ob-jrod-27b) | 2× 3090<br>*(1 NVLink pair)* | Qwen3.8&#8209;27B | official FP8<br>BF16&nbsp;·&nbsp;131K | DFlash2 Kapitsa<br>*(W4A16, k=11)* | 330&nbsp;tok/s | yes<br>*(8 patches)* |
@@ -123,7 +125,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 <summary>Details and sources</summary>
 
 <a id="ob-ours-35b"></a>
-**This repo, live (Qwen4-35B-A3B, v1).** Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 [above](#qwen4-35b-a3b) (v1 column, one run; on our sampled traffic v1 decodes 340 tok/s at 1 request), KV pool from the production engine's start log. The 2026-12-05 stack read 597K and 282 tok/s with MTP 2 (one run per level); v2 (rolled back) read 561K and 340 tok/s. Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
+**This repo, live (Qwen4-35B-A3B, v2).** Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 [above](#qwen4-35b-a3b) (v2 column, one run; on our sampled traffic v2 decodes 388 tok/s at 1 request), KV pool from the production engine's start log. v1, the previous build, read 584K and 322 tok/s; the 2026-12-05 stack read 597K and 282 tok/s with MTP 2 (one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
 
 <a id="ob-ours-27b"></a>
 **This repo, previous (Qwen3.8-27B).** Range over the six `typev2` prompt types at 1 stream (prose 130, numeric 507); details [below](#previous-stack-qwen38-27b). Patch set: [`qwen3.8-27b/`](qwen3.8-27b/).
