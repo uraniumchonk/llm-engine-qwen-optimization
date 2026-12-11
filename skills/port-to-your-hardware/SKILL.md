@@ -104,7 +104,9 @@ outputs, so build yours from your traffic; E105g's `VLLM_MEOW_DRAFT_TRUNC_KMAX=3
 for requests with `top_k ≤ 32`; E105h applies only to steps whose rows sample from at most 20
 tokens; E105k and E105n need P2P between exactly two GPUs (TP2) and E105n the hyper-connection
 shape 4 × 2048 of this model. E106 is engine-core code and model-independent; on a vLLM with
-upstream PR #69899 drop it.
+upstream PR #69899 drop it (patches 43 and 44). E106c's tiles were swept for this model's QSA
+shape at TP2 on one RTX 3090: sweep again for other shapes or GPUs. The E106 head fix needs a
+file fitted for your MTP weights and token list (card).
 
 ## 3. Where to start, top down
 

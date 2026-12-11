@@ -93,7 +93,9 @@ are about to touch, then the layers directly above and below it.
    schedule time and runs before the step's forward, so a block taken in the same schedule
    call is not written yet when it is copied (E106, vLLM #69899). With speculative decoding the
    lookahead allocation also takes a block one call before the chunk that fills and keys it, so a
-   guard has to mark blocks when they are keyed as well as when they are taken.
+   guard has to mark blocks when they are keyed as well as when they are taken (E106 patch 44,
+   2026-12-12, v2.1). 2026-12-12 (v2.1): on sm_86 the QSA kernel falls back to a tile table tuned
+   on GB300; E106c gives 5–24 rows their own split-K tiles.
 
 ## Related
 

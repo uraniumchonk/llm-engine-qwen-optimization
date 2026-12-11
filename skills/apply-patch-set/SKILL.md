@@ -122,7 +122,13 @@ speculative config are in the
   build's.
 - `VLLM_MEOW_DRAFT_VOCAB=<ids.json>` (E105c) needs your own token list (card); ours is not
   published.
-- E106 is on without a switch (`VLLM_MEOW_COW_GUARD=0` turns it off).
+- E106 is on without a switch (`VLLM_MEOW_COW_GUARD=0` turns it off; patches 43 and 44).
+- E106c is on without a switch on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0` turns it off). Its tile
+  table sums in another order than the default, so outputs are not bit-identical to a tree
+  without it (2026-12-12, card).
+- The E106 head fix (`VLLM_MEOW_HEAD_FIX=<file>`, `VLLM_MEOW_HEAD_FIX_MODE=fold`) needs a fitted
+  file for your MTP weights and your E105c token list; ours is not published. Leave it unset
+  without one.
 
 - The target keeps `--attention-backend FLASHINFER`; only the drafter moves to Triton.
 - E014 without `--separate-object-groups` on the server reads the null block id as

@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B results
 
-Every number below was recounted from the raw result files of the run it names (sweep and bench JSON, Prometheus counters, engine and LMCache logs)—2026-12-05 for the initial tables, and 2026-12-11 for the v2 section (whole-stack tables from one 2026-12-11 window; lever rows from the 2026-12-10/11 windows named in the cards).
+Every number below was recounted from the raw result files of the run it names (sweep and bench JSON, Prometheus counters, engine and LMCache logs)—2026-12-05 for the initial tables, and 2026-12-11 for the v2 section (whole-stack tables from one 2026-12-11 window; lever rows from the 2026-12-10/11 windows named in the cards), and 2026-12-12 for the v2.1 section (replay records of one session).
 
 Rig and flags: [`qwen4-35b-a3b/README.md`](../README.md#test-rig) · Patch cards: [vLLM](../vllm/pr71659-23ead69/README.md) · [LMCache](../lmcache/v0.5.6/README.md)
 
@@ -15,10 +15,28 @@ Conventions on this page:
 
 ---
 
+## v2.1 against v2 (2026-12-12, one session)
+
+v2.1 (production since 2026-12-12 06:18) is v2 plus patches 44–46 ([cards](../vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)):
+
+- **Patches:** the E106 guard completed, E106c (sm_86 QSA tile table), the E106 head fix (a fitted correction folded into the draft lm_head; our fitted file is not published).
+- **Session:** both trees in one test session before the swap, with their production flags, KV pool 561,182 tokens; sampled replay of 81 of our agent requests (not published), at 1 request and then 4 at a time.
+- **Change:** paired by request, 95% bootstrap interval over requests.
+
+| Measure | v2 | v2.1 | Change |
+|---|---:|---:|---:|
+| **Decode tok/s, 1 req** | 399.4 | **408.2** | +2.2%<br>*(−0.4 to +4.9)* |
+| **Decode step, 1 req** | 8.110&nbsp;ms | **8.068&nbsp;ms** | −0.5%<br>*(−0.8 to −0.2)* |
+| **Per-stream decode tok/s, 4 req** | 217.5 | **225.8** | +3.8%<br>*(+1.6 to +6.1)* |
+| **Aggregate tok/s, 4 req** | 676.8 | **689.8** | +1.9%<br>*(one pass each)* |
+
+- The 1-request tok/s interval includes zero. 0 errors in 81 requests in each of the four passes.
+- One session, one pass per arm and level; the three patches were not timed one by one in the engine (cards).
+
 ## v2 against v1 (2026-12-11, one window)
 
 - **v1** (production 2026-12-05 to 12-11, the previous build): 27 patches; MTP 3 greedy drafts at 1–2 requests and 2 from 3 up, local argmax.
-- **v2** (production since 2026-12-11 09:51): 43 patches (switches in [model README](../README.md#production-environment-switches)); MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
+- **v2** (production 2026-12-11 09:51 to 2026-12-12 06:18, then [v2.1](#v21-against-v2-2026-12-12-one-session)): 43 patches (switches in [model README](../README.md#production-environment-switches)); MTP 4 probabilistic drafts at 1–2 requests and 2 from 3 up, block verification.
 - **First v2 run:** 2026-12-11 06:05–07:54, rolled back to v1 after broken replies. The cause was the prefix cache, not v2's decoding or sampling:
   - The cached recurrent state (GDN and PLE state pages) is laid out by the draft count (3 in v1, 4 in v2). LMCache's object key does not carry that layout, and both builds read one store, so each build restored state the other had written.
   - In a test window a build restoring the other build's cached state gave broken first replies; on its own cache, none in 40.
@@ -244,7 +262,8 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 | **E091** | E070 retried nvcc per layer after failed build | Fixed in series (12-05); prod build already has libcudart.so link | nvcc runs 41 → 1 on failing stub; E091 card |
 | **E100** | Fused MoE round 4: mf6_fused at M ≤ 8 | Bit 32 adopted (v2); bits 1, 2, 4, 8, 16, 64 not adopted | 40 layers M=1 ~−3%, M=4 −2.1% *(microbench)*; E100 card |
 | **E105** | DFlash2 vs MTP after lossless changes; levers found along the way | DFlash2 trails MTP 3.8–5.1% (not adopted)<br>Adopted (v2): E105c, f, g, h, i, k, n<br>Not adopted: E105b (tools), d, e, j, l, m | v2 levers table; cards |
-| **E106** | AssertionError: Chained block copies at 4 requests | Cause found (shared prefix ending mid-block in one schedule call); guard adopted (v2); a lookahead sub-case it misses was found the same day on the CPU rig (card, Known gap) | CPU replay 43 chains → 0; engine repro alive 10/10 with guard; E106 card |
+| **E106** | AssertionError: Chained block copies at 4 requests | Cause found (shared prefix ending mid-block in one schedule call); guard adopted (v2); a lookahead sub-case it missed, found the same day on the CPU rig, is closed by patch 44 (v2.1, 2026-12-12)<br>Head fix (fitted draft-row correction): adopted (v2.1) | CPU replay 43 chains → 0; engine repro alive 10/10 with guard; E106 card |
+| **E106c** | QSA attention tile table for sm_86 | Adopted (v2.1) | ten layers, 10 rows 28.0 → 19.9&nbsp;µs *(microbench)*; E106c card |
 
 ## Not tested
 
@@ -256,3 +275,4 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 - Long-context prefill and decode beyond the turn table and fill test (12-05 tree only; not on this page).
 - Output quality on task benchmarks (accuracy) for any patch; quality here is NLL and KL only.
 - **v2 (2026-12-11):** levers are lossless by construction (proposal changes under rejection sampling, bit-identical kernels, proven exact head); this page has no NLL or KL comparison for them. Also untested: E105c with a token list other than ours; E105f rebuilt from `ext/` on a GPU.
+- **v2.1 (2026-12-12):** no NLL or KL comparison either. E106c's tile table is not bit-identical to the default table (card: error against an fp32 reference the same); the head fix changes draft rows only.

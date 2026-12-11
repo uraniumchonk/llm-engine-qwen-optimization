@@ -17,7 +17,7 @@ one Qwen model at a time, plus the method we used to make and measure them.
 | Qwen3.8-27B (48 GDN + 16 attention layers), AWQ-INT4, DFlash2 drafter, 2× RTX 3090, TP2 | [qwen3.8-27b](qwen3.8-27b/README.md) | vLLM 0.33.0 | v1: E003, E005, E006a/b/c, E031; v2 adds E042–E047, E052, E053; E058; E059 (uncensored switch, with its direction file) | in our production since 2026-11-04 (E031 since 2026-11-13, v2 since 2026-11-28, E058 and E059 since 2026-11-29) |
 | | | LMCache 0.5.6 | E014, E030, E033, E034, E062 (+ kv_probe, test only) | in our production since 2026-11-04, with vLLM 0.33.0 (E030 and E033 since 2026-11-13, E034 since 2026-11-14, E062 since 2026-12-02) |
 | | | vLLM 0.28.0 | E003 | A/B tested 2026-11-03; superseded by 0.33.0 |
-| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP (v2: 4 probabilistic drafts at 1–2 requests, 2 from 3 up; v1: 3 greedy drafts at 1–2 requests), 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06); v2 (2026-12-11): E100, E105a–n, E106, research tools among them off | in our production since 2026-12-05, v2 since 2026-12-11 09:51 (a first v2 run, 06:05–07:54, was rolled back: v1 and v2 read each other's state from one LMCache store, whose key does not carry the draft count; the store is now emptied at every switch between builds) (the switches in its model README; production runs E059's mode through unpublished research code, E079) |
+| Qwen4-35B-A3B (MoE, 10 × (3 GDN + 1 QSA) layers, PLE n-gram table), W4A16 experts + FP8 PLE table, MTP (v2 and v2.1: 4 probabilistic drafts at 1–2 requests, 2 from 3 up; v1: 3 greedy drafts at 1–2 requests), 2× RTX 3090, TP2 | [qwen4-35b-a3b](qwen4-35b-a3b/README.md) | vLLM PR #71659 head 23ead69 | E065a, E065b; ports E006a/b/c, E043–E047, E058; E066–E075, E077, E080, E081, E083, E084; E091 (build fix, 2026-12-05; not in our production build); E059 (uncensored switch, with its direction file, 2026-12-06); v2 (2026-12-11): E100, E105a–n, E106, research tools among them off; v2.1 (2026-12-12): E106 completion, E106c, E106 head fix | in our production since 2026-12-05, v2 since 2026-12-11 09:51, v2.1 since 2026-12-12 06:18 (a first v2 run, 06:05–07:54, was rolled back: v1 and v2 read each other's state from one LMCache store, whose key does not carry the draft count; the store is now emptied at every switch between builds) (the switches in its model README; production runs E059's mode through unpublished research code, E079) |
 | | | LMCache 0.5.6 | the Qwen3.8-27B set + E041, E078, E084, E085 | in our production since 2026-12-05 |
 
 What the Qwen3.8-27B set did on our rig (one request, greedy; details in
@@ -40,7 +40,10 @@ vLLM and LMCache sets; decode step at one request 7.49 ms with MTP 2; KV pool 59
 262,144-token context limit. v2 against v1 (2026-12-11, one window, one run): sampled replay of our traffic at 1 request
 387.9 vs 339.7 decode tok/s (+14.2%), step 8.24 vs 8.56 ms; temperature-0 sweep at 1/2/4/8
 340.1 / 481.0 / 817.5 / 1,171.2 vs 322.3 / 488.5 / 781.1 / 1,171.2 (undersells v2, E105g card);
-KV pool 561,182 tokens (v1 584,403).
+KV pool 561,182 tokens (v1 584,403). v2.1 against v2 (2026-12-12, one session, sampled replay of
+81 requests): 408.2 vs 399.4 decode tok/s at 1 request (+2.2%, 95% interval −0.4% to +4.9%,
+includes zero), step 8.068 vs 8.110 ms; per stream at 4 requests 225.8 vs 217.5 (+3.8%,
++1.6% to +6.1%); 0 errors in 81 requests per pass.
 
 ## Guardrails
 
@@ -253,7 +256,10 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   (bit-identical rows) and every step pays the hooks' cost (card).
   2026-12-11, 35B v2 patches: unset means the upstream path for E100 and E105b–n; E105a changes
   the DFlash2 probabilistic draft path; E106 is on by default (`VLLM_MEOW_COW_GUARD=0` turns it
-  off). `VLLM_MEOW_GDN_SPLIT=1` (E105f) needs `_meow_gdn_split.so` built from
+  off).
+  2026-12-12, 35B v2.1 patches 44–46: E106c is on by default on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0`
+  turns it off); the E106 head fix runs only with `VLLM_MEOW_HEAD_FIX` set to a fitted file of your
+  own (ours is not published; card). `VLLM_MEOW_GDN_SPLIT=1` (E105f) needs `_meow_gdn_split.so` built from
   `qwen4-35b-a3b/vllm/pr71659-23ead69/ext/meow_gdn_split/` first; `VLLM_MEOW_DRAFT_VOCAB`
   (E105c) needs your own token list.
 
@@ -277,6 +283,12 @@ scripts/apply.sh qwen4-35b-a3b/vllm/pr71659-23ead69 /path/to/checkout --check  #
   six lines where v2 code read the unpublished E079 code (model README, "Checked on
   2026-12-11"). Research tools on that branch are published with their switches off. The v2
   levers are lossless by construction; each card names its exactness check.
+- 2026-12-12: the 35B v2.1 patches (E106 completion, E106c, E106 head fix) added as patches 44–46
+  (`apply.sh --check` CLEAN 46/46, `check-upstream.sh` 46/46). They change the 43-patch tree
+  exactly as our three v2.1 production commits changed our v2 production tree, apart from 4
+  rewritten comment lines. Not lossless in the same sense: E106c's tile table sums in another
+  order than the default table, so outputs are not bit-identical to v2 (its card); the head fix
+  changes draft rows only, under rejection sampling.
 - Every series applies with zero fuzz to its upstream tag (`check-upstream.sh`). The
   model README gives the date of the last check and whether the patched files equal the
   ones our production engine runs. Checked 2026-11-07: vLLM 0.33.0 wheel, 7 files;

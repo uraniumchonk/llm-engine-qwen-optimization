@@ -54,11 +54,11 @@ our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcach
 | E105k | `VLLM_MEOW_IPC_AG=1` | yes, since 2026-12-11 | new `v1/worker/gpu/meow_ipc_ag.py`, `meow_tp_bcast.py`, `meow_exact_head.py`, `spec_decode/speculator.py`, `model_executor/warmup/kernel_warmup.py` |
 | E105l | `VLLM_MEOW_DENSE_E4=1`, `VLLM_MEOW_DENSE_E4_DROP=1` (with E067) | no | new `model_executor/layers/meow_dense_e4.py`, `linear.py`, `meow_dense_gemm.py` |
 | E105m | none (not imported) | no | new `model_executor/layers/meow_hc_fused.py` |
-| E105n | `VLLM_MEOW_AR_COMBINE=1`; `VLLM_MEOW_AR_COMBINE_CHECK=1` (test) | yes (AR+combine), since 2026-12-11 | new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`, `hyperconnection.py`, `fused_moe/runner/moe_runner.py` |
+| E105n | `VLLM_MEOW_AR_COMBINE=1`; `VLLM_MEOW_AR_COMBINE_CHECK=1` (test) | yes (AR+combine),<br>since 2026&#8209;12&#8209;11 | new `model_executor/layers/meow_ar_combine.py`, `models/qwen4_exp/nvidia/model.py`, `hyperconnection.py`, `fused_moe/runner/moe_runner.py` |
 | E106 | `VLLM_MEOW_COW_GUARD` (default on; `0` = upstream) | yes, since 2026-12-11 | `v1/core/block_pool.py`, `v1/core/kv_cache_coordinator.py`, `v1/core/single_type_kv_cache_manager.py` |
 | E106 (patch 44) | the same `VLLM_MEOW_COW_GUARD` | yes, since 2026-12-12 | `v1/core/block_pool.py`, `v1/core/single_type_kv_cache_manager.py` |
 | E106c | `VLLM_MEOW_QSA_SM86` (default `1`, sm_86 only; `0` = upstream table) | yes, since 2026-12-12 | `models/qwen4_exp/nvidia/ops/qsa.py` |
-| E106 head fix | `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c) | yes, with our fit file (not published), since 2026-12-12 | new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py` |
+| E106 head fix | `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c) | yes, since 2026&#8209;12&#8209;12<br>(our fit file, not published) | new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py` |
 
 With every switch unset, each patch except E065a, E065b, E105a, E106 and E106c runs the upstream
 code path. E065a changes one call so that it works with the merge base's library; E065b only adds
@@ -67,7 +67,8 @@ probabilistic draft path only. E106 (patches 43 and 44) is on by default (`VLLM_
 turns it off); E106c is on by default on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0` turns it off).
 
 2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05,
-back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live).
+back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live until
+v2.1 replaced it on 2026-12-12 06:18).
 The broken replies came from LMCache state shared by the two builds, not from these patches
 (model README, first paragraph); the store is now emptied at every switch between builds.
 The v2 production switches are E100 (`=32`), E105c, E105f, E105g, E105h, E105i, E105k, E105n and
@@ -927,7 +928,7 @@ ms within a window). Whole-stack numbers against the previous production stack a
   engines' logs (a week of v1, the first hour of v2). Upstream #69899 also marks a block when its
   hash is inserted, which covers it; the same addition on top of this patch (one line in
   `BlockPool._insert_block_hash`) passed our CPU checks and is not published yet.
-  Closed since 2026-12-12: that addition is patch 44 and runs in our production since
+- Gap closed (2026-12-12): that addition is patch 44 and runs in our production since
   2026-12-12 06:18. On the CPU replay rig with the scripted third request, patch 43 alone copies
   unwritten slots in the call that keys the block; with patch 44 the request waits one call
   and copies from the written block.
@@ -954,7 +955,7 @@ our agent requests, v2's production flags in both arms plus the head-fix switche
 arm, KV pool 561,182 tokens in both):
 
 | Measure | v2 | v2.1 | Change<br>*(95% interval)* |
-|---|---:|---:|---|
+|---|---:|---:|---:|
 | Decode tok/s, 1 request | 399.4 | 408.2 | +2.2%<br>*(−0.4 to +4.9)* |
 | Decode step, 1 request | 8.110&nbsp;ms | 8.068&nbsp;ms | −0.5%<br>*(−0.8 to −0.2)* |
 | Decode tok/s per stream, 4 requests | 217.5 | 225.8 | +3.8%<br>*(+1.6 to +6.1)* |
@@ -999,11 +1000,11 @@ Intervals: paired by request, bootstrap over requests. The 1-request tok/s inter
   distribution.
 - The fitted file: ours is rank 16, one pair for all draft steps, made for one MTP module (the
   production model folder's) and one draft token list (E105c's, not published). It is not
-  included here: it was fitted on captures of our own traffic. How such a file is fitted: run the
-  engine with a capture hook that saves, per verified draft row, `h` and the target's top
-  probabilities; train U and V on those rows with cross-entropy against the target row plus the
-  token-wise rejection of the engine's cut draft row, and score on requests held out from the fit.
-  The capture hook and the fitting script are not published.
+  included here: it was fitted on captures of our own traffic.
+- How such a file is fitted: run the engine with a capture hook that saves, per verified draft
+  row, `h` and the target's top probabilities; train U and V on those rows with cross-entropy
+  against the target row plus the token-wise rejection of the engine's cut draft row; score on
+  requests held out from the fit. Our capture hook and fitting script are not published.
 - Keep when porting: a fit belongs to the pair (MTP module, draft token list) it was fitted on; a
   new token list or new MTP weights need a new fit. The file is loaded with `weights_only=True`.
 - Signs it is off or broken: one line per TP rank, "E106 HEAD-FIX fold: fit <name> from <path>,

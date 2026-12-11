@@ -17,10 +17,14 @@ as a separate LMCache server for this model. Rig, flags and results: [model READ
 | E084 | `LMCACHE_MEOW_EVICT_STORED=1` (vLLM process) | yes | `integration/vllm/lmcache_mp_connector.py`, `vllm_multi_process_adapter.py` |
 | E085 | `LMCACHE_MEOW_RETRIEVE_RELOCK=1` (server) | yes | `v1/distributed/storage_manager.py`, `v1/multiprocess/modules/lmcache_driven_transfer.py` |
 
-Server flags we run: `--chunk-size 1088 --separate-object-groups --l1-size-gb 48
+Server flags we run: `--chunk-size 1088 --separate-object-groups --l1-size-gb 24
 --l2-store-policy default --l2-adapter nixl_store_dynamic` (POSIX, direct I/O, 600 GB). The vLLM
 side uses `LMCacheMPConnector` with `kv_load_failure_policy: recompute` (an upstream vLLM option;
 the default `fail` ends the request with an internal error when a retrieve fails).
+
+L1 is 24 GiB since 2026-12-12 (48 before): a full KV pool of the vLLM side (561,182 tokens) is
+12.5 GiB of cached attention objects, so 24 GiB holds it with room; a key read back from the NVMe
+tier costs a median 2.4 ms.
 
 Python: LMCache 0.5.6 declares `requires-python = ">=3.10,<3.14"` (0.5.7 is the first tag that
 allows 3.14). We build and run it with Python 3.12.3; the series is untested on later LMCache
