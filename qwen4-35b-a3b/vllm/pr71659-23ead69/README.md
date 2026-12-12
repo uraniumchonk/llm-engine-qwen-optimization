@@ -1038,8 +1038,8 @@ Intervals: paired by request, bootstrap over requests. The 1-request tok/s inter
   requests held out from the fit. Our capture hook and fitting script are not published.
 - Keep when porting: a fit belongs to the pair (MTP module, draft token list) it was fitted on; a
   new token list or new MTP weights need a new fit. The file is loaded with `weights_only=True`.
-- Signs it is off or broken: one line per TP rank, "E106 HEAD-FIX fold: fit <name> from <path>,
-  rank <r>, rows (<n>, <d>), |dW|/|W| <x>"; a file whose width differs from the rows stops the load.
+- Signs it is off or broken: one line per TP rank, `E106 HEAD-FIX fold: fit <name> from <path>,
+  rank <r>, rows (<n>, <d>), |dW|/|W| <x>`; a file whose width differs from the rows stops the load.
 - Measured: not timed alone in the engine; in the engine only as part of v2.1 (table above).
 - Upstream status: not proposed.
 - Written by: Claude.
@@ -1065,8 +1065,8 @@ start: 562,153 tokens (start-log reading; 561,182 on v2 and v2.1).
   life of the process. The normal path is unchanged.
 - Keep when porting: the guard is a fallback; size `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (and the
   memory utilization) so that the normal budget fits.
-- Signs it is off or broken: one warning line per device when it acts, "E106f QSA prefill
-  workspace: <n> MiB did not fit on <device>, trying <m> MiB (kept for the calls that follow)".
+- Signs it is off or broken: one warning line per device when it acts, `E106f QSA prefill
+  workspace: <n> MiB did not fit on <device>, trying <m> MiB (kept for the calls that follow)`.
   With it off and a budget that does not fit, `torch.OutOfMemoryError` ends the engine.
 - Measured (2026-12-12), one RTX 3090, inputs built as upstream's QSA reference test builds them;
   time of one call (one layer) after a warm call, by logits budget:
@@ -1127,9 +1127,9 @@ start: 562,153 tokens (start-log reading; 561,182 on v2 and v2.1).
   no in-block checkpoint (its next turn may recompute up to one block).
 - Keep when porting: on patches up to 46, apply patch 48, or leave `inblock` out of
   `VLLM_MEOW_TURN`.
-- Signs it is off or broken: when it acts (first 100 times, then every 100th), "E106g inblock:
+- Signs it is off or broken: when it acts (first 100 times, then every 100th), `E106g inblock:
   running request <id> chunk [a, b) advanced one token instead (the chunk would need the
-  checkpoint column of the block before it); N so far". Without it, the two errors above.
+  checkpoint column of the block before it); N so far`. Without it, the two errors above.
 - Measured (2026-12-12):
   - CPU, a model of the block tables driven by the real split, KV cache manager and worker
     checkpoint builder, every hashed block compared with the state of its position after every
