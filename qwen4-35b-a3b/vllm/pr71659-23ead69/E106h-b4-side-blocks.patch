@@ -1,0 +1,263 @@
+From 3f9abe5d1ce7aa4629bff920a4f6b70b6b8a88a1 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E106h: B4 side blocks only where the connector stores them, returned when stored
+
+With VLLM_MEOW_KV_B4=1 (patch E084) and a positive retention interval, every prefill chunk
+whose internal checkpoint lies inside a block takes one private side block in each Mamba
+state group and holds it until the request ends. LMCache with LMCACHE_MEOW_CKPT_K=k stores
+only every k-th block boundary and the prompt's last full block, so most of those blocks are
+written, never stored and held through the decode. Two switches, both unset by default
+(nothing changes without them):
+VLLM_MEOW_KV_B4_K=<k>: take a side block only for a boundary the connector stores.
+VLLM_MEOW_KV_B4_FREE=1: return a stored side block to the pool when the connector reports
+that state stored (E084's stored reports), in place of at the request's end; on only with
+B4, stored reports and a connector that pins the blocks its store ops read.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106h.
+---
+ vllm/meow_b4.py                              | 53 ++++++++++++++++++++
+ vllm/v1/core/sched/scheduler.py              | 50 +++++++++++++++++-
+ vllm/v1/core/single_type_kv_cache_manager.py | 52 +++++++++++++++++++
+ 3 files changed, 154 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/meow_b4.py b/vllm/meow_b4.py
+index fa8e848..035dcf0 100644
+--- a/vllm/meow_b4.py
++++ b/vllm/meow_b4.py
+@@ -19,6 +19,27 @@ delayed free), so nothing local can hit it.
+ 
+ The scheduler and the worker decide with the same rule, `boundary`, from the chunk's query
+ range and its internal checkpoint; the worker checks that the scheduler's E matches its own.
++
++E106h (VLLM_MEOW_KV_B4_K=<k>): a side block only for a boundary the connector stores. With a
++positive retention interval every prefill chunk has an internal checkpoint, so every chunk
++whose checkpoint is inside a block takes a side block in each Mamba group and holds it until
++the request ends: one KV block per group per chunk (four groups and 4352-token chunks: about
++one extra block per uncached prompt block, through the request's decode). LMCache with a
++checkpoint period (LMCACHE_MEOW_CKPT_K=k) stores the Mamba state of every k-th block boundary
++and of the prompt's last full block only, and drops the other positions from its store ops, so
++those side blocks are written and never read. With the switch the scheduler takes a side block
++only where `stored` holds; the worker exports what the scheduler sent, so nothing else
++changes. Unset or 0: every boundary, as before. A k that differs from the connector's changes
++which states reach it (fewer, or as before); it cannot make it store a wrong state.
++
++E106h (VLLM_MEOW_KV_B4_FREE=1): a side block the connector does store is returned to the pool
++when the connector reports that state stored, in place of at the request's end. The report is
++E084's (`take_stored_boundary_states`, VLLM_MEOW_KV_EVICT_STORED=1 with the connector's
++LMCACHE_MEOW_EVICT_STORED=1): it comes once every writer worker confirmed the store op that
++read the block, and nothing in vLLM reads a side block. The scheduler turns the switch on
++only for a connector that pins the blocks its store ops read (LMCache's
++LMCACHE_MEOW_OFFER_PIN=1): a pinned block is not handed out again before its op is settled,
++so a report cannot name a block that already belongs to another request.
+ """
+ from __future__ import annotations
+ 
+@@ -30,6 +51,38 @@ ON = os.environ.get("VLLM_MEOW_KV_B4", "0") == "1"
+ FLA_CHUNK = 64
+ 
+ 
++def _keep_k() -> int:
++    raw = os.environ.get("VLLM_MEOW_KV_B4_K", "").strip()
++    if not raw:
++        return 0
++    k = int(raw)
++    if k < 0:
++        raise ValueError(f"VLLM_MEOW_KV_B4_K must be >= 0, got {raw!r}")
++    return k
++
++
++# E106h: the connector's checkpoint period in blocks (B4 takes the connector's chunk to be the
++# Mamba block); 0 = it stores every block boundary.
++KEEP_K = _keep_k()
++# E106h: return a side block when the connector reports its state stored.
++FREE = os.environ.get("VLLM_MEOW_KV_B4_FREE", "0") == "1"
++
++
++def stored(
++    e: int, num_prompt_tokens: int | None, block_size: int, k: int | None = None
++) -> bool:
++    """E106h: whether a connector with checkpoint period `k` stores the state after `e`
++    tokens: every k-th block boundary, and the prompt's last full block (LMCache's rule for
++    LMCACHE_MEOW_CKPT_K: `_gdn_kept` in lmcache/integration/vllm/meow_checkpoint.py, with
++    the request's prompt length). True when `k` is 0 or the prompt length is not known.
++    """
++    if k is None:
++        k = KEEP_K
++    if k <= 0 or num_prompt_tokens is None:
++        return True
++    return (e // block_size) % k == 0 or e == num_prompt_tokens // block_size * block_size
++
++
+ def boundary(
+     query_start: int, query_end: int, checkpoint_position: int, block_size: int
+ ) -> int:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 92a3717..81bac22 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -503,6 +503,44 @@ class Scheduler(SchedulerInterface):
+             logger.info(
+                 "%s: %s", _meow_b4.describe(), "on" if self._meow_b4 else "off (no connector)"
+             )
++            if self._meow_b4 and _meow_b4.KEEP_K:
++                # E106h: the connector's own period, when it is LMCache in this process.
++                _lmc_k = os.environ.get("LMCACHE_MEOW_CKPT_K", "").strip()
++                logger.info(
++                    "E106h B4 keep rule (VLLM_MEOW_KV_B4_K=%d): a side block only for every "
++                    "%d-th block boundary and the prompt's last full block",
++                    _meow_b4.KEEP_K,
++                    _meow_b4.KEEP_K,
++                )
++                if _lmc_k != str(_meow_b4.KEEP_K):
++                    logger.warning(
++                        "E106h: VLLM_MEOW_KV_B4_K=%d but LMCACHE_MEOW_CKPT_K=%r: B4 exports "
++                        "other boundaries than the ones the connector stores",
++                        _meow_b4.KEEP_K,
++                        _lmc_k,
++                    )
++            if _meow_b4.FREE:
++                # E106h: needs E084's stored reports and a connector that pins what its
++                # store ops read (LMCache: `_e093_on`, LMCACHE_MEOW_OFFER_PIN=1).
++                _why = (
++                    "off (B4 is off)"
++                    if not self._meow_b4
++                    else "off (no stored reports: VLLM_MEOW_KV_EVICT_STORED=1 and a connector "
++                    "with take_stored_boundary_states)"
++                    if self._meow_take_stored_states is None
++                    else "off (the connector does not pin the blocks of its store ops)"
++                    if not getattr(self.connector, "_e093_on", False)
++                    else "on"
++                )
++                if _why == "on":
++                    for _m in self.kv_cache_manager.coordinator.single_type_managers:
++                        if isinstance(_m, MambaManager) and _m._meow_b4:
++                            _m._b4_free = True
++                logger.info(
++                    "E106h B4 free rule (VLLM_MEOW_KV_B4_FREE=1): a side block goes back to "
++                    "the pool when the connector reports its state stored: %s",
++                    _why,
++                )
+ 
+         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
+@@ -683,9 +721,19 @@ class Scheduler(SchedulerInterface):
+             if now - self._meow_b4_log_at >= 60.0:
+                 self._meow_b4_log_at = now
+                 logger.info(
+-                    "E084 B4 side exports=%d (last: E=%s)",
++                    "E084 B4 side exports=%d (last: E=%s)%s",
+                     self._meow_b4_count,
+                     sorted({e for e, _ in side.values()}),
++                    "; E106h side blocks not taken=%d, returned when stored=%d"
++                    % tuple(
++                        sum(
++                            getattr(_m, _name, 0)
++                            for _m in self.kv_cache_manager.coordinator.single_type_managers
++                        )
++                        for _name in ("_b4_not_taken", "_b4_freed")
++                    )
++                    if _meow_b4.KEEP_K or _meow_b4.FREE
++                    else "",
+                 )
+         return side or None
+ 
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 031cb42..a15f8c3 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2019,6 +2019,15 @@ class MambaManager(SingleTypeKVCacheManager):
+         self._b4_pending: dict[str, int] = {}
+         self._b4_side: dict[str, list[tuple[KVCacheBlock, int]]] = {}
+         self._b4_new: list[tuple[str, int, int]] = []
++        # E106h (VLLM_MEOW_KV_B4_K): the request's prompt length (from
++        # `remove_skipped_blocks`) for `_meow_b4.stored`, and the side blocks not taken.
++        self._b4_prompt_tokens: dict[str, int] = {}
++        self._b4_not_taken = 0
++        # E106h (VLLM_MEOW_KV_B4_FREE; the scheduler sets `_b4_free`): block id -> (request
++        # id, E) of the side blocks held, for `release_stored_states`; side blocks returned.
++        self._b4_free = False
++        self._b4_side_ids: dict[int, tuple[str, int]] = {}
++        self._b4_freed = 0
+ 
+     def add_local_computed_blocks(
+         self,
+@@ -2205,6 +2214,9 @@ class MambaManager(SingleTypeKVCacheManager):
+         processed_computed_tokens: int,
+         num_prompt_tokens: int | None = None,
+     ) -> None:
++        if _meow_b4.KEEP_K and self._meow_b4 and num_prompt_tokens is not None:
++            # E106h: `allocate_slots` calls this before it counts the step's blocks.
++            self._b4_prompt_tokens[request_id] = num_prompt_tokens
+         if self.keep_decode_resume_state and num_prompt_tokens is not None:
+             resume_idx = self._decode_resume_block_idx(
+                 request_id, processed_computed_tokens, num_prompt_tokens
+@@ -2393,6 +2405,13 @@ class MambaManager(SingleTypeKVCacheManager):
+                 if self._meow_b4
+                 else 0
+             )
++            # E106h: no side block for a boundary the connector does not store.
++            if b4_boundary and not _meow_b4.stored(
++                b4_boundary, self._b4_prompt_tokens.get(request_id), self.block_size
++            ):
++                b4_boundary = 0
++                if not apply_admission_cap:
++                    self._b4_not_taken += 1
+             if self._meow_b4 and not apply_admission_cap:
+                 if b4_boundary:
+                     self._b4_pending[request_id] = b4_boundary
+@@ -2566,6 +2585,7 @@ class MambaManager(SingleTypeKVCacheManager):
+                     # SchedulerOutput.meow_b4_side), never hashed, freed with the request.
+                     (side,) = self.block_pool.get_new_blocks(1)
+                     self._b4_side.setdefault(request_id, []).append((side, b4_boundary))
++                    self._b4_side_ids[side.block_id] = (request_id, b4_boundary)
+                     self._b4_new.append((request_id, b4_boundary, side.block_id))
+                     self._pending_boundary_state_offloads.append(
+                         (request_id, self.kv_cache_group_id, side, b4_boundary)
+@@ -2624,7 +2644,10 @@ class MambaManager(SingleTypeKVCacheManager):
+         # E084 B4: the side blocks follow the request's blocks (a connector's delayed free
+         # keeps them until its stores finish); a hand-off not yet sent is dropped.
+         self._b4_pending.pop(request_id, None)
++        self._b4_prompt_tokens.pop(request_id, None)
+         side = self._b4_side.pop(request_id, None)
++        for block, _ in side or ():
++            self._b4_side_ids.pop(block.block_id, None)
+         if self._b4_new:
+             self._b4_new = [e for e in self._b4_new if e[0] != request_id]
+         blocks = super().pop_blocks_for_free(request_id)
+@@ -2755,6 +2778,35 @@ class MambaManager(SingleTypeKVCacheManager):
+         if not self._meow_evict_stored:
+             return 0, 0, 0
+         pool = self.block_pool
++        if self._b4_free and self._b4_side_ids:
++            # E106h: a stored side block goes back to the pool now. The entry names the
++            # block and the boundary the connector was offered; a side block that has left
++            # its request (freed with it) is no longer listed here.
++            rest: list[tuple[int, int]] = []
++            done: list[KVCacheBlock] = []
++            for block_id, boundary_tokens in entries:
++                held = self._b4_side_ids.get(block_id)
++                side = self._b4_side.get(held[0]) if held is not None else None
++                idx = next(
++                    (
++                        i
++                        for i, (block, e) in enumerate(side or ())
++                        if block.block_id == block_id and e == boundary_tokens
++                    ),
++                    None,
++                )
++                if held is None or held[1] != boundary_tokens or idx is None:
++                    rest.append((block_id, boundary_tokens))
++                    continue
++                assert side is not None
++                done.append(side.pop(idx)[0])
++                del self._b4_side_ids[block_id]
++                if not side:
++                    del self._b4_side[held[0]]
++            if done:
++                pool.free_blocks(done)
++                self._b4_freed += len(done)
++            entries = rest
+         tips = self._tips
+         picked: list[KVCacheBlock] = []
+         ignored = 0

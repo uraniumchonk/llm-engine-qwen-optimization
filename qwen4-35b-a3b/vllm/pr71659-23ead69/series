@@ -47,3 +47,4 @@ E106c-qsa-sm86-tiles.patch
 E106-head-fix-fold.patch
 E106f-qsa-workspace-guard.patch
 E106g-inblock-running-chunk.patch
+E106h-b4-side-blocks.patch

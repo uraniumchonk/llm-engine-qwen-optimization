@@ -61,6 +61,7 @@ our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcach
 | E106 head fix | `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c) | yes, since 2026&#8209;12&#8209;12<br>(our fit file, not published) | new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py` |
 | E106f | `VLLM_MEOW_QSA_WS_GUARD` (default `1`; `0` = upstream's single request) | yes, since 2026-12-12 (acts only when the budget does not fit) | `models/qwen4_exp/nvidia/ops/qsa_indexer.py` |
 | E106g | none of its own: active when `VLLM_MEOW_TURN` contains `inblock` (E083) | yes, since 2026-12-12 | `meow_turn.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py` |
+| E106h | `VLLM_MEOW_KV_B4_K=<k>`, `VLLM_MEOW_KV_B4_FREE=1` (with E084's B4; both unset by default) | yes (`4` and `1`), since 2026-12-13 | `meow_b4.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py` |
 
 With every switch unset, each patch except E065a, E065b, E105a, E106, E106c and E106f runs the
 upstream code path. E065a changes one call so that it works with the merge base's library; E065b
@@ -68,7 +69,8 @@ only adds the `dflash` method and its taps, which run only with a DFlash drafter
 DFlash2 probabilistic draft path only. E106 (patches 43 and 44) is on by default
 (`VLLM_MEOW_COW_GUARD=0` turns it off); E106c is on by default on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0`
 turns it off); E106f is on by default and acts only when a QSA prefill logits budget does not fit
-(`VLLM_MEOW_QSA_WS_GUARD=0` turns it off). E106g runs only with E083's `inblock`.
+(`VLLM_MEOW_QSA_WS_GUARD=0` turns it off). E106g runs only with E083's `inblock`. E106h acts only
+with E084's B4 and its own switches set; with both unset nothing changes.
 
 2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05,
 back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live until
@@ -94,7 +96,15 @@ instead of ending the engine) and E106g (a running request's chunk never takes E
 checkpoint column; four engine exits in production that morning). Cards under
 [Cards: v2.2](#cards-v22-patches-4748-in-production-since-2026-12-12). Model folder, flags,
 environment and LMCache are v2.1's with the settings of 07:46; neither fix changes speed, and v2.2
-was not timed.
+was not timed. v2.2 ran until 2026-12-13 00:27.
+
+2026-12-13 (v2.3): production added this series' patch 49 on 2026-12-13 00:28. E106h limits
+E084's B4 side blocks to the boundaries LMCache stores and returns them to the pool once stored,
+so a request that computes its prompt holds about its prompt's KV blocks plus a fixed number
+instead of about twice its prompt's blocks. Card under
+[Cards: v2.3](#cards-v23-patch-49-in-production-since-2026-12-13). Model folder, flags, environment
+and LMCache are v2.2's plus the two switches `VLLM_MEOW_KV_B4_K=4` and `VLLM_MEOW_KV_B4_FREE=1`; no
+speed change is expected, and v2.3 was not timed.
 
 Patch ids: E006a/b/c, E043–E047 and E058 are the Qwen3.8-27B patches of the same ids, ported
 (E065 was the port and bring-up of this model; its own two patches are E065a and E065b). E059 is
@@ -195,6 +205,14 @@ through a link in that cache folder.
     our v2.1 production tree into our v2.2 production tree, apart from the 1 rewritten line; no
     other file of the two production trees differs under `vllm/`. `check-upstream.sh` 48 of 48 OK
     (34 files created by the series).
+- 2026-12-13: patch 49 (E106h) from the one engine commit of our v2.3 production tree on top of
+  v2.2; its test scripts (outside `vllm/`) are not published. Its changes under `vllm/` applied with
+  zero fuzz to the 48-patch state; no line was rewritten.
+  - Check on clean 23ead69 files: `apply.sh --check` CLEAN (49 of 49), apply OK, then APPLIED;
+    the result equals the replay in all 86 files the series touches. In the three files of the
+    commit, patch 49 changes the 48-patch state exactly as the commit changed our v2.2 production
+    tree into our v2.3 production tree; no other file of the two production trees differs under
+    `vllm/`. `check-upstream.sh` 49 of 49 OK (34 files created by the series).
 
 ## Cards
 
@@ -522,6 +540,8 @@ through a link in that cache folder.
 - Measured (2026-12-05, 140K and 180K unique-prefix agents, retention 4352): requests fully
   resident, control 3 / 2 → B3 4 / 3 (no failures). In the merged set the same test read 3 / 2.
   B4's restore length was not re-measured after its fix.
+- Side blocks: since patch 49, B4 can take its side blocks only where the connector stores them
+  and return them when stored ([E106h](#e106h-b4-side-blocks-only-where-the-connector-stores-them-returned-when-stored)).
 - Written by: Claude; outside review by DeepSeek V4.1 Flash and GLM 5.3 before merge.
 
 ### E091 Fused-MoE library: one build attempt per process, a versioned libcudart link
@@ -978,8 +998,8 @@ ms within a window). Whole-stack numbers against the previous production stack a
 
 ## Cards: v2.1 (patches 44–46, in production since 2026-12-12)
 
-v2.1 is v2 plus these three patches, in production since 2026-12-12 06:18 and kept in v2.2 (the
-v2.2 cards below; v2.2 was not timed). The E106 completion of patch
+v2.1 is v2 plus these three patches, in production since 2026-12-12 06:18 and kept in v2.2 and
+v2.3 (their cards below; neither was timed). The E106 completion of patch
 44 is in the E106 card above. Neither card below was timed alone in the engine; the three
 together against v2, in one test session on 2026-12-12 before the swap (sampled replay of 81 of
 our agent requests, v2's production flags in both arms plus the head-fix switches in the v2.1
@@ -1046,7 +1066,8 @@ Intervals: paired by request, bootstrap over requests. The 1-request tok/s inter
 
 ## Cards: v2.2 (patches 47–48, in production since 2026-12-12)
 
-v2.2 is v2.1 plus these two engine-exit fixes, in production since 2026-12-12 10:20. Model folder,
+v2.2 is v2.1 plus these two engine-exit fixes, in production since 2026-12-12 10:20 (v2.2 until
+2026-12-13 00:27; v2.3 keeps both). Model folder,
 flags, environment and LMCache are v2.1's with the settings of 07:46; the LMCache store was emptied
 at the switch, as at every switch between builds. Both fixes act only where v2.1 ended the engine,
 so no speed change is expected, and none was measured: v2.2 was not timed. KV pool at the v2.2
@@ -1152,4 +1173,117 @@ start: 562,153 tokens (start-log reading; 561,182 on v2 and v2.1).
   - E083's inblock regression script: 6 of 6 lines equal to the 2026-12-05 record.
 - Not verified: path 2 on a real engine (CPU only).
 - Upstream status: not proposed (E083's inblock is ours).
+- Written by: Claude.
+
+## Cards: v2.3 (patch 49, in production since 2026-12-13)
+
+v2.3 is v2.2 plus this patch, in production since 2026-12-13 00:28. Model folder, flags,
+environment and LMCache are v2.2's plus two switches, `VLLM_MEOW_KV_B4_K=4` and
+`VLLM_MEOW_KV_B4_FREE=1`; the LMCache store was emptied at the switch, as at every switch between
+builds. No change of speed per request is expected, and none was measured: v2.3 was not timed. KV
+pool at the v2.3 start: 562,153 tokens (start-log reading, as on v2.2).
+
+### E106h B4 side blocks only where the connector stores them, returned when stored
+- Switch: `VLLM_MEOW_KV_B4_K=<k>` and `VLLM_MEOW_KV_B4_FREE=1`, both unset by default; with both
+  unset nothing changes. They act only with E084's B4 (`VLLM_MEOW_KV_B4=1`).
+- Files: `meow_b4.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`.
+- Problem (patches up to 48, `VLLM_MEOW_KV_B4=1`, a positive retention interval): a computed
+  prompt holds about twice its prompt's KV blocks while it runs.
+  - Every prefill chunk whose internal checkpoint lies inside a block takes one private side block
+    in each of the four Mamba state groups for the state at the block boundary before it, and the
+    request holds that block until it ends.
+  - LMCache with `LMCACHE_MEOW_CKPT_K=4` stores the state of every 4th block boundary and of the
+    prompt's last full block, and drops the other positions from its store ops.
+  - A prompt computed alone runs 4,352-token chunks whose boundaries never fall on that grid, so
+    each chunk leaves four blocks that are written, never stored and held to the request's end:
+    about one extra KV block per 1,088 uncached prompt tokens
+    ([field notes 11d](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/blob/main/FIELD_NOTES.md#11d-qwen4-35b-a3b-v22-cold-prompts-preemption-and-an-engine-exit-2026-12-12)).
+- Change: two switches.
+  - `VLLM_MEOW_KV_B4_K=<k>`: the scheduler takes a side block only for a boundary the connector
+    stores: every k-th block boundary and the prompt's last full block (LMCache's rule for
+    `LMCACHE_MEOW_CKPT_K=k`, `_gdn_kept` in `lmcache/integration/vllm/meow_checkpoint.py`, which
+    the 27B LMCache patch E014 of this repo defines). The worker exports what the scheduler sent,
+    so nothing else changes. A k that differs from the connector's can only offer fewer states or
+    keep blocks nobody stores; it cannot make the connector store a wrong state. The scheduler logs
+    a warning when `LMCACHE_MEOW_CKPT_K` in its own environment differs.
+  - `VLLM_MEOW_KV_B4_FREE=1`: a side block the connector does store goes back to the pool when the
+    connector reports that state stored (E084's stored reports), in place of at the request's end.
+    - The scheduler turns it on only when B4 is on, stored reports exist
+      (`VLLM_MEOW_KV_EVICT_STORED=1` and a connector with `take_stored_boundary_states`) and the
+      connector pins the blocks its store ops read until those ops settle; otherwise it logs why
+      it stays off, and the side block goes with the request as before.
+    - It reads the pinning from the connector attribute `_e093_on`, which a 2026-12-08 LMCache
+      change of ours, not yet in this repo, sets under `LMCACHE_MEOW_OFFER_PIN=1`; no patch of
+      this repo's LMCache series defines it. With that series as published, the free rule logs
+      `off (the connector does not pin the blocks of its store ops)` and K alone applies.
+- From the rule, for a 100,000-token prompt computed alone (computed, not run): 92 full-attention
+  blocks, 1 ring block, 3 blocks per state group, and side blocks per group 23 with the switches
+  unset, 1 with K=4, 0 with K=4 and FREE once the last one is stored: 197, 109 and 105 blocks of
+  578.
+- Keep when porting: set `VLLM_MEOW_KV_B4_K` to the connector's `LMCACHE_MEOW_CKPT_K`; leave both
+  switches unset to keep patch 48's behaviour.
+- Signs it is off or broken: at start `E106h B4 keep rule (VLLM_MEOW_KV_B4_K=4): a side block only
+  for every 4-th block boundary and the prompt's last full block` and `E106h B4 free rule
+  (VLLM_MEOW_KV_B4_FREE=1): a side block goes back to the pool when the connector reports its state
+  stored: on` (or `off (...)` with the reason); E084's 60-second line gains `; E106h side blocks
+  not taken=N, returned when stored=N`.
+- Measured on CPU: the real scheduler and KV cache manager and the real
+  LMCache connector on a stand-in store:
+  - one computed 21,800-token prompt holds 54 blocks while decoding with the switches unset and 34
+    with K=4 (what the same prompt holds when it is served from cache); the store ops are the same.
+  - three arms (unset; K=4; K=4 and FREE), two seeds of 120 requests each (cold prompts and prompts
+    sharing a prefix, 1,200 to 30,000 tokens, some preempted after output, some with image
+    placeholders, some restored from the store): for every request the arms have the same chunk
+    sizes, store ops, stored state positions and tokens restored from the store; 100 PASS lines,
+    0 FAIL.
+  - pool case, 8 computed prompts of 50,000 tokens at once, 2,000 output tokens each, 578 usable
+    blocks; all 8 finished in every arm:
+
+| Arm | Preemptions | Peak blocks in use |
+|---|---:|---:|
+| switches unset | 3 | 575 |
+| K=4 | 1 | 578 |
+| K=4 and FREE | 0 | 520 |
+
+  - With K alone the pool still fills: while other requests decode, a prefilling request's chunks
+    are 3,264 tokens, every 4th chunk's side block is one LMCache stores, and it is held to the
+    request's end; FREE returns those.
+  - regression: the scheduler scenarios of patch 48 with store receipts delivered, 13 PASS and
+    0 FAIL with the switches unset and with both on; the E084 B4 rule test, 17 PASS in both.
+- Measured (real engine, TP2, the production model and flags, a test LMCache pair; KV pool 561,182
+  tokens = 578 blocks; two engines in one test session, A with the switches unset and B with both
+  on, the same 22 requests in each):
+
+| Step | A: switches unset | B: K=4 and FREE |
+|---|---|---|
+| One computed prompt<br>*(99,941&nbsp;tokens = 92 blocks,<br>600 output tokens)* | 210 blocks held<br>while it writes | 118 blocks |
+| The same prompt again<br>*(served from the engine's<br>own cache)* | 118 blocks | 118 blocks |
+| A follow-up turn<br>*(53,990&nbsp;tokens,<br>10,176 of them cached)* | 111 blocks | 71 blocks |
+| 8 computed prompts at once<br>*(about 50,000&nbsp;tokens each,<br>1,000 output tokens each)* | • peak pool usage 0.934<br>• 0 preemptions<br>• the fifth to eighth prompt<br>waited for room (first tokens<br>after 27 to 42&nbsp;s)<br>• 45.2&nbsp;s in all | • all eight inside the pool<br>at once (first tokens<br>after 4.8 to 42.6&nbsp;s)<br>• pool full, 1 preemption<br>(below)<br>• 44.7&nbsp;s in all |
+
+  - The one preemption in B: the request still in its prefill; it resumed from the engine's own
+    cache, reply complete.
+
+  - Equal in both: the prompt and cached token counts of the requests that ran alone; the LMCache
+    store and retrieve lines and tokens of every step; every request complete (22 of 22); the
+    replies after restores from LMCache clean (10 requests); 0 fatal, traceback, out-of-memory and
+    B4 worker error lines. Counters of B: side exports 40 (127 in A), side blocks not taken 500,
+    returned when stored 152. One run per arm.
+  - Cost: no change of total time was measured in the 8-prompt step (44.7 s against 45.2 s, one
+    run each). With every prompt inside the pool at once each engine step carries a prefill chunk
+    for longer, so the requests already writing got fewer steps per second (requests ended after
+    41.5 to 44.7 s in B and after 22.2 to 45.2 s in A).
+- Review: the early release (FREE) was read line by line by its author and by two other model
+  families, the second without seeing the first's answer, for a sequence that frees a block a
+  store op still reads or a block other than the reported one: none found (two conditional
+  sequences were checked against the source and ruled out).
+- In production since 2026-12-13 00:28: both rule lines logged at start, the free rule as `on`;
+  KV pool 562,153 tokens. In the first sixteen minutes the 60-second line read `E106h side blocks
+  not taken=88, returned when stored=4`, with no B4 worker error and no engine exit.
+- Not verified: mixed production traffic over days (live for under a day when this was written);
+  image prompts with the switches on a GPU engine (CPU arms only); a preemption of a request that
+  has already written output on this build (patch 48's sessions covered that without the
+  switches). At the point where the pool is full the behaviour is as before (a preemption, the
+  request resumes); that point now comes at about twice the computed prompt tokens.
+- Upstream status: not proposed (E084's B4 is ours).
 - Written by: Claude.
