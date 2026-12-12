@@ -129,6 +129,12 @@ speculative config are in the
 - The E106 head fix (`VLLM_MEOW_HEAD_FIX=<file>`, `VLLM_MEOW_HEAD_FIX_MODE=fold`) needs a fitted
   file for your MTP weights and your E105c token list; ours is not published. Leave it unset
   without one.
+- E106f is on without a switch (`VLLM_MEOW_QSA_WS_GUARD=0` turns it off; patch 47, 2026-12-12).
+  It acts only when a QSA prefill logits budget does not fit: one warning line per device, "E106f
+  QSA prefill workspace: ...".
+- E106g has no switch of its own: it runs when `VLLM_MEOW_TURN` contains `inblock` (patch 48,
+  2026-12-12). A tree with E083's `inblock` and without patch 48 can end the engine when a
+  preempted request resumes; apply patch 48 or leave `inblock` out.
 
 - The target keeps `--attention-backend FLASHINFER`; only the drafter moves to Triton.
 - E014 without `--separate-object-groups` on the server reads the null block id as

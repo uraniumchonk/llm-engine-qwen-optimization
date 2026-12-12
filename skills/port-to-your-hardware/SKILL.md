@@ -106,7 +106,9 @@ tokens; E105k and E105n need P2P between exactly two GPUs (TP2) and E105n the hy
 shape 4 × 2048 of this model. E106 is engine-core code and model-independent; on a vLLM with
 upstream PR #69899 drop it (patches 43 and 44). E106c's tiles were swept for this model's QSA
 shape at TP2 on one RTX 3090: sweep again for other shapes or GPUs. The E106 head fix needs a
-file fitted for your MTP weights and token list (card).
+file fitted for your MTP weights and token list (card). E106f and E106g (2026-12-12) are
+engine-exit fixes: keep E106g whenever you keep E083's `inblock`; E106f is a fallback, so size
+`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` and the memory utilization for your cards first.
 
 ## 3. Where to start, top down
 

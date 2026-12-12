@@ -95,7 +95,11 @@ are about to touch, then the layers directly above and below it.
    lookahead allocation also takes a block one call before the chunk that fills and keys it, so a
    guard has to mark blocks when they are keyed as well as when they are taken (E106 patch 44,
    2026-12-12, v2.1). 2026-12-12 (v2.1): on sm_86 the QSA kernel falls back to a tile table tuned
-   on GB300; E106c gives 5–24 rows their own split-K tiles.
+   on GB300; E106c gives 5–24 rows their own split-K tiles. 2026-12-12 (v2.2): a running request's
+   block table is append-only, so a chunk that needs E083's inblock checkpoint column of the block
+   before it (a preempted request replaying its output after the prompt's tail stop) cannot get it;
+   E106g gives such a chunk one token, off the 64-token grid. Each QSA prefill call asks for its
+   whole logits budget as one block; E106f halves it when that allocation fails.
 
 ## Related
 
