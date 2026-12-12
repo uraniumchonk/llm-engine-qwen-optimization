@@ -5,12 +5,15 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 > **Live in production (since 2026-12-05; v2.3 since 2026-12-13):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP with 4 probabilistic drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
 >
 > **v2.3 status:** live since 2026-12-13 00:28: v2.2 plus one patch. A request that computes its prompt (nothing served from cache) now holds about its prompt's KV blocks plus a fixed number while it runs, instead of about twice its prompt's blocks. No speed change expected; not timed.
->
-> **v2.2** ran from 2026-12-12 10:20 to 2026-12-13 00:27: v2.1 plus two engine-exit fixes (a QSA prefill workspace that does not fit is halved instead of ending the engine; a resumed request's chunk no longer trips the in-block checkpoint guard, which ended the engine four times that morning).
->
-> **v2.1** ran from 2026-12-12 06:18 to 10:20: v2 plus three patches (the copy-on-write guard completed, an RTX 3090 tile table for QSA attention, a fitted draft-head correction) and LMCache's in-memory tier at 24 GiB instead of 48.
->
-> **v2** ran from 2026-12-11 09:51. Its first run that morning (06:05 to 07:54) was rolled back after broken replies caused by the prefix cache, not by v2's decoding: cached recurrent state is laid out by the draft count (3 in v1, 4 in v2) and the LMCache key does not carry it. The store is now emptied at every switch between builds.
+
+<details>
+<summary><strong>Earlier versions: v2.2, v2.1, v2</strong></summary>
+
+- **v2.2** ran from 2026-12-12 10:20 to 2026-12-13 00:27: v2.1 plus two engine-exit fixes (a QSA prefill workspace that does not fit is halved instead of ending the engine; a resumed request's chunk no longer trips the in-block checkpoint guard, which ended the engine four times that morning).
+- **v2.1** ran from 2026-12-12 06:18 to 10:20: v2 plus three patches (the copy-on-write guard completed, an RTX 3090 tile table for QSA attention, a fitted draft-head correction) and LMCache's in-memory tier at 24 GiB instead of 48.
+- **v2** ran from 2026-12-11 09:51. Its first run that morning (06:05 to 07:54) was rolled back after broken replies caused by the prefix cache, not by v2's decoding: cached recurrent state is laid out by the draft count (3 in v1, 4 in v2) and the LMCache key does not carry it. The store is now emptied at every switch between builds.
+
+</details>
 
 [Qwen4-35B-A3B](#qwen4-35b-a3b) · [Other builds](#other-builds) · [Coding agent](#use-it-with-your-coding-agent) · [Findings & traps](#key-findings--traps) · [Previous stack (27B)](#previous-stack-qwen38-27b) · [Repo map](#whats-inside)
 
