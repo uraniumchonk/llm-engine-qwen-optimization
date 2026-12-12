@@ -1,0 +1,229 @@
+From 594e589aea7d57e94ee10e60b94a65da2be56f1f Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E106g: a running request's chunk never takes the inblock checkpoint column
+
+With VLLM_MEOW_TURN containing inblock (patch E083), a resumed (preempted) request replaying
+its output, or a multimodal request whose chunk the encoder caps shorten, could reach a chunk
+that satisfies the checkpoint rule only through the extra column of the block before it,
+which a running request cannot get; E083's guard then ended the engine. Such a chunk is now
+advanced one token, which leaves the 64-token grid, so the rest of that prefill runs with no
+checkpoint, as upstream runs it. The check (_meow_running_inblock_cut) runs in the split and
+again in the running loop of schedule() after the encoder caps. E083's guard stays as a
+backstop. No switch of its own: active when inblock is set.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106g.
+---
+ vllm/meow_turn.py                            | 42 +++++++--
+ vllm/v1/core/sched/scheduler.py              | 97 ++++++++++++++++++--
+ vllm/v1/core/single_type_kv_cache_manager.py |  6 +-
+ 3 files changed, 126 insertions(+), 19 deletions(-)
+
+diff --git a/vllm/meow_turn.py b/vllm/meow_turn.py
+index cdf2184..fccd909 100644
+--- a/vllm/meow_turn.py
++++ b/vllm/meow_turn.py
+@@ -23,8 +23,14 @@
+ #             replaced before the request's first step reaches the worker (the worker's block table of
+ #             a running request is append-only): on its first allocation. With LMCacheMPConnector
+ #             (allowed since E083) a request that loads starts on a block boundary (LMCache hits
+-#             are whole 1088 chunks), so inblock never fires after a load. The scheduler raises if a
+-#             running request ever needs the column. The engine refuses inblock together with
++#             are whole 1088 chunks), so inblock never fires after a load. A running request can
++#             still reach a chunk that satisfies the rule through the column: a resumed
++#             (preempted) request replaying its output, after the prompt's tail stop; or a
++#             chunk that started on the hash grid and that the encoder caps end just before a
++#             placeholder of the same block. The scheduler advances that chunk one token
++#             (E106g, scheduler._meow_running_inblock_cut, on the chunk as finally sized),
++#             which leaves the 64-token hash grid, so the rest never satisfies the rule and
++#             runs as upstream does. The engine refuses inblock together with
+ #             --enable-mamba-shared-prefix-checkpoint (junction stops start running chunks mid-block)
+ #             or with any other KV connector (a sub-block async load would need the column on the
+ #             allocation after the load).
+@@ -129,8 +135,8 @@ def check_inblock_config(cache_config, connector=None) -> None:
+     chunks, so a request that loaded from it starts its first step on a block boundary and never
+     needs the column; a request without a load fills it on its first allocation as without a
+     connector. A connector that can load a sub-block hit would need the column on the allocation
+-    after its load (blocks already allocated), which is not built; the scheduler refuses running
+-    requests (inblock_running_guard)."""
++    after its load (blocks already allocated), which is not built; the scheduler keeps running
++    requests off the rule (E106g, scheduler._meow_running_inblock_cut)."""
+     if not INBLOCK:
+         return
+     if getattr(cache_config, "enable_mamba_shared_prefix_checkpoint", False):
+@@ -148,10 +154,34 @@ def check_inblock_config(cache_config, connector=None) -> None:
+                     "on the first allocation of requests without a load")
+ 
+ 
++_RUNNING_CUTS = 0
++
++
++def inblock_running_cut(request, query_start: int, query_end: int) -> None:
++    """E106g. Scheduler side: the chunk [query_start, query_end) of a running request satisfies
++    the checkpoint rule only through the inblock column, which a running request cannot get.
++    Seen on a resumed (preempted) request that replays its output: after the prompt's tail stop
++    the replay ends in the same block more than one hash block later (2026-12-12, four engine
++    exits on the old guard). The same chunk can come from the encoder caps: a chunk that
++    started on the hash grid, ended just before a placeholder of the same block. The scheduler
++    advances such a chunk one token (scheduler._meow_running_inblock_cut) and calls this to
++    count it; logs the first 100 and then every 100th."""
++    global _RUNNING_CUTS
++    _RUNNING_CUTS += 1
++    n = _RUNNING_CUTS
++    if n <= 100 or n % 100 == 0:
++        logger.info(
++            "E106g inblock: running request %s chunk [%d, %d) advanced one token instead "
++            "(the chunk would need the checkpoint column of the block before it); %d so far",
++            request.request_id, query_start, query_end, n,
++        )
++
++
+ def inblock_running_guard(request, query_start: int, query_end: int, block_size: int) -> None:
+     """Scheduler side: a running request's block table on the worker is append-only, so its
+-    chunk must never need the inblock column. Running requests resume at block boundaries or at
+-    the prompt tail stop (checkpoint == start), so this does not happen; fail loudly if it does."""
++    chunk must never need the inblock column. The scheduler keeps such chunks off the rule
++    (E106g: one token forward, off the hash grid); this is the backstop for a configuration
++    where that step does not leave the grid (hash block of one token)."""
+     col = -(-query_end // block_size) - 2
+     if inblock_column_ok(query_start, query_end, col, block_size):
+         raise RuntimeError(
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index e84b213..92a3717 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -102,6 +102,64 @@ from vllm.v1.utils import record_function_or_nullcontext
+ logger = init_logger(__name__)
+ 
+ 
++def _meow_running_inblock_cut(
++    sched, request: Request, start: int, num_new_tokens: int
++) -> int:
++    """E083 inblock / E106g: the tokens a running request is given from `start`.
++
++    A running request can never get the extra checkpoint column (its block table on the
++    worker is append-only), and the worker's builder (compute_mamba_prefill_checkpoints)
++    applies the shared rule to every row from (start, end) alone. So the chunk a running
++    request is finally given must not satisfy the rule through the inblock column. When it
++    does, the chunk becomes one token: the next chunk then starts off the hash grid, where
++    the rule is never valid, and the rest runs with no checkpoint, as upstream does.
++
++    Two ways to such a chunk are known. A resumed (preempted) request replaying its output
++    reaches it after the prompt's tail stop, when the replay ends in the same block more
++    than one hash block later (four engine exits in production, 2026-12-12). And the encoder caps
++    can end a chunk that started on the hash grid just before a placeholder of the same
++    block. Scheduler._mamba_block_aligned_split calls this on the chunk it sized; the
++    running loop of Scheduler.schedule calls it again after the encoder caps and the
++    prefill-lookahead reserve, which shorten the chunk after the split.
++    """
++    if not (
++        _meow_turn.INBLOCK
++        and sched.mamba_has_prefill_checkpoint_blocks
++        and request.status == RequestStatus.RUNNING
++        and num_new_tokens > 0
++    ):
++        return num_new_tokens
++    block_size = sched.cache_config.block_size
++    ckpt_block_size = (
++        sched.hash_block_size if sched.mamba_partial_cache_hit else sched.block_size
++    )
++
++    def needs_inblock_column(chunk_end: int) -> bool:
++        return _meow_turn.inblock_column_ok(
++            start, chunk_end, cdiv(chunk_end, block_size) - 2, block_size
++        ) and is_mamba_prefill_checkpoint_valid(
++            query_start=start,
++            query_end=chunk_end,
++            checkpoint_position=get_reusable_prefix_length(
++                chunk_end,
++                num_hash_lookahead_tokens=sched.num_hash_lookahead_tokens,
++                alignment_tokens=ckpt_block_size,
++            ),
++            hash_block_size=sched.hash_block_size,
++            mamba_block_size=block_size,
++            checkpoint_alignment=sched.mamba_prefill_checkpoint_alignment,
++        )
++
++    end = start + num_new_tokens
++    if not needs_inblock_column(end):
++        return num_new_tokens
++    if needs_inblock_column(start + 1):
++        # A hash block of one token: the step does not leave the grid.
++        _meow_turn.inblock_running_guard(request, start, end, block_size)
++    _meow_turn.inblock_running_cut(request, start, end)
++    return 1
++
++
+ class Scheduler(SchedulerInterface):
+     _encoder_cache_epoch: int = 0
+ 
+@@ -743,16 +801,7 @@ class Scheduler(SchedulerInterface):
+         )
+         # Stop at the earliest mandatory position strictly inside the chunk.
+         end = min((s for s in stops if start < s < end), default=end)
+-        if _meow_turn.INBLOCK and request.status == RequestStatus.RUNNING and end > start:
+-            # E083 inblock: a running request can never get the extra checkpoint column.
+-            pos = get_reusable_prefix_length(
+-                end,
+-                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+-                alignment_tokens=ckpt_block_size,
+-            )
+-            if start < pos < end:
+-                _meow_turn.inblock_running_guard(request, start, end, block_size)
+-        return max(end - start, 0)
++        return _meow_running_inblock_cut(self, request, start, max(end - start, 0))
+ 
+     def _get_local_prefix_cache_hit(
+         self, request: Request, max_cache_hit_length: int | None = None
+@@ -951,6 +1000,34 @@ class Scheduler(SchedulerInterface):
+                 request, request.num_computed_tokens, num_new_tokens
+             )
+ 
++            # E106g: the encoder caps and the lookahead reserve can shorten the
++            # chunk after the split checked it. Check the chunk as finally sized;
++            # a cut to one token schedules the encoder inputs of that token only.
++            if self.need_mamba_block_aligned_split and num_new_tokens > 0:
++                cut_tokens = _meow_running_inblock_cut(
++                    self, request, request.num_computed_tokens, num_new_tokens
++                )
++                if cut_tokens != num_new_tokens:
++                    num_new_tokens = cut_tokens
++                    new_encoder_compute_budget = encoder_compute_budget
++                    if request.has_encoder_inputs:
++                        (
++                            encoder_inputs_to_schedule,
++                            num_new_tokens,
++                            new_encoder_compute_budget,
++                            external_load_encoder_input,
++                            duplicate_encoder_inputs,
++                        ) = self._try_schedule_encoder_inputs(
++                            request,
++                            request.num_computed_tokens,
++                            num_new_tokens,
++                            encoder_compute_budget,
++                            shift_computed_tokens=self.num_prefill_lookahead,
++                        )
++                    num_new_tokens = self._reserve_prefill_lookahead(
++                        request, request.num_computed_tokens, num_new_tokens
++                    )
++
+             if num_new_tokens == 0:
+                 # The request cannot be scheduled because one of the following
+                 # reasons:
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index eab1d3f..031cb42 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2495,9 +2495,9 @@ class MambaManager(SingleTypeKVCacheManager):
+                 # E083 inblock: the checkpoint column is an existing column (the hit's
+                 # null column k - 1); give it a fresh block. Only a request's first
+                 # allocation can need this (its block table is sent whole); a running
+-                # request's table is append-only (the scheduler raises first, see
+-                # meow_turn.inblock_running_guard), and with LMCache a request that
+-                # loaded starts on a block boundary.
++                # request's table is append-only (the scheduler keeps a running
++                # request's chunk off the rule, E106g, _meow_running_inblock_cut),
++                # and with LMCache a request that loaded starts on a block boundary.
+                 inblock_idx = -1
+                 if _meow_turn.INBLOCK and checkpoint_block:
+                     ckpt_idx = self._checkpoints[request_id][1]

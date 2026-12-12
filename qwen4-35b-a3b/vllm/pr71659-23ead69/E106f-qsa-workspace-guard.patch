@@ -1,0 +1,115 @@
+From 5b56072901a4f41f44f2951f4d9b536848d29256 Mon Sep 17 00:00:00 2001
+From: uraniumchonk <87000861+uraniumchonk@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0800
+Subject: [PATCH] E106f: halve the QSA prefill logits workspace when its request does not fit (VLLM_MEOW_QSA_WS_GUARD, default 1)
+
+Each prefill call of a QSA layer asks for its logits budget
+(VLLM_SPARSE_INDEXER_MAX_LOGITS_MB, upstream default 512 MiB) as one block. When that
+allocation raises torch.OutOfMemoryError, the budget is halved and the call tried again, down
+to 8 MiB or one row; the budget that fitted is kept for that device for the life of the
+process, with one warning line per device. The normal path is unchanged.
+VLLM_MEOW_QSA_WS_GUARD=0 = upstream's single request.
+
+Card: qwen4-35b-a3b/vllm/pr71659-23ead69/README.md, E106f.
+---
+ .../qwen4_exp/nvidia/ops/qsa_indexer.py       | 58 ++++++++++++++++++-
+ 1 file changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+index 4ce1ced..cea047d 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -2,9 +2,12 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Triton kernels for Qwen4Exp QSA index selection."""
+ 
++import os
++
+ import torch
+ 
+ import vllm.envs as envs
++from vllm.logger import init_logger
+ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+     TritonWarmupTensor,
+ )
+@@ -13,9 +16,16 @@ from vllm.triton_utils import tl, triton
+ from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
+ from vllm.utils.math_utils import round_up
+ 
++logger = init_logger(__name__)
++
+ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
+ 
++# E106f (meow): the prefill logits budget that fitted on a device after a
++# request for the configured budget failed (_prefill_logits_workspace).
++_PREFILL_BUDGET_FLOOR = 8 * 1024 * 1024
++_prefill_budget_cap: dict[str, int] = {}
++
+ 
+ @triton.jit
+ def _qsa_mqa_paged_uniform_kernel(
+@@ -690,6 +700,47 @@ def qsa_select_paged_decode(
+     )
+ 
+ 
++def _prefill_logits_workspace(
++    q: torch.Tensor, max_logits_bytes: int, row_bytes: int
++) -> tuple[torch.Tensor, int]:
++    """Allocate the prefill logits workspace; return it with the logits budget
++    in bytes.
++
++    Upstream asks for the whole budget (VLLM_SPARSE_INDEXER_MAX_LOGITS_MB,
++    512 MiB by default) as one block in every call. On a card with little free
++    memory that request can fail while a smaller block fits, and the failure
++    ends the engine. E106f (VLLM_MEOW_QSA_WS_GUARD, default 1; 0 = upstream):
++    a request that fails is halved and tried again, down to 8 MiB, and the
++    budget that fitted is kept for the device. Rows are scored in chunks of
++    the budget either way, so the selection is the same; a smaller budget
++    means more chunks.
++    """
++    if os.environ.get("VLLM_MEOW_QSA_WS_GUARD", "1") != "1":
++        workspace = q.new_empty(
++            max(max_logits_bytes, row_bytes) // 4, dtype=torch.float32
++        )
++        return workspace, max_logits_bytes
++    key = str(q.device)
++    budget = min(max_logits_bytes, _prefill_budget_cap.get(key, max_logits_bytes))
++    while True:
++        try:
++            workspace = q.new_empty(max(budget, row_bytes) // 4, dtype=torch.float32)
++            return workspace, budget
++        except torch.OutOfMemoryError:
++            if budget <= max(_PREFILL_BUDGET_FLOOR, row_bytes):
++                raise
++            lower = max(budget // 2, _PREFILL_BUDGET_FLOOR)
++            logger.warning(
++                "E106f QSA prefill workspace: %d MiB did not fit on %s, "
++                "trying %d MiB (kept for the calls that follow)",
++                budget >> 20,
++                key,
++                lower >> 20,
++            )
++            budget = lower
++            _prefill_budget_cap[key] = budget
++
++
+ def qsa_select_paged_prefill(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+@@ -732,11 +783,12 @@ def qsa_select_paged_prefill(
+     # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+     # always allocate the worst case to avoid memory fragmentation.
+     max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
++    # E106f: the budget is lowered when the worst case does not fit.
++    logits_workspace, max_logits_bytes = _prefill_logits_workspace(
++        q, max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4
++    )
+     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
+ 
+-    budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
+-    logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
+-
+     topk_workspace = torch.empty(
+         (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+     )

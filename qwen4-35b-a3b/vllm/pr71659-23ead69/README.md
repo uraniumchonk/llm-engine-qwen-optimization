@@ -59,12 +59,16 @@ our production since 2026-12-05 07:47 together with [LMCache 0.5.6](../../lmcach
 | E106 (patch 44) | the same `VLLM_MEOW_COW_GUARD` | yes, since 2026-12-12 | `v1/core/block_pool.py`, `v1/core/single_type_kv_cache_manager.py` |
 | E106c | `VLLM_MEOW_QSA_SM86` (default `1`, sm_86 only; `0` = upstream table) | yes, since 2026-12-12 | `models/qwen4_exp/nvidia/ops/qsa.py` |
 | E106 head fix | `VLLM_MEOW_HEAD_FIX=<fit .pt>` with `VLLM_MEOW_HEAD_FIX_MODE=fold` (with E105c) | yes, since 2026&#8209;12&#8209;12<br>(our fit file, not published) | new `quantization/online/meow_head_fix.py`, `quantization/online/lm_head.py` |
+| E106f | `VLLM_MEOW_QSA_WS_GUARD` (default `1`; `0` = upstream's single request) | yes, since 2026-12-12 (acts only when the budget does not fit) | `models/qwen4_exp/nvidia/ops/qsa_indexer.py` |
+| E106g | none of its own: active when `VLLM_MEOW_TURN` contains `inblock` (E083) | yes, since 2026-12-12 | `meow_turn.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py` |
 
-With every switch unset, each patch except E065a, E065b, E105a, E106 and E106c runs the upstream
-code path. E065a changes one call so that it works with the merge base's library; E065b only adds
-the `dflash` method and its taps, which run only with a DFlash drafter; E105a changes the DFlash2
-probabilistic draft path only. E106 (patches 43 and 44) is on by default (`VLLM_MEOW_COW_GUARD=0`
-turns it off); E106c is on by default on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0` turns it off).
+With every switch unset, each patch except E065a, E065b, E105a, E106, E106c and E106f runs the
+upstream code path. E065a changes one call so that it works with the merge base's library; E065b
+only adds the `dflash` method and its taps, which run only with a DFlash drafter; E105a changes the
+DFlash2 probabilistic draft path only. E106 (patches 43 and 44) is on by default
+(`VLLM_MEOW_COW_GUARD=0` turns it off); E106c is on by default on sm_86 GPUs (`VLLM_MEOW_QSA_SM86=0`
+turns it off); E106f is on by default and acts only when a QSA prefill logits budget does not fit
+(`VLLM_MEOW_QSA_WS_GUARD=0` turns it off). E106g runs only with E083's `inblock`.
 
 2026-12-11 (v2): production moved to this series' patches 28–43 (E100–E106) on 2026-12-11 06:05,
 back to patches 1–27 at 07:54 after broken replies, and to patches 28–43 again at 09:51 (live until
@@ -78,11 +82,19 @@ requests and 2 from 3 up, probabilistic drafts, block verification
 ([model README](../../README.md#production-flags)).
 
 2026-12-12 (v2.1): production added this series' patches 44–46 on 2026-12-12 06:18 (v2 ran from
-2026-12-11 09:51 to then). They are the three engine commits on top of v2: the E106 completion
-(patch 44), E106c and the E106 head fix (cards under
+2026-12-11 09:51 to then; v2.1 until 10:20). They are the three engine commits on top of v2: the
+E106 completion (patch 44), E106c and the E106 head fix (cards under
 [Cards: v2.1](#cards-v21-patches-4446-in-production-since-2026-12-12)). The head fix runs with our
 fitted file, which is not published. Serving flags, model folder and the speculative config are
 v2's.
+
+2026-12-12 (v2.2): production added this series' patches 47–48 on 2026-12-12 10:20. They are two
+engine-exit fixes on top of v2.1: E106f (a QSA prefill logits budget that does not fit is halved
+instead of ending the engine) and E106g (a running request's chunk never takes E083's inblock
+checkpoint column; four engine exits in production that morning). Cards under
+[Cards: v2.2](#cards-v22-patches-4748-in-production-since-2026-12-12). Model folder, flags,
+environment and LMCache are v2.1's with the settings of 07:46; neither fix changes speed, and v2.2
+was not timed.
 
 Patch ids: E006a/b/c, E043–E047 and E058 are the Qwen3.8-27B patches of the same ids, ported
 (E065 was the port and bring-up of this model; its own two patches are E065a and E065b). E059 is
@@ -172,6 +184,17 @@ through a link in that cache folder.
     other file of the two production trees differs under `vllm/`. `check-upstream.sh` 46 of 46 OK
     (34 files created by the series).
   - The head fix's fitted file is part of our production tree and not of this folder (card).
+- 2026-12-12: patches 47–48 (E106f, E106g) from the three engine commits of our v2.2 production
+  tree on top of v2.1: patch 47 is the first commit, patch 48 the other two squashed into one.
+  Each commit's changes under `vllm/` applied with zero fuzz to the 46-patch state (one context
+  line of `meow_turn.py` already carried its public wording); 1 comment line that said "on live"
+  now says "in production".
+  - Check on clean 23ead69 files: `apply.sh --check` CLEAN (48 of 48), apply OK, then APPLIED;
+    the result equals the replay in all 86 files the series touches. In the four files of the
+    three commits, patches 47–48 change the 46-patch state exactly as the three commits changed
+    our v2.1 production tree into our v2.2 production tree, apart from the 1 rewritten line; no
+    other file of the two production trees differs under `vllm/`. `check-upstream.sh` 48 of 48 OK
+    (34 files created by the series).
 
 ## Cards
 
@@ -475,6 +498,13 @@ through a link in that cache folder.
   results shows each part).
 - Signs it is off or broken: "E083 lmcgate: LMCache lookups skipped when the local hit covers every
   full chunk" expected with `lmcgate`.
+- Known fault, fixed by patch 48 (2026-12-12): with `inblock`, a running request can reach a chunk
+  that needs the checkpoint column of the block before it (a resumed request replaying its output;
+  a multimodal chunk shortened by the encoder caps); this patch's guard then ends the engine
+  (`RuntimeError: E083 inblock: running request ... needs the checkpoint column ...` or
+  `AssertionError: E083 inblock: checkpoint column after the first allocation`). Apply patch 48
+  ([E106g](#e106g-a-running-requests-chunk-never-takes-the-inblock-checkpoint-column)), or leave
+  `inblock` out of `VLLM_MEOW_TURN`.
 - Measured: results, "Agent turns".
 - Written by: Claude.
 
@@ -948,8 +978,9 @@ ms within a window). Whole-stack numbers against the previous production stack a
 
 ## Cards: v2.1 (patches 44–46, in production since 2026-12-12)
 
-v2.1 is v2 plus these three patches, live since 2026-12-12 06:18 (the E106 completion of patch
-44 is in the E106 card above). Neither card below was timed alone in the engine; the three
+v2.1 is v2 plus these three patches, in production since 2026-12-12 06:18 and kept in v2.2 (the
+v2.2 cards below; v2.2 was not timed). The E106 completion of patch
+44 is in the E106 card above. Neither card below was timed alone in the engine; the three
 together against v2, in one test session on 2026-12-12 before the swap (sampled replay of 81 of
 our agent requests, v2's production flags in both arms plus the head-fix switches in the v2.1
 arm, KV pool 561,182 tokens in both):
@@ -1011,4 +1042,114 @@ Intervals: paired by request, bootstrap over requests. The 1-request tok/s inter
   rank <r>, rows (<n>, <d>), |dW|/|W| <x>"; a file whose width differs from the rows stops the load.
 - Measured: not timed alone in the engine; in the engine only as part of v2.1 (table above).
 - Upstream status: not proposed.
+- Written by: Claude.
+
+## Cards: v2.2 (patches 47–48, in production since 2026-12-12)
+
+v2.2 is v2.1 plus these two engine-exit fixes, in production since 2026-12-12 10:20. Model folder,
+flags, environment and LMCache are v2.1's with the settings of 07:46; the LMCache store was emptied
+at the switch, as at every switch between builds. Both fixes act only where v2.1 ended the engine,
+so no speed change is expected, and none was measured: v2.2 was not timed. KV pool at the v2.2
+start: 562,153 tokens (start-log reading; 561,182 on v2 and v2.1).
+
+### E106f Halve the QSA prefill logits workspace when it does not fit
+- Switch: `VLLM_MEOW_QSA_WS_GUARD`, default `1`; `0` = upstream's single request.
+- Files: `models/qwen4_exp/nvidia/ops/qsa_indexer.py`.
+- Problem: each prefill call of a QSA layer asks for its logits budget
+  (`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`, upstream default 512 MiB) as one block. On our 24 GB cards
+  a 512 MiB request with 317–358 MiB free failed and ended the engine (model README, "QSA prefill
+  workspace on 24 GB cards"). The 128 MiB setting we run avoids that; this patch catches the case
+  in which even the configured budget does not fit.
+- Change: when that allocation raises `torch.OutOfMemoryError`, the budget is halved and the call
+  tried again, down to 8 MiB or one row; the budget that fitted is kept for that device for the
+  life of the process. The normal path is unchanged.
+- Keep when porting: the guard is a fallback; size `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (and the
+  memory utilization) so that the normal budget fits.
+- Signs it is off or broken: one warning line per device when it acts, "E106f QSA prefill
+  workspace: <n> MiB did not fit on <device>, trying <m> MiB (kept for the calls that follow)".
+  With it off and a budget that does not fit, `torch.OutOfMemoryError` ends the engine.
+- Measured (2026-12-12), one RTX 3090, inputs built as upstream's QSA reference test builds them;
+  time of one call (one layer) after a warm call, by logits budget:
+
+| Case | 512&nbsp;MiB | 128&nbsp;MiB | 16&nbsp;MiB | Kept cap<br>32&nbsp;MiB |
+|---|---:|---:|---:|---:|
+| 2 requests, 1,094 rows,<br>140k context | 1.9&nbsp;ms<br>*(1 chunk)* | 2.1&nbsp;ms<br>*(2 chunks)* | 2.4&nbsp;ms<br>*(10 chunks)* | 2.2&nbsp;ms |
+| 1 request, 4,352 rows,<br>253,888 context | 11.5&nbsp;ms<br>*(3 chunks)* | 12.2&nbsp;ms<br>*(9 chunks)* | 22.2&nbsp;ms<br>*(66 chunks)* | 17.2&nbsp;ms |
+| 3 requests, 2,304 rows,<br>8k to 96k context | 1.8&nbsp;ms<br>*(1 chunk)* | 1.9&nbsp;ms<br>*(2 chunks)* | 2.6&nbsp;ms<br>*(14 chunks)* | 2.3&nbsp;ms |
+
+  - The selected set per row is the same under every budget in the first two cases; in the third,
+    one row differs in one index, and it also differs between two runs at 512 MiB (two candidates
+    with equal logits).
+  - Real allocator on that card, filled until 378 MiB were free, then the 512 MiB call: with the
+    guard the budget was kept at 256 MiB and the call finished in 14 ms with the same set per row;
+    with the guard off the same squeeze raised `torch.OutOfMemoryError`.
+  - Engine, TP2, the 512 MiB default at utilization 0.92 (the setting that had failed): the case
+    that had failed before (a prompt near the context limit) ran 10 of 10 on the guard build, with
+    the guard line once per rank (512 → 256 MiB).
+  - In production since 2026-12-12 10:20 with the 128 MiB setting, where the guard acts only when
+    128 MiB does not fit: 0 guard lines so far.
+- Limits (from a second model family's read of the diff): the lowered budget stays for the life of
+  the process although the squeeze may pass; one rank may lower its budget while the other does not
+  (in our run both lowered alike).
+- Upstream status: not proposed.
+- Written by: Claude.
+
+### E106g A running request's chunk never takes the inblock checkpoint column
+- Switch: none of its own; active when `VLLM_MEOW_TURN` contains `inblock` (E083). Without
+  `inblock` the path is upstream's.
+- Files: `meow_turn.py`, `v1/core/sched/scheduler.py`, `v1/core/single_type_kv_cache_manager.py`.
+- Problem (patches up to 46 with `inblock`): an engine exit, on two paths.
+  1. A request that is preempted after it produced output replays prompt plus output when it
+     resumes. After the stop at the prompt's tail, the next chunk starts on the 64-token grid
+     inside a 1,088-token block and ends in the same block at least 65 tokens later. For that
+     shape the checkpoint rule asks for the extra checkpoint column of the block before it, which
+     only a request's first allocation can provide (a running request's block table is
+     append-only). E083's scheduler guard raised `RuntimeError: E083 inblock: running request <id>
+     chunk [a, b) needs the checkpoint column N it cannot get`, and the exception ends EngineCore:
+     every request in flight fails and the engine reloads.
+  2. A multimodal request: the encoder caps (the step's encoder budget, the encoder cache) shorten
+     a running request's chunk after the split checked it, and can leave the same shape; the KV
+     cache manager then stops on `AssertionError: E083 inblock: checkpoint column after the first
+     allocation`. Reproduced on CPU with the real scheduler; not seen in production.
+- In production: on 2026-12-12 from 08:00 to 08:15 the KV pool filled, the engine preempted 14
+  times, and four of the resumed requests took path 1: four engine exits between 08:00:57 and
+  08:09:20. Before that morning the log had no preemption at all since v2 went live, which is why
+  the fault was not seen earlier. Why the pool filled:
+  [field notes 11d](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/blob/main/FIELD_NOTES.md#11d-qwen4-35b-a3b-v22-cold-prompts-preemption-and-an-engine-exit-2026-12-12).
+- Change: a running request whose chunk satisfies the checkpoint rule only through the inblock
+  column is given one token. The next chunk then starts off the 64-token grid, where the rule never
+  holds, so the rest of that prefill runs with no checkpoint, as upstream runs it. The check is one
+  module-level function (`_meow_running_inblock_cut` in `scheduler.py`), called by
+  `_mamba_block_aligned_split` and again in the running loop of `schedule()` after the encoder caps
+  and the prefill-lookahead reserve. E083's guard stays as a backstop. A waiting request's first
+  allocation is unchanged.
+- Cost: one scheduler step with a one-token chunk for that request, and that request's replay keeps
+  no in-block checkpoint (its next turn may recompute up to one block).
+- Keep when porting: on patches up to 46, apply patch 48, or leave `inblock` out of
+  `VLLM_MEOW_TURN`.
+- Signs it is off or broken: when it acts (first 100 times, then every 100th), "E106g inblock:
+  running request <id> chunk [a, b) advanced one token instead (the chunk would need the
+  checkpoint column of the block before it); N so far". Without it, the two errors above.
+- Measured (2026-12-12):
+  - CPU, a model of the block tables driven by the real split, KV cache manager and worker
+    checkpoint builder, every hashed block compared with the state of its position after every
+    step; 300 random cases an arm plus 300 with random encoder caps. Five arms on the fixed tree
+    (retention 4352 twice, retention 0, dense checkpoints, inblock off): 0 guard errors, 0 wrong
+    hashed states (cuts in the four inblock arms: 17, 26, 23, 28 of about 400 resumes each). On
+    the v2.1 production tree 25 of 399 resumes raise, and the four production chunks raise with
+    the production messages.
+  - CPU, the real `Scheduler.schedule()` (preempt, reset, restore from a stand-in LMCache store,
+    replay; one multimodal case): two seeds, 40 of 40 preempted requests finished in each (26 and
+    20 cuts); 11,466 and 12,610 running rows checked, none given a chunk through the inblock
+    column. On the v2.1 production tree the same driver stops in `schedule()` with the production
+    error, and the multimodal case with the manager's assert.
+  - Real engine, two test sessions with the production flags (KV pool 561,182 tokens): the fatal
+    chunk occurred twice in each session ([5504, 5629) and [5504, 5641)) and took the one-token
+    step; 4 preemptions in each; 0 engine exits and 0 tracebacks; each preempted request
+    (5,565-token prompt, restored from LMCache) returned its 700 tokens as an exact copy; a
+    20,000-token reply running beside them had no break; one request with 8 images (6,381 prompt
+    tokens) answered correctly.
+  - E083's inblock regression script: 6 of 6 lines equal to the 2026-12-05 record.
+- Not verified: path 2 on a real engine (CPU only).
+- Upstream status: not proposed (E083's inblock is ours).
 - Written by: Claude.
