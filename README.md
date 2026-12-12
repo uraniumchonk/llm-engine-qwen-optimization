@@ -2,9 +2,11 @@
 
 vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwen models (Gated DeltaNet + attention) with speculative decoding on **2× RTX 3090 (PCIe peer-to-peer through a switch, no NVLink)**.
 
-> **Live in production (since 2026-12-05; v2.2 since 2026-12-12):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP with 4 probabilistic drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
+> **Live in production (since 2026-12-05; v2.3 since 2026-12-13):** **Qwen4-35B-A3B** (MoE, W4A16 experts + FP8 PLE on NVMe, MTP with 4 probabilistic drafts at 1–2 requests and 2 from 3 up). It replaced **Qwen3.8-27B** (AWQ-INT4 + DFlash2), whose patch set and results remain below.
 >
-> **v2.2 status:** live since 2026-12-12 10:20: v2.1 plus two engine-exit fixes (a QSA prefill workspace that does not fit is halved instead of ending the engine; a resumed request's chunk no longer trips the in-block checkpoint guard, which ended the engine four times that morning). No speed change expected; not timed.
+> **v2.3 status:** live since 2026-12-13 00:28: v2.2 plus one patch. A request that computes its prompt (nothing served from cache) now holds about its prompt's KV blocks plus a fixed number while it runs, instead of about twice its prompt's blocks. No speed change expected; not timed.
+>
+> **v2.2** ran from 2026-12-12 10:20 to 2026-12-13 00:27: v2.1 plus two engine-exit fixes (a QSA prefill workspace that does not fit is halved instead of ending the engine; a resumed request's chunk no longer trips the in-block checkpoint guard, which ended the engine four times that morning).
 >
 > **v2.1** ran from 2026-12-12 06:18 to 10:20: v2 plus three patches (the copy-on-write guard completed, an RTX 3090 tile table for QSA attention, a fitted draft-head correction) and LMCache's in-memory tier at 24 GiB instead of 48.
 >
@@ -16,13 +18,13 @@ vLLM and LMCache patches—plus a coding-agent playbook—for serving hybrid Qwe
 
 ## Qwen4-35B-A3B
 
-48 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4)—25 initial patches, E091 build fix (12-05), E059 uncensored switch (12-06), 16 v2 patches (12-11, E100–E106), 3 v2.1 patches (12-12, E106, E106c) and 2 v2.2 patches (12-12, E106f, E106g)—plus 4 new LMCache 0.5.6 patches stacked on the 27B set.
+49 zero-fuzz vLLM patches on PR #71659 (`23ead69`, before any release supported Qwen4)—25 initial patches, E091 build fix (12-05), E059 uncensored switch (12-06), 16 v2 patches (12-11, E100–E106), 3 v2.1 patches (12-12, E106, E106c), 2 v2.2 patches (12-12, E106f, E106g) and 1 v2.3 patch (12-13, E106h)—plus 4 new LMCache 0.5.6 patches stacked on the 27B set.
 
 Full setup: [`qwen4-35b-a3b/README.md`](qwen4-35b-a3b/README.md) · Complete tables: [`qwen4-35b-a3b/results/`](qwen4-35b-a3b/results/README.md)
 
 ![Qwen4-35B-A3B on 2x RTX 3090: upstream build without patches vs our patches (v2), aggregate tok/s at 1-8 requests](https://github.com/uraniumchonk/vllm-hybrid-mamba-notes/raw/main/images/qwen4_35b_toks_upstream_vs_patches_20261211.svg)
 
-*Measured in two sessions (dates in the legend), same six prompts. All five arms: [throughput sweep](#throughput-sweep-upstream--v1--v2-temperature-0). The charts on this page show v2 of 2026-12-11; v2.1 was measured against v2 only on the sampled replay below, and v2.2 (live since 2026-12-12 10:20) was not timed, so they are not redrawn.*
+*Measured in two sessions (dates in the legend), same six prompts. All five arms: [throughput sweep](#throughput-sweep-upstream--v1--v2-temperature-0). The charts on this page show v2 of 2026-12-11; v2.1 was measured against v2 only on the sampled replay below, and v2.2 and v2.3 (live since 2026-12-13 00:28) were not timed, so they are not redrawn.*
 
 ### v2.1 against v2 (2026-12-12, same session)
 
@@ -34,7 +36,7 @@ Sampled replay of 81 of our agent requests (not published), each tree with its p
 | **Sampled replay (4 req)**<br>*(per stream)* | 217.5&nbsp;tok/s | **225.8&nbsp;tok/s** | +3.8%<br>*(+1.6 to +6.1)* |
 
 - The 1-request interval includes zero; the decode step is 0.5% shorter (−0.8% to −0.2%). Aggregate at 4 requests 676.8 → 689.8 tok/s (+1.9%, one pass each). 0 errors in 81 requests in each of the four passes.
-- What changed: [v2.1 cards](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12). v2.2, live, is v2.1 plus two engine-exit fixes and was not timed: [v2.2 cards](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#cards-v22-patches-4748-in-production-since-2026-12-12).
+- What changed: [v2.1 cards](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12). v2.2 is v2.1 plus two engine-exit fixes, and v2.3, live, is v2.2 plus one patch for the KV blocks of computed prompts; neither was timed: [v2.2 cards](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#cards-v22-patches-4748-in-production-since-2026-12-12), [v2.3 cards](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md#cards-v23-patch-49-in-production-since-2026-12-13).
 
 ### v2 against v1 (2026-12-11, same window)
 
@@ -87,7 +89,7 @@ v2 (live 2026-12-11 09:51 to 2026-12-12 06:18, then v2.1) vs v1 (previous build,
 | **Decode step**<br>*(1 req, temp-0 sweep)* | 9.66&nbsp;ms<br>*(PR tree, MTP 1)* | **7.39&nbsp;ms** *(v2, MTP 4)*<br>7.49&nbsp;ms *(12&#8209;05, MTP 2)* | • PCIe IPC all-reduce &amp; IPC all-gather (E105k, E105n)<br>• Async NVMe PLE overlap (E066, E072, E080)<br>• Small-M GEMM, exact &amp; pruned heads (E067, E071, E105c, E105h)<br>• Fused MoE rounds 1–4 (E070, E074, E081, E100) |
 | **Short agent turn TTFT**<br>*(128K cached history)* | +50: 121&nbsp;ms<br>+200: 295&nbsp;ms | **+50: 62–67&nbsp;ms**<br>**+200: 69–73&nbsp;ms** | • Lookup gate, in-block turn, tokenizer memo (E083)<br>• Prefill CUDA graph list |
 | **Concurrent LMCache restores**<br>*(6 agents × 140K, 36 restores)* | 2 of 36 failed | **0 of 36 failed** | • Retrieve relock (E085)<br>• kv_load_failure_policy: recompute |
-| **KV pool**<br>*(262,144 max context, BF16 KV)* | — | **562,153 tokens** *(v2.2)*<br>561,182 *(v2, v2.1)*<br>584,403 *(v1)*<br>597,328 *(12&#8209;05)* | Start-log readings of production configs |
+| **KV pool**<br>*(262,144 max context, BF16 KV)* | — | **562,153 tokens** *(v2.2, v2.3)*<br>561,182 *(v2, v2.1)*<br>584,403 *(v1)*<br>597,328 *(12&#8209;05)* | Start-log readings of production configs |
 
 Every number above was recounted from the raw run files.
 
@@ -141,7 +143,7 @@ Builds on similar consumer GPUs, ours and other people's. Each row links to its 
 <summary>Details and sources</summary>
 
 <a id="ob-ours-35b"></a>
-**This repo, live (Qwen4-35B-A3B, v2.2).** Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 [above](#qwen4-35b-a3b) (v2 column, one run; v2.1 and v2.2 were not run on it, see [v2.1 against v2](#v21-against-v2-2026-12-12-same-session)), KV pool from the v2.2 production engine's start log (562,153 tokens; 561,182 on v2 and v2.1). v1, the previous build, read 584K and 322 tok/s; the 2026-12-05 stack read 597K and 282 tok/s with MTP 2 (one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
+**This repo, live (Qwen4-35B-A3B, v2.3).** Aggregate tok/s at 1 request from the temperature-0 sweep of 2026-12-11 [above](#qwen4-35b-a3b) (v2 column, one run; v2.1, v2.2 and v2.3 were not run on it, see [v2.1 against v2](#v21-against-v2-2026-12-12-same-session)), KV pool from the v2.3 production engine's start log (562,153 tokens, as on v2.2; 561,182 on v2 and v2.1). v1, the previous build, read 584K and 322 tok/s; the 2026-12-05 stack read 597K and 282 tok/s with MTP 2 (one run per level). Patch set: [`qwen4-35b-a3b/`](qwen4-35b-a3b/).
 
 <a id="ob-ours-27b"></a>
 **This repo, previous (Qwen3.8-27B).** Range over the six `typev2` prompt types at 1 stream (prose 130, numeric 507); details [below](#previous-stack-qwen38-27b). Patch set: [`qwen3.8-27b/`](qwen3.8-27b/).
@@ -239,7 +241,7 @@ v2 output is not bitwise identical to v1: top-20 decode logit KL is 4.4–4.7e-4
 | [scripts/](scripts/) | apply.sh (zero-fuzz patcher on scratch copy first)<br>and check-upstream.sh |
 | [skills/](skills/) | Agent skills: apply-patch-set, port-to-your-hardware,<br>optimization-method, measurement, engine-internals |
 | [hardware/pcie-p2p.md](hardware/pcie-p2p.md) | PCIe P2P on GeForce RTX 3090 without NVLink:<br>PCIe switch, open kernel modules with P2P patch,<br>measured gains, traps |
-| [qwen4-35b-a3b/vllm/pr71659-23ead69/](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 48 zero-fuzz patches on vLLM PR #71659 head 23ead69<br>(v1, E091, E059, v2 E100–E106, v2.1 E106/E106c,<br>v2.2 E106f/E106g), per-patch cards, E059 direction file,<br>and ext/meow_gdn_split source |
+| [qwen4-35b-a3b/vllm/pr71659-23ead69/](qwen4-35b-a3b/vllm/pr71659-23ead69/README.md) | 49 zero-fuzz patches on vLLM PR #71659 head 23ead69<br>(v1, E091, E059, v2 E100–E106, v2.1 E106/E106c,<br>v2.2 E106f/E106g, v2.3 E106h), per-patch cards, E059 direction file,<br>and ext/meow_gdn_split source |
 | [qwen4-35b-a3b/lmcache/v0.5.6/](qwen4-35b-a3b/lmcache/v0.5.6/README.md) | 27B LMCache set (by relative path) + E041, E078, E084, E085 |
 | [qwen4-35b-a3b/results/](qwen4-35b-a3b/results/README.md) | 35B v2 vs v1 (replay, typev2, long prompts, CPU load),<br>baselines, step ladder, PLE FP8/BF16 &amp; NVMe/RAM, turns |
 | [qwen3.8-27b/vllm/v0.33.0/](qwen3.8-27b/vllm/v0.33.0/README.md) | 16 zero-fuzz vLLM 0.33.0 patches:<br>v1 (E003–E031), v2 (E042–E053), E058, E059 + direction file |

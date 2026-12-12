@@ -135,6 +135,11 @@ speculative config are in the
 - E106g has no switch of its own: it runs when `VLLM_MEOW_TURN` contains `inblock` (patch 48,
   2026-12-12). A tree with E083's `inblock` and without patch 48 can end the engine when a
   preempted request resumes; apply patch 48 or leave `inblock` out.
+- E106h (patch 49, 2026-12-13) has two switches, both unset by default (unset = patch 48's
+  behaviour), active only with E084's `VLLM_MEOW_KV_B4=1`: set `VLLM_MEOW_KV_B4_K` to the
+  connector's `LMCACHE_MEOW_CKPT_K`. `VLLM_MEOW_KV_B4_FREE=1` turns on only with a connector that
+  pins the blocks its store ops read; with this repo's LMCache series the start line "E106h B4 free
+  rule ..." reads `off (the connector does not pin the blocks of its store ops)`.
 
 - The target keeps `--attention-backend FLASHINFER`; only the drafter moves to Triton.
 - E014 without `--separate-object-groups` on the server reads the null block id as

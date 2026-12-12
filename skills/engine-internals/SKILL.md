@@ -99,7 +99,12 @@ are about to touch, then the layers directly above and below it.
    block table is append-only, so a chunk that needs E083's inblock checkpoint column of the block
    before it (a preempted request replaying its output after the prompt's tail stop) cannot get it;
    E106g gives such a chunk one token, off the 64-token grid. Each QSA prefill call asks for its
-   whole logits budget as one block; E106f halves it when that allocation fails.
+   whole logits budget as one block; E106f halves it when that allocation fails. 2026-12-13
+   (v2.3): with E084's B4 and a positive retention interval, every prefill chunk whose checkpoint
+   lies inside a block holds one side block per Mamba group to the request's end, though LMCache
+   (`LMCACHE_MEOW_CKPT_K=4`) stores only every 4th boundary and the prompt's last full block, so a
+   computed prompt holds about twice its prompt's KV blocks; E106h takes side blocks only where
+   the connector stores and returns them when stored (a 92-block prompt: 210 → 118 blocks).
 
 ## Related
 

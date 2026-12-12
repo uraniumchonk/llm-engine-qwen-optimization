@@ -17,7 +17,7 @@ Conventions on this page:
 
 ## v2.1 against v2 (2026-12-12, one session)
 
-v2.1 (production 2026-12-12 06:18 to 10:20, then v2.2: v2.1 plus two engine-exit fixes, patches 47–48, not timed) is v2 plus patches 44–46 ([cards](../vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)):
+v2.1 (production 2026-12-12 06:18 to 10:20, then v2.2: v2.1 plus two engine-exit fixes, patches 47–48; since 2026-12-13 00:28 v2.3: v2.2 plus patch 49, E106h; neither timed) is v2 plus patches 44–46 ([cards](../vllm/pr71659-23ead69/README.md#cards-v21-patches-4446-in-production-since-2026-12-12)):
 
 - **Patches:** the E106 guard completed, E106c (sm_86 QSA tile table), the E106 head fix (a fitted correction folded into the draft lm_head; our fitted file is not published).
 - **Session:** both trees in one test session before the swap, with their production flags, KV pool 561,182 tokens; sampled replay of 81 of our agent requests (not published), at 1 request and then 4 at a time.
@@ -266,6 +266,7 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 | **E106c** | QSA attention tile table for sm_86 | Adopted (v2.1) | ten layers, 10 rows 28.0 → 19.9&nbsp;µs *(microbench)*; E106c card |
 | **E106f** | A QSA prefill logits budget that does not fit ends the engine | Adopted (v2.2): the budget is halved instead | engine at 512 MiB, utilization 0.92: failing case 10/10; E106f card |
 | **E106g** | Resumed requests ended the engine on E083's inblock guard (4 exits in production, 12-12) | Adopted (v2.2): such a chunk takes one token, off the grid | engine: 0 exits, 4 preemptions per session; CPU: 0 guard errors; E106g card |
+| **E106h** | With B4, a computed prompt held about twice its prompt's KV blocks (side blocks LMCache never stores) | Adopted (v2.3): side blocks only where LMCache stores, returned when stored | engine: 92-block prompt 210 → 118 blocks held; CPU: 100 PASS, 0 FAIL; E106h card |
 
 ## Not tested
 
@@ -279,3 +280,4 @@ Server time to first token (ms), median of 3, for +50 and +200 new tokens on a c
 - **v2 (2026-12-11):** levers are lossless by construction (proposal changes under rejection sampling, bit-identical kernels, proven exact head); this page has no NLL or KL comparison for them. Also untested: E105c with a token list other than ours; E105f rebuilt from `ext/` on a GPU.
 - **v2.1 (2026-12-12):** no NLL or KL comparison either. E106c's tile table is not bit-identical to the default table (card: error against an fp32 reference the same); the head fix changes draft rows only.
 - **v2.2 (2026-12-12):** not timed (the two fixes act only where v2.1 ended the engine). E106g's multimodal path on a real engine (CPU only).
+- **v2.3 (2026-12-13):** not timed (no change of speed per request expected). E106h with mixed production traffic over days, image prompts on a GPU engine (CPU arms only), and a preemption of a request that has already written output on this build.

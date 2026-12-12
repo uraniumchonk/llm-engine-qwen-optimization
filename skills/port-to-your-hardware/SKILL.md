@@ -108,7 +108,9 @@ upstream PR #69899 drop it (patches 43 and 44). E106c's tiles were swept for thi
 shape at TP2 on one RTX 3090: sweep again for other shapes or GPUs. The E106 head fix needs a
 file fitted for your MTP weights and token list (card). E106f and E106g (2026-12-12) are
 engine-exit fixes: keep E106g whenever you keep E083's `inblock`; E106f is a fallback, so size
-`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` and the memory utilization for your cards first.
+`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` and the memory utilization for your cards first. E106h
+(2026-12-13) follows the connector's checkpoint rule: set `VLLM_MEOW_KV_B4_K` to your
+`LMCACHE_MEOW_CKPT_K`, or leave both its switches unset.
 
 ## 3. Where to start, top down
 
